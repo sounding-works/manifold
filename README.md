@@ -1,7 +1,7 @@
 # Manifold
 
-[![CI](https://github.com/skipprd/manifold/actions/workflows/ci.yml/badge.svg)](https://github.com/skipprd/manifold/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/skipprd/manifold)](https://github.com/skipprd/manifold/releases)
+[![CI](https://github.com/sounding-works/manifold/actions/workflows/ci.yml/badge.svg)](https://github.com/sounding-works/manifold/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/sounding-works/manifold)](https://github.com/sounding-works/manifold/releases)
 [![Docs](https://img.shields.io/badge/docs-manifold.soundingworks.uk-blue)](https://manifold.soundingworks.uk)
 [![License](https://img.shields.io/badge/license-PolyForm%20Shield%201.0.0-lightgrey)](./LICENSE)
 
@@ -52,10 +52,10 @@ Published builds target **macOS arm64** and **Linux x86_64**.
 
 ```bash
 # CLI via Homebrew (macOS & Linux)
-brew tap skipprd/tap && brew install mfd
+brew tap sounding-works/tap && brew install mfd
 
 # CLI via install script (supports SKIPPR_INSTALL_DIR and pinned SKIPPR_VERSION=x.y.z)
-curl -sL https://raw.githubusercontent.com/skipprd/manifold/main/install.sh | sh
+curl -sL https://raw.githubusercontent.com/sounding-works/manifold/main/install.sh | sh
 
 # Python SDK (Python 3.10+, ships with mypy --strict type stubs and pyarrow support)
 pip install mfd "mfd[pandas]"
@@ -597,5 +597,7 @@ Contributor guidance is in [AGENTS.md](AGENTS.md). SQL reference is in [sql-docs
 
 This repository is **source-available** under [PolyForm Shield 1.0.0](./LICENSE), not OSI open source.
 
-- **Licensor Line of Business:** Mfd ELT engine (https://manifold.soundingworks.uk)
-- **Related:** [Manifold Documentation](https://manifold.soundingworks.uk) · [Manifold Data Engineer (`sde`)](https://data-engineer.manifold.soundingworks.uk) · [Cloud CLI (`mfd-cloud`)](https://install.manifold.soundingworks.uk)
+Copyright **Paul Hudson**. **Sounding Works Ltd** has the sole right to commercially exploit this software.
+
+- **Licensor Line of Business:** Manifold (https://manifold.soundingworks.uk)
+- **Related:** [Manifold Documentation](https://manifold.soundingworks.uk) · [Sounding Works](https://soundingworks.uk)

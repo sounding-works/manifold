@@ -14,7 +14,7 @@ dependencies = ["pyarrow>=17"]
 [project.urls]
 Homepage = "https://manifold.soundingworks.uk"
 Documentation = "https://manifold.soundingworks.uk"
-Repository = "https://github.com/skipprd/manifold"
+Repository = "https://github.com/sounding-works/manifold"
 
 [project.optional-dependencies]
 pandas = ["pandas"]

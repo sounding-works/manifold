@@ -26,12 +26,12 @@ Installing Mfd means accepting the [Mfd EULA](https://manifold.soundingworks.uk/
 ::: code-group
 
 ```bash [Homebrew]
-brew tap skipprd/tap
+brew tap sounding-works/tap
 brew install mfd
 ```
 
 ```bash [install.sh]
-curl -sL https://raw.githubusercontent.com/skipprd/manifold/main/install.sh | sh
+curl -sL https://raw.githubusercontent.com/sounding-works/manifold/main/install.sh | sh
 ```
 
 :::
@@ -41,16 +41,16 @@ Homebrew is the simplest path on a Mac. It also works on Linux when `brew` is on
 The install script detects your platform, downloads the latest release from `install.manifold.soundingworks.uk`, and writes `mfd` to `/usr/local/bin`. If that directory is not writable it asks for `sudo`. To install without root, choose a directory on your `PATH`:
 
 ```bash
-curl -sL https://raw.githubusercontent.com/skipprd/manifold/main/install.sh | SKIPPR_INSTALL_DIR="$HOME/.local/bin" sh
+curl -sL https://raw.githubusercontent.com/sounding-works/manifold/main/install.sh | SKIPPR_INSTALL_DIR="$HOME/.local/bin" sh
 ```
 
 To pin a release, for example on a production host, set `SKIPPR_VERSION` to an unprefixed version number:
 
 ```bash
-curl -sL https://raw.githubusercontent.com/skipprd/manifold/main/install.sh | SKIPPR_VERSION=16.0.16 sh
+curl -sL https://raw.githubusercontent.com/sounding-works/manifold/main/install.sh | SKIPPR_VERSION=16.0.16 sh
 ```
 
-You can also download the Linux x86_64 or macOS arm64 archive from [GitHub Releases](https://github.com/skipprd/manifold/releases) and put `mfd` on your `PATH` yourself.
+You can also download the Linux x86_64 or macOS arm64 archive from [GitHub Releases](https://github.com/sounding-works/manifold/releases) and put `mfd` on your `PATH` yourself.
 
 ## Install the Python package
 
@@ -101,7 +101,7 @@ brew upgrade mfd
 ```
 
 ```bash [install.sh]
-curl -sL https://raw.githubusercontent.com/skipprd/manifold/main/install.sh | sh
+curl -sL https://raw.githubusercontent.com/sounding-works/manifold/main/install.sh | sh
 ```
 
 ```bash [pip]

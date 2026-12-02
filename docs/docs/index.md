@@ -28,13 +28,13 @@ Mfd runs on **macOS arm64** and **Linux x86_64**. Use Homebrew or the install sc
 ::: code-group
 
 ```bash [Homebrew]
-brew tap skipprd/tap
+brew tap sounding-works/tap
 brew install mfd
 mfd --version
 ```
 
 ```bash [install.sh]
-curl -sL https://raw.githubusercontent.com/skipprd/manifold/main/install.sh | sh
+curl -sL https://raw.githubusercontent.com/sounding-works/manifold/main/install.sh | sh
 mfd --version
 ```
 
