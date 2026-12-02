@@ -1,0 +1,33 @@
+[package]
+name = "mfd-iceberg-writer"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Shared Iceberg data-sink writer. Dest schema is the data plugin. The catalog is injected; plugins own config and catalog construction."
+
+[dependencies]
+async-trait.workspace = true
+tokio.workspace = true
+mfd-cdc = { path = "../mfd-cdc" }
+mfd-runtime-sdk.workspace = true
+mfd-object-writer = { path = "../mfd-object-writer" }
+mfd-iceberg-catalog = { path = "../mfd-iceberg-catalog" }
+arrow.workspace = true
+bytes.workspace = true
+datafusion.workspace = true
+futures.workspace = true
+hex.workspace = true
+md5.workspace = true
+parquet.workspace = true
+serde.workspace = true
+serde_derive.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+aws-config = "1.5.1"
+aws-sdk-s3 = "1.32.0"
+iceberg = "0.9.1"
+chrono = "0.4.44"
+
+[dev-dependencies]
+mfd-iceberg-catalog-fs = { path = "../mfd-iceberg-catalog-fs" }
+tempfile = "3"

@@ -1,0 +1,41 @@
+mfd:
+  mfd_s3_bucket: mfd-e2e-sample-data-output
+  workspace: iceberg-types-cdc
+pipelines:
+  postgres_iceberg_types_cdc:
+    auto_approve: true
+    env: test
+    type: cdc
+    buffer_threshold_bytes: 20000000
+    buffer_threshold_seconds: 60
+    data_source: data_sources.postgres_types_cdc
+    data_sink: data_sinks.iceberg_types_cdc
+    cdc:
+      default:
+        business_key_columns:
+        - id
+      namespaces:
+        postgres.type_matrix_orders:
+          business_key_columns:
+          - id
+data_sources:
+  postgres_types_cdc:
+    Postgres:
+      host: 127.0.0.1
+      port: 5432
+      user: postgres
+      password: postgres
+      database: mfd_iceberg_e2e
+      tables:
+      - type_matrix_orders
+      cdc_mode: snapshot_then_cdc
+      cdc_idle_timeout_seconds: 5
+data_sinks:
+  iceberg_types_cdc:
+    AthenaIceberg:
+      warehouse: s3://mfd-e2e-sample-data-output/iceberg-e2e-postgres
+      glue_database_name: iceberg_e2e_postgres
+      athena_workgroup_name: bikehire
+      athena_results_s3_bucket: mfd-e2e-sample-data-output
+      catalog_id: '353855562591'
+      region: us-east-1

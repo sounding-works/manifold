@@ -1,0 +1,544 @@
+use std::collections::HashSet;
+
+use aws_sdk_glue::types::Column;
+
+use crate::converters::mfd_arrow::EMPTY_STRUCT_MARKER_FIELD;
+use crate::discover::{OutputMetadata, ManifoldDataType};
+
+/// Hive type for a scalar dest type. Containers are composed by
+/// `hive_type_string`; they and untyped values have no primitive.
+pub fn hive_primitive_type(ty: &ManifoldDataType) -> Result<&'static str, String> {
+    Ok(match ty {
+        ManifoldDataType::Boolean => "boolean",
+        ManifoldDataType::Integer => "int",
+        ManifoldDataType::Short => "smallint",
+        ManifoldDataType::Byte => "tinyint",
+        ManifoldDataType::Long => "bigint",
+        ManifoldDataType::Float => "float",
+        ManifoldDataType::Double => "double",
+        ManifoldDataType::Decimal => "decimal(38,9)",
+        ManifoldDataType::Date | ManifoldDataType::Timestamp | ManifoldDataType::TimestampMilli => {
+            "timestamp"
+        }
+        ManifoldDataType::Binary | ManifoldDataType::Fixed => "binary",
+        ManifoldDataType::String
+        | ManifoldDataType::Uuid
+        | ManifoldDataType::Json
+        | ManifoldDataType::Time => "string",
+        ManifoldDataType::Record
+        | ManifoldDataType::Map
+        | ManifoldDataType::Array
+        | ManifoldDataType::Unknown
+        | ManifoldDataType::Null => {
+            return Err(format!("no Hive primitive type for '{}'", ty.as_str()))
+        }
+    })
+}
+
+fn hive_type_string(field: &OutputMetadata) -> Result<String, String> {
+    match field.determined_type {
+        ManifoldDataType::Record => {
+            let cols = ManifoldHive::convert_mfd_to_hive_field_types(field)?;
+            let inner = if cols.is_empty() {
+                format!("{EMPTY_STRUCT_MARKER_FIELD}:boolean")
+            } else {
+                cols.into_iter()
+                    .map(|col| format!("{}:{}", col.name, col.r#type().unwrap()))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            };
+            Ok(format!("struct<{inner}>"))
+        }
+        ManifoldDataType::Map => {
+            let dtv = field.determined_type_values.as_ref().ok_or_else(|| {
+                format!(
+                    "map field '{}' is missing a value type",
+                    field.out_field_name
+                )
+            })?;
+            Ok(format!(
+                "map<string,{}>",
+                hive_container_element_type(field, dtv)?
+            ))
+        }
+        ManifoldDataType::Array => {
+            let dtv = field.determined_type_values.as_ref().ok_or_else(|| {
+                format!(
+                    "array field '{}' is missing an element type",
+                    field.out_field_name
+                )
+            })?;
+            Ok(format!(
+                "array<{}>",
+                hive_container_element_type(field, dtv)?
+            ))
+        }
+        _ => Ok(hive_primitive_type(&field.determined_type)?.to_string()),
+    }
+}
+
+fn hive_container_element_type(
+    container: &OutputMetadata,
+    dtv: &ManifoldDataType,
+) -> Result<String, String> {
+    match dtv {
+        ManifoldDataType::Record => {
+            if let Some(child) = container.fields.get("0") {
+                return hive_type_string(child);
+            }
+            let mut record = OutputMetadata::new();
+            record.determined_type = ManifoldDataType::Record;
+            record.fields = container.fields.clone();
+            hive_type_string(&record)
+        }
+        ManifoldDataType::Map | ManifoldDataType::Array => {
+            let child = container.fields.get("0").ok_or_else(|| {
+                format!(
+                    "field '{}' is missing nested metadata for {}",
+                    container.out_field_name,
+                    dtv.as_str()
+                )
+            })?;
+            hive_type_string(child)
+        }
+        _ => Ok(hive_primitive_type(dtv)?.to_string()),
+    }
+}
+
+pub struct ManifoldHive {}
+
+impl ManifoldHive {
+    pub fn convert_mfd_to_hive(metadata: &OutputMetadata) -> Result<Vec<Column>, String> {
+        ManifoldHive::convert_mfd_to_hive_field_types(metadata)
+    }
+
+    /// Glue/Hive storage descriptor columns must not repeat partition keys (Athena
+    /// `HIVE_INVALID_METADATA: duplicate columns`). Data files may still contain those
+    /// fields; only the table metadata must omit them from `StorageDescriptor.Columns`.
+    pub fn storage_columns_excluding_partition_keys(
+        metadata: &OutputMetadata,
+        partition_keys: &[Column],
+    ) -> Result<Vec<Column>, String> {
+        let exclude: HashSet<String> = partition_keys
+            .iter()
+            .map(|column| column.name.clone())
+            .collect();
+        let columns = ManifoldHive::convert_mfd_to_hive(metadata)?;
+        Ok(columns
+            .into_iter()
+            .filter(|column| !exclude.contains(&column.name))
+            .collect())
+    }
+
+    fn convert_mfd_to_hive_field_types(
+        metadata: &OutputMetadata,
+    ) -> Result<Vec<Column>, String> {
+        let mut field_types: Vec<Column> = vec![];
+
+        for (_k, v) in metadata.fields.iter() {
+            field_types.push(
+                Column::builder()
+                    .name(v.out_field_name.to_string())
+                    .r#type(hive_type_string(v)?)
+                    .build()
+                    .unwrap(),
+            );
+        }
+
+        Self::sort_fields(&mut field_types);
+
+        Ok(field_types)
+    }
+
+    fn sort_fields(vec: &mut Vec<Column>) {
+        // Sort the map by the count of each OutputMetadata in descending order
+        vec.sort_by(|col1, col2| col1.name.cmp(&col2.name));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[allow(unused_imports)]
+    use std::collections::HashMap;
+
+    #[test]
+    fn test_mfd_type_to_hive_matrix() {
+        let cases = vec![
+            (ManifoldDataType::Long, "bigint"),
+            (ManifoldDataType::String, "string"),
+            (ManifoldDataType::Boolean, "boolean"),
+            (ManifoldDataType::Integer, "int"),
+            (ManifoldDataType::Short, "smallint"),
+            (ManifoldDataType::Byte, "tinyint"),
+            (ManifoldDataType::Double, "double"),
+            (ManifoldDataType::Float, "float"),
+            (ManifoldDataType::Decimal, "decimal(38,9)"),
+            (ManifoldDataType::Date, "timestamp"),
+            (ManifoldDataType::Timestamp, "timestamp"),
+            (ManifoldDataType::TimestampMilli, "timestamp"),
+            (ManifoldDataType::Time, "string"),
+            (ManifoldDataType::Binary, "binary"),
+            (ManifoldDataType::Uuid, "string"),
+            (ManifoldDataType::Fixed, "binary"),
+            (ManifoldDataType::Json, "string"),
+        ];
+
+        for (mfd_type, hive_type) in cases {
+            let mut root = OutputMetadata::new();
+            root.determined_type = ManifoldDataType::Record;
+            let mut field = OutputMetadata::new();
+            field.out_field_name = format!("field_{}", mfd_type.as_str());
+            field.determined_type = mfd_type;
+            root.fields.insert(field.out_field_name.clone(), field);
+
+            let columns = ManifoldHive::convert_mfd_to_hive(&root).unwrap();
+            assert_eq!(columns.len(), 1);
+            assert_eq!(columns[0].r#type().unwrap(), hive_type);
+        }
+    }
+
+    #[test]
+    fn hive_type_fails_closed_on_null() {
+        let mut root = OutputMetadata::new();
+        root.determined_type = ManifoldDataType::Record;
+        let mut field = OutputMetadata::new();
+        field.out_field_name = "empty".to_string();
+        field.determined_type = ManifoldDataType::Null;
+        root.fields.insert(field.out_field_name.clone(), field);
+        let err = ManifoldHive::convert_mfd_to_hive(&root).unwrap_err();
+        assert!(
+            err.contains("no Hive primitive type") && err.contains("null"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn storage_columns_exclude_partition_keys() {
+        let mut metadata = OutputMetadata::new();
+        metadata.determined_type = ManifoldDataType::Record;
+        for name in ["date", "metric"] {
+            let mut field = OutputMetadata::new();
+            field.out_field_name = name.to_string();
+            field.determined_type = ManifoldDataType::String;
+            metadata.fields.insert(name.to_string(), field);
+        }
+        let partition = Column::builder()
+            .name("date")
+            .r#type("string")
+            .build()
+            .unwrap();
+        let columns =
+            ManifoldHive::storage_columns_excluding_partition_keys(&metadata, &[partition]).unwrap();
+        assert_eq!(columns.len(), 1);
+        assert_eq!(columns[0].name(), "metric");
+    }
+
+    #[test]
+    fn test_convert_mfd_to_hive_simple_array() {
+        // Create a simple array of integers
+        let mut metadata = OutputMetadata::new();
+        metadata.out_field_name = "root".to_string();
+        metadata.determined_type = ManifoldDataType::Record;
+
+        let mut array_field = OutputMetadata::new();
+        array_field.out_field_name = "numbers".to_string();
+        array_field.determined_type = ManifoldDataType::Array;
+        array_field.determined_type_values = Some(ManifoldDataType::Integer);
+
+        metadata.fields.insert("numbers".to_string(), array_field);
+
+        let columns = ManifoldHive::convert_mfd_to_hive(&metadata).unwrap();
+
+        // Check that we have one column
+        assert_eq!(columns.len(), 1);
+
+        // Check the column's type
+        let column = &columns[0];
+        assert_eq!(column.name, "numbers");
+        assert_eq!(column.r#type().unwrap(), "array<int>");
+    }
+
+    #[test]
+    fn test_convert_mfd_to_hive_array_of_records() {
+        // Create an array of records
+        let mut metadata = OutputMetadata::new();
+        metadata.out_field_name = "root".to_string();
+        metadata.determined_type = ManifoldDataType::Record;
+
+        let mut array_field = OutputMetadata::new();
+        array_field.out_field_name = "contacts".to_string();
+        array_field.determined_type = ManifoldDataType::Array;
+        array_field.determined_type_values = Some(ManifoldDataType::Record);
+
+        // Create a record field for the array elements
+        let mut record_field = OutputMetadata::new();
+        record_field.out_field_name = "0".to_string();
+        record_field.determined_type = ManifoldDataType::Record;
+
+        // Add fields to the record
+        let mut name_field = OutputMetadata::new();
+        name_field.out_field_name = "name".to_string();
+        name_field.determined_type = ManifoldDataType::String;
+
+        let mut tel_field = OutputMetadata::new();
+        tel_field.out_field_name = "tel".to_string();
+        tel_field.determined_type = ManifoldDataType::Integer;
+
+        record_field.fields.insert("name".to_string(), name_field);
+        record_field.fields.insert("tel".to_string(), tel_field);
+
+        // Add the record field to the array field
+        array_field.fields.insert("0".to_string(), record_field);
+
+        // Add the array field to the root metadata
+        metadata.fields.insert("contacts".to_string(), array_field);
+
+        let columns = ManifoldHive::convert_mfd_to_hive(&metadata).unwrap();
+
+        // Check that we have one column
+        assert_eq!(columns.len(), 1);
+
+        // Check the column's type
+        let column = &columns[0];
+        assert_eq!(column.name, "contacts");
+
+        // Check the structure of the array<struct> type
+        let type_str = column.r#type().unwrap();
+        assert!(type_str.starts_with("array<"));
+        assert!(type_str.contains("name:string"));
+        assert!(type_str.contains("tel:int"));
+    }
+
+    #[test]
+    fn test_convert_mfd_to_hive_array_of_arrays() {
+        // Create an array of arrays
+        let mut metadata = OutputMetadata::new();
+        metadata.out_field_name = "root".to_string();
+        metadata.determined_type = ManifoldDataType::Record;
+
+        let mut outer_array_field = OutputMetadata::new();
+        outer_array_field.out_field_name = "matrix".to_string();
+        outer_array_field.determined_type = ManifoldDataType::Array;
+        outer_array_field.determined_type_values = Some(ManifoldDataType::Array);
+
+        // Create an inner array field
+        let mut inner_array_field = OutputMetadata::new();
+        inner_array_field.out_field_name = "0".to_string();
+        inner_array_field.determined_type = ManifoldDataType::Array;
+        inner_array_field.determined_type_values = Some(ManifoldDataType::Integer);
+
+        // Add the inner array to the outer array
+        outer_array_field
+            .fields
+            .insert("0".to_string(), inner_array_field);
+
+        // Add the outer array to the root metadata
+        metadata
+            .fields
+            .insert("matrix".to_string(), outer_array_field);
+
+        let columns = ManifoldHive::convert_mfd_to_hive(&metadata).unwrap();
+
+        // Check that we have one column
+        assert_eq!(columns.len(), 1);
+
+        // Check the column's type
+        let column = &columns[0];
+        assert_eq!(column.name, "matrix");
+
+        // The type should be an array of arrays
+        let type_str = column.r#type().unwrap();
+        assert!(type_str.starts_with("array<array<int>"));
+    }
+
+    #[test]
+    fn test_convert_mfd_to_hive_complex_nested_structure() {
+        // Create a complex nested structure with arrays, records, and primitive types
+        let mut metadata = OutputMetadata::new();
+        metadata.out_field_name = "root".to_string();
+        metadata.determined_type = ManifoldDataType::Record;
+
+        // A simple field
+        let mut simple_field = OutputMetadata::new();
+        simple_field.out_field_name = "name".to_string();
+        simple_field.determined_type = ManifoldDataType::String;
+        metadata.fields.insert("name".to_string(), simple_field);
+
+        // An array of records
+        let mut array_of_records = OutputMetadata::new();
+        array_of_records.out_field_name = "contacts".to_string();
+        array_of_records.determined_type = ManifoldDataType::Array;
+        array_of_records.determined_type_values = Some(ManifoldDataType::Record);
+
+        // Create a record field for the array elements
+        let mut record_field = OutputMetadata::new();
+        record_field.out_field_name = "0".to_string();
+        record_field.determined_type = ManifoldDataType::Record;
+
+        // Add fields to the record
+        let mut contact_name_field = OutputMetadata::new();
+        contact_name_field.out_field_name = "name".to_string();
+        contact_name_field.determined_type = ManifoldDataType::String;
+
+        let mut contact_tel_field = OutputMetadata::new();
+        contact_tel_field.out_field_name = "tel".to_string();
+        contact_tel_field.determined_type = ManifoldDataType::Integer;
+
+        // A nested array of strings for each contact's emails
+        let mut emails_field = OutputMetadata::new();
+        emails_field.out_field_name = "emails".to_string();
+        emails_field.determined_type = ManifoldDataType::Array;
+        emails_field.determined_type_values = Some(ManifoldDataType::String);
+
+        record_field
+            .fields
+            .insert("name".to_string(), contact_name_field);
+        record_field
+            .fields
+            .insert("tel".to_string(), contact_tel_field);
+        record_field
+            .fields
+            .insert("emails".to_string(), emails_field);
+
+        // Add the record field to the array field
+        array_of_records
+            .fields
+            .insert("0".to_string(), record_field);
+
+        // Add the array field to the root metadata
+        metadata
+            .fields
+            .insert("contacts".to_string(), array_of_records);
+
+        let columns = ManifoldHive::convert_mfd_to_hive(&metadata).unwrap();
+
+        // Check that we have the correct columns
+        assert_eq!(columns.len(), 2); // name and contacts
+
+        // Find the contacts column
+        let contacts_column = columns.iter().find(|col| col.name == "contacts").unwrap();
+
+        // Check the structure of the array<struct> type with the nested array
+        let type_str = contacts_column.r#type().unwrap();
+        assert!(type_str.starts_with("array<"));
+        assert!(type_str.contains("name:string"));
+        assert!(type_str.contains("tel:int"));
+        assert!(type_str.contains("emails:array<string>"));
+    }
+
+    #[test]
+    fn test_convert_mfd_to_hive_primitive_array_in_record() {
+        // Create a record with a primitive array
+        let mut metadata = OutputMetadata::new();
+        metadata.out_field_name = "root".to_string();
+        metadata.determined_type = ManifoldDataType::Record;
+
+        // Create the primitive array field
+        let mut array_field = OutputMetadata::new();
+        array_field.out_field_name = "x_axis_linear_mean".to_string();
+        array_field.determined_type = ManifoldDataType::Array;
+        array_field.determined_type_values = Some(ManifoldDataType::Double);
+
+        // Create the parent record
+        let mut record_field = OutputMetadata::new();
+        record_field.out_field_name = "imu".to_string();
+        record_field.determined_type = ManifoldDataType::Record;
+        record_field
+            .fields
+            .insert("x_axis_linear_mean".to_string(), array_field);
+
+        metadata.fields.insert("imu".to_string(), record_field);
+
+        // Convert to Hive schema
+        let columns = ManifoldHive::convert_mfd_to_hive(&metadata).unwrap();
+
+        // Check the result
+        assert_eq!(columns.len(), 1);
+
+        // Find the imu column
+        let column = &columns[0];
+        assert_eq!(column.name, "imu");
+
+        // Extract the struct definition
+        let type_str = column.r#type().unwrap();
+
+        // Check that the struct contains the array field
+        assert!(type_str.starts_with("struct<"));
+        assert!(type_str.contains("x_axis_linear_mean:array<double>"));
+    }
+
+    #[test]
+    fn unknown_dest_type_fails_closed() {
+        let mut root = OutputMetadata::new();
+        root.determined_type = ManifoldDataType::Record;
+        let mut field = OutputMetadata::new();
+        field.out_field_name = "mystery".into();
+        field.determined_type = ManifoldDataType::Unknown;
+        root.fields.insert("mystery".into(), field);
+        let err = ManifoldHive::convert_mfd_to_hive(&root).unwrap_err();
+        assert!(err.contains("no Hive primitive type"), "{err}");
+    }
+
+    #[test]
+    fn map_missing_value_type_fails_closed() {
+        let mut root = OutputMetadata::new();
+        root.determined_type = ManifoldDataType::Record;
+        let mut field = OutputMetadata::new();
+        field.out_field_name = "attrs".into();
+        field.determined_type = ManifoldDataType::Map;
+        root.fields.insert("attrs".into(), field);
+        let err = ManifoldHive::convert_mfd_to_hive(&root).unwrap_err();
+        assert!(err.contains("missing a value type"), "{err}");
+    }
+
+    #[test]
+    fn empty_record_publishes_struct_marker() {
+        let mut root = OutputMetadata::new();
+        root.determined_type = ManifoldDataType::Record;
+        let mut field = OutputMetadata::new();
+        field.out_field_name = "consent".into();
+        field.determined_type = ManifoldDataType::Record;
+        root.fields.insert("consent".into(), field);
+        let columns = ManifoldHive::convert_mfd_to_hive(&root).unwrap();
+        assert_eq!(columns.len(), 1);
+        assert_eq!(
+            columns[0].r#type().unwrap(),
+            format!("struct<{EMPTY_STRUCT_MARKER_FIELD}:boolean>")
+        );
+    }
+
+    #[test]
+    fn map_of_record_publishes_nested_struct() {
+        let mut root = OutputMetadata::new();
+        root.determined_type = ManifoldDataType::Record;
+        let mut map = OutputMetadata::new();
+        map.out_field_name = "attrs".into();
+        map.determined_type = ManifoldDataType::Map;
+        map.determined_type_values = Some(ManifoldDataType::Record);
+        let mut name = OutputMetadata::new();
+        name.out_field_name = "name".into();
+        name.determined_type = ManifoldDataType::String;
+        map.fields.insert("name".into(), name);
+        root.fields.insert("attrs".into(), map);
+        let columns = ManifoldHive::convert_mfd_to_hive(&root).unwrap();
+        assert_eq!(columns.len(), 1);
+        assert_eq!(
+            columns[0].r#type().unwrap(),
+            "map<string,struct<name:string>>"
+        );
+    }
+
+    #[test]
+    fn array_of_map_missing_nested_metadata_fails_closed() {
+        let mut root = OutputMetadata::new();
+        root.determined_type = ManifoldDataType::Record;
+        let mut array = OutputMetadata::new();
+        array.out_field_name = "items".into();
+        array.determined_type = ManifoldDataType::Array;
+        array.determined_type_values = Some(ManifoldDataType::Map);
+        root.fields.insert("items".into(), array);
+        let err = ManifoldHive::convert_mfd_to_hive(&root).unwrap_err();
+        assert!(err.contains("missing nested metadata"), "{err}");
+    }
+}

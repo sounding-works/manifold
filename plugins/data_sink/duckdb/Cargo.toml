@@ -1,0 +1,42 @@
+[package]
+name = "mfd-plugin-data-sink-duckdb"
+version = "0.2.17"
+edition = "2021"
+
+[[bin]]
+name = "mfd-plugin-data-sink-duckdb"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_derive.workspace = true
+mfd-runtime-sdk.workspace = true
+mfd-iceberg-writer = { path = "../../../crates/mfd-iceberg-writer" }
+mfd-iceberg-catalog = { path = "../../../crates/mfd-iceberg-catalog" }
+mfd-iceberg-catalog-fs = { path = "../../../crates/mfd-iceberg-catalog-fs" }
+iceberg = "0.9.1"
+
+[dev-dependencies]
+serde_json.workspace = true
+tempfile = "3"
+
+[package.metadata.mfd-plugin]
+kind = "DataSink"
+plugin_name = "Duckdb"
+
+[package.metadata.mfd-plugin.sink_capability]
+name = "Duckdb"
+max_sessions_per_child = 1
+guarantee_tier = "CdcEncodedOnly"
+can_manage_mfd_columns = false
+can_maintain_tombstone_tables = false
+can_compare_order_tokens = false
+supports_transactions = true
+retry_semantics = "TransactionalIdempotent"
+grouping_support = "FinalStateBatches"
+supports_merge_by_key = false
+supports_replace_partition = false
+supports_replace_table = true
+supports_primary_key_metadata = false

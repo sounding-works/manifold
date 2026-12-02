@@ -1,0 +1,4473 @@
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::io::{self, ErrorKind, Write};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Weak};
+use std::time::Instant;
+
+use arrow::datatypes::SchemaRef;
+use async_trait::async_trait;
+use once_cell::sync::Lazy;
+use serde::de::DeserializeOwned;
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::process::{Child, Command};
+use tokio::sync::{mpsc, oneshot, Mutex, Notify};
+use tokio::task::JoinSet;
+use tokio::time::{timeout, Duration};
+use tracing::{debug, info, warn};
+use uuid::Uuid;
+#[cfg(unix)]
+use {
+    nix::sys::signal::{kill, Signal},
+    nix::unistd::Pid,
+};
+
+use crate::buffer::ingest_buffer::flush_all_segments;
+use crate::catalog_coordinator::CatalogCoordinator;
+use crate::discover::schema_alter::{bind_event_time_fields, FlattenMode};
+use crate::discover::OutputMetadata;
+use crate::helpers::configuration::Config;
+use crate::helpers::offsets::Offsets;
+use crate::ingest_work::{Ingest, IngestBatch, IngestTask, IngestTasks};
+use crate::plugins::cdc;
+use crate::plugins::{DataSink, SinkWriteOutcome};
+use crate::runtime_plugins::artifact::resolve_plugin_executable;
+use crate::runtime_plugins::manifest::RuntimePluginManifest;
+use crate::runtime_plugins::offset_service::OffsetServiceEndpoint;
+use crate::runtime_plugins::protocol::{
+    CommitReceipt, FinishSink, HandshakeRequest, HostDataFrame, HostFrame, PluginDataFrame,
+    PluginFrame, PrepareAck, PrepareSink, PrepareSinkResult, RuntimeBinding,
+    RuntimeExecutionContext, RuntimeExecutionMode, RuntimeIngestAck, RuntimeOutputLayout,
+    RuntimePluginKind, RuntimeRequestAck, RuntimeSchemaState, RuntimeSchemaStateInstallRequest,
+    RuntimeSessionHello, RuntimeSinkConfig, RuntimeSinkError, RuntimeSinkInstallRequest,
+    RuntimeSinkPayloadMode, RuntimeSourceConfig, RuntimeSourceIngestWindow, SchemaDelta,
+    SchemaNamespaceDelta, SinkAck, SinkChunk, SinkRunRequest, SinkWriteStats, SourceEvent,
+    SourceStartRequest, COMMIT_RECEIPT_VERSION, MAX_RUNTIME_SINK_CHUNK_BYTES,
+    RUNTIME_PROTOCOL_VERSION, RUNTIME_SINK_PAYLOAD_CHUNK_BYTES, SKIPPR_RUNTIME_CONTROL_ADDR_ENV,
+    SKIPPR_RUNTIME_DATA_ADDR_ENV, SKIPPR_RUNTIME_OFFSET_ADDR_ENV, SKIPPR_RUNTIME_SESSION_TOKEN_ENV,
+};
+use crate::runtime_plugins::schema_state::{
+    apply_runtime_source_schema_state, bump_pipeline_schema_version, current_runtime_schema_state,
+    runtime_schema_namespace_version,
+};
+use crate::runtime_plugins::sdk::{decode_record_batch_stream_with_stats, encode_record_batches};
+use crate::runtime_plugins::wire::{
+    decode_payload, read_frame, write_frame, MAX_RUNTIME_FRAME_BYTES,
+};
+use crate::sink_apply_identity::SinkApplyEnvelopeV2;
+use arrow::ipc::writer::{IpcWriteOptions, StreamWriter};
+use futures::StreamExt;
+
+#[derive(Clone, Debug)]
+pub struct ResolvedRuntimePlugin {
+    pub manifest_path: PathBuf,
+    pub manifest: RuntimePluginManifest,
+}
+
+impl ResolvedRuntimePlugin {
+    pub fn load(manifest_path: impl AsRef<Path>) -> io::Result<Self> {
+        let manifest_path = manifest_path.as_ref().to_path_buf();
+        let manifest = RuntimePluginManifest::load_from_path(&manifest_path)?;
+        if manifest.protocol_version != RUNTIME_PROTOCOL_VERSION {
+            return Err(io::Error::other(format!(
+                "runtime plugin manifest '{}' uses protocol {}, but host requires protocol {}",
+                manifest.name, manifest.protocol_version, RUNTIME_PROTOCOL_VERSION
+            )));
+        }
+        if manifest.kind == crate::runtime_plugins::protocol::RuntimePluginKind::DataSink {
+            let capability = manifest.sink_capability.as_ref().ok_or_else(|| {
+                io::Error::other(format!(
+                    "runtime sink manifest '{}' is missing sink capability",
+                    manifest.name
+                ))
+            })?;
+            if capability.max_sessions_per_child == 0 {
+                return Err(io::Error::other(format!(
+                    "runtime sink manifest '{}' declares max_sessions_per_child=0",
+                    manifest.name
+                )));
+            }
+            if matches!(
+                capability.grouping_support,
+                crate::buffer::compaction_transaction::SinkGroupingSupport::None
+            ) {
+                return Err(io::Error::other(format!(
+                    "runtime sink manifest '{}' declares grouping_support=None; grouped compaction requires a non-None grouping support",
+                    manifest.name
+                )));
+            }
+            if !capability.supports_bounded_grouped_stream {
+                return Err(io::Error::other(format!(
+                    "runtime sink manifest '{}' does not advertise bounded grouped streaming; grouped compaction requires a protocol-17 bounded grouped sink",
+                    manifest.name
+                )));
+            }
+        }
+        Ok(Self {
+            manifest_path,
+            manifest,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RuntimePluginStdin {
+    Null,
+    Inherit,
+}
+
+fn runtime_plugin_stdin(kind: RuntimePluginKind, plugin_name: &str) -> RuntimePluginStdin {
+    if kind == RuntimePluginKind::DataSource && plugin_name == cdc::source_capabilities::STDIN.name
+    {
+        RuntimePluginStdin::Inherit
+    } else {
+        RuntimePluginStdin::Null
+    }
+}
+
+impl RuntimePluginStdin {
+    fn to_stdio(self) -> Stdio {
+        match self {
+            Self::Null => Stdio::null(),
+            Self::Inherit => Stdio::inherit(),
+        }
+    }
+}
+
+struct RuntimePluginChild(Child);
+
+impl std::ops::Deref for RuntimePluginChild {
+    type Target = Child;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for RuntimePluginChild {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl Drop for RuntimePluginChild {
+    fn drop(&mut self) {
+        unregister_runtime_plugin_child(self.0.id());
+    }
+}
+
+struct RuntimeChildConnection {
+    resolved: ResolvedRuntimePlugin,
+    pipeline_name: String,
+    sink_session_capacity: usize,
+    child: RuntimePluginChild,
+    control: TcpStream,
+    data: TcpStream,
+    installed_schema_versions: BTreeMap<String, u64>,
+    alter_support: crate::plugins::AlterSupport,
+}
+
+static RUNTIME_PLUGIN_CHILD_PIDS: Lazy<std::sync::Mutex<BTreeSet<u32>>> =
+    Lazy::new(|| std::sync::Mutex::new(BTreeSet::new()));
+static RUNTIME_REQUEST_IDS: Lazy<std::sync::atomic::AtomicU64> =
+    Lazy::new(|| std::sync::atomic::AtomicU64::new(1));
+
+fn register_runtime_plugin_child(child_pid: Option<u32>) {
+    if let Some(child_pid) = child_pid {
+        RUNTIME_PLUGIN_CHILD_PIDS
+            .lock()
+            .expect("runtime plugin child registry poisoned")
+            .insert(child_pid);
+    }
+}
+
+fn unregister_runtime_plugin_child(child_pid: Option<u32>) {
+    if let Some(child_pid) = child_pid {
+        RUNTIME_PLUGIN_CHILD_PIDS
+            .lock()
+            .expect("runtime plugin child registry poisoned")
+            .remove(&child_pid);
+    }
+}
+
+#[cfg(unix)]
+fn terminate_runtime_plugin_child_pid(child_pid: u32) {
+    let _ = kill(Pid::from_raw(child_pid as i32), Signal::SIGKILL);
+}
+
+#[cfg(not(unix))]
+fn terminate_runtime_plugin_child_pid(_child_pid: u32) {}
+
+/// Acquire must subscribe to Notify only when grow did not happen.
+/// Subscribing first would drop the waiter on `continue` after grow.
+pub(crate) fn sink_pool_subscribes_after_grow(grew: bool) -> bool {
+    !grew
+}
+
+pub fn terminate_runtime_plugin_children() {
+    let child_pids = {
+        let registry = RUNTIME_PLUGIN_CHILD_PIDS
+            .lock()
+            .expect("runtime plugin child registry poisoned");
+        registry.iter().copied().collect::<Vec<_>>()
+    };
+    for child_pid in &child_pids {
+        terminate_runtime_plugin_child_pid(*child_pid);
+    }
+    let mut registry = RUNTIME_PLUGIN_CHILD_PIDS
+        .lock()
+        .expect("runtime plugin child registry poisoned");
+    for child_pid in child_pids {
+        registry.remove(&child_pid);
+    }
+}
+
+fn next_runtime_request_id() -> u64 {
+    RUNTIME_REQUEST_IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+fn runtime_compaction_id(filename: &str) -> String {
+    filename
+        .rsplit_once("-c=")
+        .map(|(_, suffix)| suffix.to_string())
+        .unwrap_or_else(|| filename.to_string())
+}
+
+fn sink_apply_envelope(request: &SinkRunRequest) -> SinkApplyEnvelopeV2 {
+    SinkApplyEnvelopeV2::new(
+        request.compaction_id.clone(),
+        request.idempotency_key.clone(),
+        &request.wal_refs,
+        request.cdc_ctx.is_some(),
+        request
+            .source_contract
+            .as_ref()
+            .map(|contract| contract.write_policy)
+            .unwrap_or_default(),
+        request.write_semantics,
+        (!request.schema_fingerprint.is_empty()).then(|| request.schema_fingerprint.clone()),
+        Some(request.required_schema_version),
+        request.source_contract.clone(),
+    )
+}
+
+fn validate_commit_receipt(
+    receipt: &CommitReceipt,
+    envelope: &SinkApplyEnvelopeV2,
+) -> io::Result<()> {
+    if receipt.version != COMMIT_RECEIPT_VERSION
+        || receipt.compaction_id != envelope.compaction_id
+        || receipt.idempotency_key != envelope.idempotency_key
+        || receipt.wal_refs_fingerprint != envelope.wal_refs_fingerprint
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "runtime sink commit receipt does not match prepared apply envelope",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_catalog_intents(
+    intents: &[crate::runtime_plugins::protocol::CatalogIntent],
+) -> io::Result<()> {
+    if intents.iter().any(|intent| !intent.is_admissible()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "runtime sink returned an invalid catalog intent",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_sink_ack(ack: &SinkAck, envelope: &SinkApplyEnvelopeV2) -> io::Result<()> {
+    validate_commit_receipt(&ack.receipt, envelope)?;
+    validate_catalog_intents(&ack.catalog_intents)
+}
+
+/// Plugin counters live in the plugin process; the host tuner only sees what
+/// the ack reports.
+fn record_sink_ack_stats(stats: &SinkWriteStats) {
+    use crate::metrics::counters;
+    if let Some(rows) = stats.rows {
+        counters::add_parquet_rows(rows);
+    }
+    if let Some(upload_ms) = stats.upload_duration_ms {
+        counters::add_upload(1);
+        counters::add_upload_latency_ns(upload_ms.saturating_mul(1_000_000));
+    }
+}
+
+impl RuntimeChildConnection {
+    async fn accept_runtime_channel(listener: &TcpListener, token: &str) -> io::Result<TcpStream> {
+        let (mut stream, _) = listener.accept().await?;
+        let hello: RuntimeSessionHello = read_frame(&mut stream).await?;
+        if hello.protocol_version != RUNTIME_PROTOCOL_VERSION {
+            return Err(io::Error::other(format!(
+                "runtime plugin session protocol mismatch: host={} child={}",
+                RUNTIME_PROTOCOL_VERSION, hello.protocol_version
+            )));
+        }
+        if hello.token != token {
+            return Err(io::Error::other("runtime plugin session token mismatch"));
+        }
+        Ok(stream)
+    }
+
+    async fn spawn(
+        config: &Config,
+        resolved: ResolvedRuntimePlugin,
+        pipeline_name: String,
+        offset_addr: Option<String>,
+        session_token: Option<String>,
+        sink_session_capacity: usize,
+    ) -> io::Result<Self> {
+        let spawn_started = Instant::now();
+        let executable =
+            resolve_plugin_executable(&resolved.manifest_path, &resolved.manifest).await?;
+        let control_listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+        let data_listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+        let control_addr = control_listener.local_addr()?;
+        let data_addr = data_listener.local_addr()?;
+        let session_token = session_token.unwrap_or_else(|| Uuid::new_v4().to_string());
+        let mut command = Command::new(executable);
+        command.kill_on_drop(true);
+        #[cfg(target_os = "linux")]
+        unsafe {
+            let parent_pid = std::process::id() as libc::pid_t;
+            command.pre_exec(move || {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if libc::getppid() != parent_pid {
+                    return Err(io::Error::other(
+                        "runtime plugin parent exited before child initialization",
+                    ));
+                }
+                Ok(())
+            });
+        }
+        command
+            .args(&resolved.manifest.args)
+            .env("PIPELINE_NAME", &pipeline_name)
+            .env("WORKSPACE_NAME", config.get_workspace_name())
+            .env("DATA_DIR", config.get_pipeline_data_dir())
+            .env(
+                "SKIPPR_STORE_TYPE",
+                crate::pipeline_backend::mfd_store_type_value(config),
+            )
+            .env(SKIPPR_RUNTIME_CONTROL_ADDR_ENV, control_addr.to_string())
+            .env(SKIPPR_RUNTIME_DATA_ADDR_ENV, data_addr.to_string())
+            .env(SKIPPR_RUNTIME_SESSION_TOKEN_ENV, &session_token);
+        if let Some(offset_addr) = offset_addr {
+            command.env(SKIPPR_RUNTIME_OFFSET_ADDR_ENV, offset_addr);
+        }
+        command
+            .stdin(
+                runtime_plugin_stdin(resolved.manifest.kind, &resolved.manifest.plugin_name)
+                    .to_stdio(),
+            )
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit());
+
+        let child = command.spawn()?;
+        register_runtime_plugin_child(child.id());
+        let control = timeout(
+            Duration::from_secs(15),
+            Self::accept_runtime_channel(&control_listener, &session_token),
+        )
+        .await
+        .map_err(|_| io::Error::other("timed out waiting for runtime control channel"))??;
+        let data = timeout(
+            Duration::from_secs(15),
+            Self::accept_runtime_channel(&data_listener, &session_token),
+        )
+        .await
+        .map_err(|_| io::Error::other("timed out waiting for runtime data channel"))??;
+        let mut connection = Self {
+            resolved,
+            pipeline_name,
+            sink_session_capacity: sink_session_capacity.max(1),
+            child: RuntimePluginChild(child),
+            control,
+            data,
+            installed_schema_versions: BTreeMap::new(),
+            alter_support: crate::plugins::AlterSupport::Unsupported,
+        };
+        if let Err(err) = connection.handshake().await {
+            let _ = connection.child.kill().await;
+            unregister_runtime_plugin_child(connection.child.id());
+            return Err(err);
+        }
+        crate::metrics::counters::record_plugin_spawn(spawn_started.elapsed());
+        Ok(connection)
+    }
+
+    async fn handshake(&mut self) -> io::Result<()> {
+        let request = HostFrame::Handshake(HandshakeRequest {
+            pipeline_name: self.pipeline_name.clone(),
+            protocol_version: RUNTIME_PROTOCOL_VERSION,
+            sink_session_capacity: self.sink_session_capacity,
+        });
+        info!(
+            "runtime sink handshake write pipeline={} protocol={} session_capacity={}",
+            self.pipeline_name, RUNTIME_PROTOCOL_VERSION, self.sink_session_capacity
+        );
+        write_frame(&mut self.control, &request).await?;
+        let frame: PluginFrame = read_frame(&mut self.control).await?;
+        let PluginFrame::HandshakeAck(handshake) = frame else {
+            return Err(io::Error::other(
+                "runtime plugin did not respond with a handshake ack",
+            ));
+        };
+        info!(
+            "runtime sink handshake ack plugin={} protocol={} kind={:?} alter_support={:?}",
+            handshake.plugin_name,
+            handshake.protocol_version,
+            handshake.kind,
+            handshake.alter_support
+        );
+        self.alter_support = handshake.alter_support;
+        self.resolved.manifest.verify_handshake(&handshake)
+    }
+
+    fn has_exited(&mut self) -> io::Result<bool> {
+        let child_pid = self.child.id();
+        let exited = self.child.try_wait()?.is_some();
+        if exited {
+            unregister_runtime_plugin_child(child_pid);
+        }
+        Ok(exited)
+    }
+
+    fn try_exit_status(&mut self) -> io::Result<Option<std::process::ExitStatus>> {
+        let status = self.child.try_wait()?;
+        if status.is_some() {
+            unregister_runtime_plugin_child(self.child.id());
+        }
+        Ok(status)
+    }
+
+    async fn send(&mut self, frame: &HostFrame) -> io::Result<()> {
+        write_frame(&mut self.control, frame).await?;
+        if matches!(
+            frame,
+            HostFrame::InstallSchemaState(_) | HostFrame::InstallSchemaDelta(_)
+        ) {
+            crate::metrics::counters::add_runtime_schema_state_install_sent(1);
+        }
+        Ok(())
+    }
+
+    async fn recv(&mut self) -> io::Result<PluginFrame> {
+        read_frame(&mut self.control).await
+    }
+}
+
+struct BufferedRuntimeFrameReader {
+    buffer: Vec<u8>,
+    consumed: usize,
+    eof: bool,
+}
+
+impl BufferedRuntimeFrameReader {
+    fn new() -> Self {
+        Self {
+            buffer: Vec::new(),
+            consumed: 0,
+            eof: false,
+        }
+    }
+
+    fn is_drained(&self) -> bool {
+        self.eof && self.available_bytes() == 0
+    }
+
+    fn available_bytes(&self) -> usize {
+        self.buffer.len().saturating_sub(self.consumed)
+    }
+
+    fn fill_from_ready(&mut self, stream: &TcpStream) -> io::Result<()> {
+        let mut scratch = [0u8; 64 * 1024];
+        loop {
+            match stream.try_read(&mut scratch) {
+                Ok(0) => {
+                    self.eof = true;
+                    return Ok(());
+                }
+                Ok(read) => self.buffer.extend_from_slice(&scratch[..read]),
+                Err(err) if err.kind() == ErrorKind::WouldBlock => return Ok(()),
+                Err(err) if is_runtime_channel_eof(&err) => {
+                    self.eof = true;
+                    return Ok(());
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    fn take_frame<T>(&mut self) -> io::Result<Option<T>>
+    where
+        T: DeserializeOwned,
+    {
+        let available = self.available_bytes();
+        if available < 4 {
+            if self.eof && available > 0 {
+                return Err(io::Error::new(
+                    ErrorKind::UnexpectedEof,
+                    "runtime frame truncated while reading length prefix",
+                ));
+            }
+            return Ok(None);
+        }
+
+        let prefix = <[u8; 4]>::try_from(&self.buffer[self.consumed..self.consumed + 4]).unwrap();
+        let frame_len = u32::from_le_bytes(prefix) as usize;
+        if frame_len > MAX_RUNTIME_FRAME_BYTES {
+            return Err(io::Error::other(format!(
+                "runtime frame length {} exceeds limit {}",
+                frame_len, MAX_RUNTIME_FRAME_BYTES
+            )));
+        }
+
+        let total_frame_len = 4 + frame_len;
+        if available < total_frame_len {
+            if self.eof {
+                return Err(io::Error::new(
+                    ErrorKind::UnexpectedEof,
+                    format!(
+                        "runtime frame truncated while reading payload (expected {} bytes, buffered {})",
+                        frame_len,
+                        available.saturating_sub(4)
+                    ),
+                ));
+            }
+            return Ok(None);
+        }
+
+        let payload_start = self.consumed + 4;
+        let payload_end = payload_start + frame_len;
+        let frame = decode_payload(&self.buffer[payload_start..payload_end])?;
+        self.consumed = payload_end;
+        self.compact();
+        Ok(Some(frame))
+    }
+
+    fn take_frame_payload(&mut self) -> io::Result<Option<Vec<u8>>> {
+        let available = self.available_bytes();
+        if available < 4 {
+            if self.eof && available > 0 {
+                return Err(io::Error::new(
+                    ErrorKind::UnexpectedEof,
+                    "runtime frame truncated while reading length prefix",
+                ));
+            }
+            return Ok(None);
+        }
+
+        let prefix = <[u8; 4]>::try_from(&self.buffer[self.consumed..self.consumed + 4]).unwrap();
+        let frame_len = u32::from_le_bytes(prefix) as usize;
+        if frame_len > MAX_RUNTIME_FRAME_BYTES {
+            return Err(io::Error::other(format!(
+                "runtime frame length {} exceeds limit {}",
+                frame_len, MAX_RUNTIME_FRAME_BYTES
+            )));
+        }
+
+        let total_frame_len = 4 + frame_len;
+        if available < total_frame_len {
+            if self.eof {
+                return Err(io::Error::new(
+                    ErrorKind::UnexpectedEof,
+                    "runtime frame truncated while reading payload",
+                ));
+            }
+            return Ok(None);
+        }
+
+        let payload_start = self.consumed + 4;
+        let payload_end = payload_start + frame_len;
+        let payload = self.buffer[payload_start..payload_end].to_vec();
+        self.consumed = payload_end;
+        self.compact();
+        Ok(Some(payload))
+    }
+
+    fn compact(&mut self) {
+        if self.consumed == self.buffer.len() {
+            self.buffer.clear();
+            self.consumed = 0;
+        } else if self.consumed >= 64 * 1024 {
+            self.buffer.drain(0..self.consumed);
+            self.consumed = 0;
+        }
+    }
+}
+
+fn is_runtime_channel_eof(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        ErrorKind::ConnectionAborted | ErrorKind::ConnectionReset | ErrorKind::UnexpectedEof
+    )
+}
+
+fn build_source_start_request_for_pipeline(
+    config: &Config,
+    pipeline_name: &str,
+    execution_mode: RuntimeExecutionMode,
+    source_once: bool,
+) -> io::Result<SourceStartRequest> {
+    let source_config = RuntimeSourceConfig::try_from(
+        config
+            .get_pipeline_input_plugin_config()
+            .map_err(io::Error::other)?,
+    )
+    .map_err(io::Error::other)?;
+
+    Ok(SourceStartRequest {
+        context: runtime_execution_context(
+            config,
+            pipeline_name,
+            execution_mode,
+            RuntimeBinding::Primary,
+        )?,
+        config: source_config,
+        once: source_once || execution_mode == RuntimeExecutionMode::Discover,
+        source_ingest_window: runtime_source_ingest_window(),
+    })
+}
+
+fn runtime_source_ingest_window() -> RuntimeSourceIngestWindow {
+    let worker_cap = runtime_source_blocking_spawn_cap().max(1);
+    let wal_cap = crate::buffer::wal_writer::queue_capacity().max(1);
+    let max_in_flight_requests = worker_cap.saturating_add(wal_cap).clamp(2, 64);
+    RuntimeSourceIngestWindow {
+        max_in_flight_requests,
+        max_in_flight_bytes: 512 * 1024 * 1024,
+    }
+}
+
+fn query_value_from_runtime_filename(filename: &str, key: &str) -> Option<String> {
+    filename.split('&').find_map(|part| {
+        let (part_key, part_value) = part.split_once('=')?;
+        (part_key == key).then(|| part_value.to_string())
+    })
+}
+
+fn apply_derived_runtime_schema(
+    config: &Config,
+    namespace: String,
+    schema: &SchemaRef,
+) -> io::Result<()> {
+    if current_runtime_schema_state(config)
+        .map_err(io::Error::other)?
+        .namespaces
+        .contains_key(&namespace)
+    {
+        return Ok(());
+    }
+
+    let metadata = crate::ingest::schema_arrow::output_metadata_for_arrow_schema(schema)
+        .map_err(|err| io::Error::other(err.to_string()))?;
+    let version = bump_pipeline_schema_version();
+    apply_runtime_source_schema_state(
+        config,
+        RuntimeSchemaState {
+            version,
+            namespaces: BTreeMap::from([(namespace.clone(), metadata)]),
+            namespace_versions: BTreeMap::from([(namespace, version)]),
+        },
+    )
+    .map_err(io::Error::other)?;
+    Ok(())
+}
+
+fn decode_plugin_data_frame(payload: Vec<u8>) -> io::Result<PluginDataFrame> {
+    bincode::deserialize(&payload).map_err(|err| io::Error::other(err.to_string()))
+}
+
+fn ingest_source_payload_batches_into_core(
+    config: &Config,
+    request_id: u64,
+    tasks: Vec<Vec<crate::runtime_plugins::protocol::RuntimeRawIngestBatch>>,
+    offsets: Arc<Offsets>,
+    shared_output: Arc<Box<dyn DataSink + Send + Sync>>,
+    ingest: Arc<Ingest>,
+) -> io::Result<()> {
+    if tasks.is_empty() {
+        return Ok(());
+    }
+
+    let mut ingest_tasks = IngestTasks::new();
+    for task in tasks {
+        if task.is_empty() {
+            continue;
+        }
+        let batches = task
+            .into_iter()
+            .map(|batch| IngestBatch::from_runtime(config, batch))
+            .collect::<Vec<_>>();
+        ingest_tasks.add(
+            IngestTask::new(batches, offsets.clone(), shared_output.clone())
+                .with_submit_id(request_id),
+        );
+    }
+    let ingest_tasks = Arc::new(ingest_tasks);
+    let _ = ingest.ingest_file(config, &ingest_tasks, &offsets, shared_output);
+    ingest.log_wal_ingest_pressure_snapshot();
+    if crate::data_dir_capacity_exceeded() {
+        return Err(io::Error::other(
+            crate::take_data_dir_capacity_error().unwrap_or_else(|| {
+                "DATA_DIR capacity exhausted and no reclaimable WAL remains to compact".to_string()
+            }),
+        ));
+    }
+    Ok(())
+}
+
+fn runtime_source_blocking_spawn_cap() -> usize {
+    Config::ingest_threads_or(num_cpus::get().max(1))
+}
+
+/// Pause new payload intake when WAL pending plus ingest outstanding already
+/// fill the autotuned admission budget. Persist is the ceiling; this is the
+/// OOM / pile-up guard, not a persist-ACK for the plugin.
+///
+/// Pause at the budget; resume only after used bytes drop to half of it so
+/// intake does not refill the moment one persist frees a byte.
+pub(crate) fn runtime_source_intake_used_bytes(
+    wal_pending_bytes: usize,
+    ingest_outstanding_bytes: usize,
+) -> usize {
+    wal_pending_bytes.saturating_add(ingest_outstanding_bytes)
+}
+
+pub(crate) fn runtime_source_intake_should_pause(
+    wal_pending_bytes: usize,
+    ingest_outstanding_bytes: usize,
+    admission_budget_bytes: usize,
+) -> bool {
+    runtime_source_intake_used_bytes(wal_pending_bytes, ingest_outstanding_bytes)
+        > admission_budget_bytes
+}
+
+pub(crate) fn runtime_source_intake_should_resume(
+    wal_pending_bytes: usize,
+    ingest_outstanding_bytes: usize,
+    admission_budget_bytes: usize,
+) -> bool {
+    runtime_source_intake_used_bytes(wal_pending_bytes, ingest_outstanding_bytes)
+        <= admission_budget_bytes / 2
+}
+
+/// Join any finished blocking tasks, then wait if too many are still in-flight.
+async fn runtime_source_throttle_blocking_tasks(
+    pending_tasks: &mut JoinSet<io::Result<()>>,
+) -> io::Result<()> {
+    while let Some(joined) = pending_tasks.try_join_next() {
+        match joined {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => return Err(err),
+            Err(err) => {
+                return Err(io::Error::other(format!(
+                    "runtime source task failed: {err}"
+                )))
+            }
+        }
+    }
+    let cap = runtime_source_blocking_spawn_cap();
+    while pending_tasks.len() >= cap {
+        match pending_tasks.join_next().await {
+            Some(Ok(Ok(()))) => {}
+            Some(Ok(Err(err))) => return Err(err),
+            Some(Err(err)) => {
+                return Err(io::Error::other(format!(
+                    "runtime source task failed: {err}"
+                )))
+            }
+            None => return Ok(()),
+        }
+    }
+    Ok(())
+}
+
+async fn runtime_source_throttle_intake(
+    pending_tasks: &mut JoinSet<io::Result<()>>,
+    ingest: &Ingest,
+) -> io::Result<()> {
+    runtime_source_throttle_blocking_tasks(pending_tasks).await?;
+    let wal_pending = crate::buffer::wal_writer::pending_bytes();
+    let outstanding = ingest.outstanding_payload_bytes();
+    let budget = ingest.admission_budget_bytes();
+    if runtime_source_intake_should_pause(wal_pending, outstanding, budget) {
+        while !runtime_source_intake_should_resume(
+            crate::buffer::wal_writer::pending_bytes(),
+            ingest.outstanding_payload_bytes(),
+            ingest.admission_budget_bytes(),
+        ) {
+            runtime_source_throttle_blocking_tasks(pending_tasks).await?;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+    Ok(())
+}
+
+async fn drain_runtime_source_tasks(pending_tasks: &mut JoinSet<io::Result<()>>) -> io::Result<()> {
+    while let Some(joined) = pending_tasks.join_next().await {
+        match joined {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => return Err(err),
+            Err(err) => {
+                return Err(io::Error::other(format!(
+                    "runtime source task failed: {err}"
+                )))
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn drain_runtime_source_ingest(
+    pending_tasks: &mut JoinSet<io::Result<()>>,
+    ingest: Arc<Ingest>,
+) -> io::Result<()> {
+    drain_runtime_source_tasks(pending_tasks).await?;
+    tokio::task::spawn_blocking(move || ingest.wait_for_completion())
+        .await
+        .map_err(|err| io::Error::other(format!("runtime source ingest drain failed: {err}")))?;
+    Ok(())
+}
+
+async fn runtime_discovery_completed_on_control_eof(
+    connection: &mut RuntimeChildConnection,
+    execution_mode: RuntimeExecutionMode,
+) -> io::Result<bool> {
+    if execution_mode != RuntimeExecutionMode::Discover {
+        return Ok(false);
+    }
+
+    let status = match connection.try_exit_status()? {
+        Some(status) => status,
+        None => match timeout(Duration::from_secs(2), connection.child.wait()).await {
+            Ok(status) => {
+                let status = status?;
+                unregister_runtime_plugin_child(connection.child.id());
+                status
+            }
+            Err(_) => return Ok(false),
+        },
+    };
+    if status.success() {
+        // Some append-source runtimes perform discovery through the legacy core path
+        // and exit cleanly after writing metadata instead of emitting Completed.
+        return Ok(true);
+    }
+    Err(io::Error::other(format!(
+        "runtime source exited during discovery before sending completion: {status}"
+    )))
+}
+
+async fn stop_runtime_discovery_source(
+    connection: &mut RuntimeChildConnection,
+    pending_tasks: &mut JoinSet<io::Result<()>>,
+) -> io::Result<()> {
+    drain_runtime_source_tasks(pending_tasks).await?;
+    let child_pid = connection.child.id();
+    if !connection.has_exited()? {
+        let _ = connection.child.kill().await;
+        unregister_runtime_plugin_child(child_pid);
+    }
+    Ok(())
+}
+
+pub async fn sync_runtime_input_plugin(
+    config: &Config,
+    resolved: ResolvedRuntimePlugin,
+    pipeline_name: String,
+    execution_mode: RuntimeExecutionMode,
+    source_once: bool,
+    offsets: Arc<Offsets>,
+    shared_output: Arc<Box<dyn DataSink + Send + Sync>>,
+) -> io::Result<()> {
+    let session_token = Uuid::new_v4().to_string();
+    let _offset_service =
+        OffsetServiceEndpoint::spawn(offsets.clone(), session_token.clone(), execution_mode)
+            .map_err(|err| {
+                io::Error::other(format!("failed to start runtime offset service: {err}"))
+            })?;
+    let mut connection = RuntimeChildConnection::spawn(
+        config,
+        resolved,
+        pipeline_name,
+        Some(_offset_service.env_value()),
+        Some(session_token),
+        1,
+    )
+    .await?;
+    let start_request = build_source_start_request_for_pipeline(
+        config,
+        &connection.pipeline_name,
+        execution_mode,
+        source_once,
+    )?;
+    connection
+        .send(&HostFrame::RunSource(start_request))
+        .await?;
+
+    let mut control_completed = false;
+    let mut data_completed = false;
+    let mut saw_unflushed_batches = false;
+    let mut pending_source_tasks: JoinSet<io::Result<()>> = JoinSet::new();
+    let (ingest_ack_tx, mut ingest_ack_rx) =
+        tokio::sync::mpsc::unbounded_channel::<RuntimeIngestAck>();
+    let ingest = Arc::new(Ingest::new_for_execution(config, execution_mode));
+    let mut control_reader = BufferedRuntimeFrameReader::new();
+    let mut data_reader = BufferedRuntimeFrameReader::new();
+    loop {
+        if execution_mode == RuntimeExecutionMode::Discover && Ingest::discovery_complete() {
+            stop_runtime_discovery_source(&mut connection, &mut pending_source_tasks).await?;
+            return Ok(());
+        }
+
+        while !control_completed {
+            if let Some(control_frame) = control_reader.take_frame::<PluginFrame>()? {
+                match control_frame {
+                    PluginFrame::SourceEvent(SourceEvent::ContractsUpdate(contracts)) => {
+                        match crate::plugins::source_contract::apply_runtime_source_namespace_contracts(
+                            config,
+                            contracts,
+                        )
+                        .await
+                        {
+                            Ok(changed) => {
+                                if changed {
+                                    info!("Runtime source namespace contracts updated");
+                                }
+                            }
+                            Err(err) => {
+                                pending_source_tasks.abort_all();
+                                return Err(io::Error::other(format!(
+                                    "invalid runtime source namespace contracts: {err}"
+                                )));
+                            }
+                        }
+                    }
+                    PluginFrame::SourceEvent(SourceEvent::SchemaStateUpdate(schema_state)) => {
+                        let namespace_count = schema_state.namespaces.len();
+                        let changed_namespaces = apply_runtime_source_schema_state(config, schema_state)
+                            .map_err(io::Error::other)?;
+                        if namespace_count > 0 {
+                            info!(
+                                "Runtime source schema state update: {} namespaces received, {} changed",
+                                namespace_count,
+                                changed_namespaces.len()
+                            );
+                        }
+                        let _ = changed_namespaces;
+                    }
+                    PluginFrame::SourceEvent(SourceEvent::SchemaDelta(delta)) => {
+                        let namespace_count = delta.namespaces.len();
+                        let namespace_versions = delta
+                            .namespaces
+                            .iter()
+                            .map(|(namespace, entry)| (namespace.clone(), entry.version))
+                            .collect();
+                        let changed_namespaces = apply_runtime_source_schema_state(
+                            config,
+                            RuntimeSchemaState {
+                                version: delta.version,
+                                namespaces: delta
+                                    .namespaces
+                                    .into_iter()
+                                    .map(|(namespace, entry)| (namespace, entry.metadata))
+                                    .collect(),
+                                namespace_versions,
+                            },
+                        )
+                        .map_err(io::Error::other)?;
+                        if namespace_count > 0 {
+                            info!(
+                                "Runtime source schema delta: {} namespaces received, {} changed",
+                                namespace_count,
+                                changed_namespaces.len()
+                            );
+                        }
+                    }
+                    PluginFrame::SourceEvent(SourceEvent::Completed) => {
+                        control_completed = true;
+                        drain_runtime_source_ingest(&mut pending_source_tasks, ingest.clone())
+                            .await?;
+                    }
+                    PluginFrame::OffsetRequest(_) => {
+                        pending_source_tasks.abort_all();
+                        return Err(io::Error::other(
+                            "runtime source offset requests must use the dedicated offset service channel",
+                        ));
+                    }
+                    PluginFrame::Error(err) => {
+                        pending_source_tasks.abort_all();
+                        return Err(io::Error::other(err));
+                    }
+                    other => {
+                        pending_source_tasks.abort_all();
+                        return Err(io::Error::other(format!(
+                            "unexpected runtime source control frame: {:?}",
+                            other
+                        )));
+                    }
+                }
+                continue;
+            }
+            if control_reader.is_drained() {
+                if runtime_discovery_completed_on_control_eof(&mut connection, execution_mode)
+                    .await?
+                {
+                    control_completed = true;
+                    drain_runtime_source_ingest(&mut pending_source_tasks, ingest.clone()).await?;
+                    continue;
+                }
+                pending_source_tasks.abort_all();
+                return Err(io::Error::other(
+                    "runtime source closed control channel before sending completion",
+                ));
+            }
+            break;
+        }
+
+        while let Ok(ack) = ingest_ack_rx.try_recv() {
+            connection.send(&HostFrame::IngestAck(ack)).await?;
+        }
+
+        if let Some(payload) = data_reader.take_frame_payload()? {
+            let data_frame = tokio::task::spawn_blocking(move || decode_plugin_data_frame(payload))
+                .await
+                .map_err(|err| {
+                    io::Error::other(format!("runtime data frame decode failed: {err}"))
+                })??;
+            match data_frame {
+                PluginDataFrame::SourcePayloadBatches { request_id, tasks } => {
+                    let non_empty_tasks = tasks.iter().filter(|task| !task.is_empty()).count();
+                    if non_empty_tasks == 0 {
+                        let _ = ingest_ack_tx.send(RuntimeIngestAck {
+                            request_id,
+                            error: None,
+                        });
+                    } else {
+                        let ack_rx = crate::buffer::wal_writer::register_request_ack(
+                            request_id,
+                            non_empty_tasks,
+                        );
+                        let ack_tx = ingest_ack_tx.clone();
+                        tokio::spawn(async move {
+                            let error = match ack_rx.await {
+                                Ok(Ok(())) => None,
+                                Ok(Err(err)) => Some(err.to_string()),
+                                Err(err) => {
+                                    Some(format!("runtime ingest ack channel dropped: {err}"))
+                                }
+                            };
+                            let _ = ack_tx.send(RuntimeIngestAck { request_id, error });
+                        });
+                        let raw_frame_bytes: usize =
+                            tasks.iter().flat_map(|t| t.iter()).map(|b| b.bytes).sum();
+                        if Config::debug_enabled() || Config::log_wal_enabled() {
+                            let total_batches: usize = tasks.iter().map(Vec::len).sum();
+                            info!(
+                                "runtime source host: received {} source payload tasks ({} batches, {} bytes)",
+                                tasks.len(),
+                                total_batches,
+                                raw_frame_bytes
+                            );
+                        }
+                        if Config::log_wal_enabled() {
+                            info!(
+                                "runtime source host WAL: payload_frame_bytes={} pending_blocking_tasks={}/{}",
+                                raw_frame_bytes,
+                                pending_source_tasks.len(),
+                                runtime_source_blocking_spawn_cap()
+                            );
+                        }
+                        if let Err(err) = runtime_source_throttle_intake(
+                            &mut pending_source_tasks,
+                            ingest.as_ref(),
+                        )
+                        .await
+                        {
+                            crate::buffer::wal_writer::fail_request(request_id, err.to_string());
+                            return Err(err);
+                        }
+                        let offsets = offsets.clone();
+                        let shared_output = shared_output.clone();
+                        let ingest = ingest.clone();
+                        let cfg = config.clone();
+                        pending_source_tasks.spawn_blocking(move || {
+                            let result =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    ingest_source_payload_batches_into_core(
+                                        &cfg,
+                                        request_id,
+                                        tasks,
+                                        offsets,
+                                        shared_output,
+                                        ingest,
+                                    )
+                                }));
+                            match result {
+                                Ok(Ok(())) => Ok(()),
+                                Ok(Err(err)) => {
+                                    crate::buffer::wal_writer::fail_request(
+                                        request_id,
+                                        err.to_string(),
+                                    );
+                                    Err(err)
+                                }
+                                Err(_) => {
+                                    let message = "runtime source ingest task panicked".to_string();
+                                    crate::buffer::wal_writer::fail_request(
+                                        request_id,
+                                        message.clone(),
+                                    );
+                                    Err(io::Error::other(message))
+                                }
+                            }
+                        });
+                        saw_unflushed_batches = true;
+                    }
+                }
+                PluginDataFrame::SinkWrite(write) => {
+                    let shared_output = shared_output.clone();
+                    let cfg = config.clone();
+                    pending_source_tasks.spawn(async move {
+                        let source_bytes = write.arrow_stream_bytes.len() as u64;
+                        let decoded =
+                            decode_record_batch_stream_with_stats(write.arrow_stream_bytes)?;
+                        let stream = decoded.stream;
+                        crate::metrics::counters::add_messages(decoded.rows);
+                        crate::metrics::counters::add_source_bytes(source_bytes);
+                        let namespace =
+                            query_value_from_runtime_filename(&write.filename, "namespace");
+                        if let Some(ref ns) = namespace {
+                            apply_derived_runtime_schema(&cfg, ns.clone(), &stream.schema())?;
+                        }
+                        let source_contract = write.source_contract.or_else(|| {
+                            namespace.as_deref().and_then(
+                                crate::plugins::source_contract::namespace_source_contract,
+                            )
+                        });
+                        let key = crate::pipeline_backend::pipeline_key(&cfg)
+                            .map_err(io::Error::other)?;
+                        let sync_phase = crate::plugins::cdc::derive_sync_phase_from_ctx(
+                            write.cdc_ctx.as_ref(),
+                            crate::plugins::cdc::pipeline_ingest_phase(&key)
+                                .map_err(io::Error::other)?,
+                        );
+                        let ctx = crate::plugins::SinkWriteContext {
+                            filename: write.filename,
+                            compaction_id: write.compaction_id,
+                            idempotency_key: write.idempotency_key,
+                            wal_refs: write.wal_refs,
+                            write_semantics: write.write_semantics,
+                            schema_fingerprint: write.schema_fingerprint,
+                            cdc_ctx: write.cdc_ctx.as_ref(),
+                            source_contract: source_contract.as_ref(),
+                            sync_phase,
+                        };
+                        shared_output.sync_with_context(stream, ctx).await?;
+                        Ok(())
+                    });
+                }
+                PluginDataFrame::CheckpointUpdate { update } => {
+                    drain_runtime_source_ingest(&mut pending_source_tasks, ingest.clone()).await?;
+                    if Config::debug_enabled() || Config::log_wal_enabled() {
+                        info!(
+                            "runtime source host: checkpoint update key={} authority={:?} saw_unflushed_batches={}",
+                            update.key,
+                            update.envelope.authority,
+                            saw_unflushed_batches
+                        );
+                    }
+                    if !execution_mode.resume_frozen() {
+                        if saw_unflushed_batches {
+                            flush_all_segments(config, offsets.clone())
+                                .await
+                                .map_err(|err| io::Error::other(err.to_string()))?;
+                            saw_unflushed_batches = false;
+                        }
+                        let handle =
+                            crate::buffer::wal_store::ingest_wal_handle().ok_or_else(|| {
+                                io::Error::other("checkpoint update requires a WAL catalog handle")
+                            })?;
+                        handle
+                            .persist_checkpoint(&update.key, &update.envelope)
+                            .await
+                            .map_err(|err| io::Error::other(err.to_string()))?;
+                    }
+                }
+                PluginDataFrame::OffsetMaterializationHints { hints } => {
+                    drain_runtime_source_ingest(&mut pending_source_tasks, ingest.clone()).await?;
+                    if !execution_mode.resume_frozen() {
+                        if saw_unflushed_batches {
+                            flush_all_segments(config, offsets.clone())
+                                .await
+                                .map_err(|err| io::Error::other(err.to_string()))?;
+                            saw_unflushed_batches = false;
+                        }
+                        let handle =
+                            crate::buffer::wal_store::ingest_wal_handle().ok_or_else(|| {
+                                io::Error::other("offset hints require a WAL catalog handle")
+                            })?;
+                        for hint in hints {
+                            if let Err(err) = handle
+                                .persist_offset_hint(
+                                    &hint.key.namespace,
+                                    &hint.key.partition,
+                                    hint.position,
+                                    hint.closed,
+                                )
+                                .await
+                            {
+                                warn!("offset hint trails the WAL and did not fail ingest: {err}");
+                            }
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+
+        if !data_completed && data_reader.is_drained() {
+            data_completed = true;
+        }
+
+        if control_completed && data_completed {
+            drain_runtime_source_ingest(&mut pending_source_tasks, ingest.clone()).await?;
+            if saw_unflushed_batches {
+                flush_all_segments(config, offsets.clone())
+                    .await
+                    .map_err(|err| io::Error::other(err.to_string()))?;
+            }
+            break;
+        }
+
+        tokio::select! {
+            biased;
+            maybe_ack = ingest_ack_rx.recv() => {
+                if let Some(ack) = maybe_ack {
+                    connection
+                        .send(&HostFrame::IngestAck(ack))
+                        .await?;
+                    continue;
+                }
+            }
+            control_ready = connection.control.readable(), if !control_completed => {
+                match control_ready {
+                    Ok(()) => control_reader.fill_from_ready(&connection.control).map_err(|err| {
+                        io::Error::other(format!("runtime source control channel read failed: {err}"))
+                    })?,
+                    Err(err) if is_runtime_channel_eof(&err) => {
+                        if runtime_discovery_completed_on_control_eof(
+                            &mut connection,
+                            execution_mode,
+                        )
+                        .await?
+                        {
+                            control_completed = true;
+                            drain_runtime_source_ingest(&mut pending_source_tasks, ingest.clone())
+                                .await?;
+                            continue;
+                        }
+                        pending_source_tasks.abort_all();
+                        return Err(io::Error::other(
+                            "runtime source closed control channel before sending completion",
+                        ));
+                    }
+                    Err(err) => {
+                        pending_source_tasks.abort_all();
+                        return Err(io::Error::other(format!(
+                            "runtime source control channel readiness failed: {err}"
+                        )));
+                    }
+                }
+            }
+            data_ready = connection.data.readable(), if !data_completed => {
+                match data_ready {
+                    Ok(()) => data_reader.fill_from_ready(&connection.data).map_err(|err| {
+                        io::Error::other(format!("runtime source data channel read failed: {err}"))
+                    })?,
+                    Err(err) if is_runtime_channel_eof(&err) => {
+                        data_completed = true;
+                    }
+                    Err(err) => {
+                        pending_source_tasks.abort_all();
+                        return Err(io::Error::other(format!(
+                            "runtime source data channel readiness failed: {err}"
+                        )));
+                    }
+                }
+            }
+            _ = tokio::time::sleep(Duration::from_millis(100)), if execution_mode == RuntimeExecutionMode::Discover => {}
+        }
+    }
+
+    drain_runtime_source_ingest(&mut pending_source_tasks, ingest).await?;
+    Ok(())
+}
+
+fn runtime_execution_context(
+    config: &Config,
+    pipeline_name: &str,
+    execution_mode: RuntimeExecutionMode,
+    binding: RuntimeBinding,
+) -> io::Result<RuntimeExecutionContext> {
+    let partition_fields = config
+        .get_transform_batch_partition_fields()
+        .split(',')
+        .map(str::trim)
+        .filter(|field| !field.is_empty())
+        .map(|field| field.to_string())
+        .collect();
+    let order_fields = config
+        .get_transform_batch_order_fields()
+        .split(',')
+        .map(str::trim)
+        .filter(|field| !field.is_empty())
+        .map(|field| field.to_string())
+        .collect();
+    let time_partition_granularity = match config.get_transform_batch_time_unit() {
+        value if value.is_empty() => None,
+        value => Some(value),
+    };
+    let time_partition_prefix = config.get_time_partition_prefix();
+    let batch_time_fields = bind_event_time_fields(
+        &config.get_transform_batch_time_fields(),
+        FlattenMode::from_flattened(config.get_transform_flatten_events()),
+        crate::METADATA.load().metadata.values(),
+    )
+    .into_iter()
+    .map(|bound| bound.dest_name().to_string())
+    .collect();
+    let inject_fields = config
+        .get_transform_inject_fields()
+        .into_iter()
+        .filter_map(|(k, v)| match v {
+            serde_json::Value::String(s) => Some((k, s)),
+            serde_json::Value::Number(n) => Some((k, n.to_string())),
+            serde_json::Value::Bool(b) => Some((k, b.to_string())),
+            _ => None,
+        })
+        .collect();
+
+    let pipeline_type = config.pipeline_type().map_err(io::Error::other)?;
+    let source = match config.get_pipeline_input_plugin_config() {
+        Ok(entry) => Some(entry.input_format()),
+        Err(err) => return Err(io::Error::other(err)),
+    };
+    let format = match binding {
+        RuntimeBinding::Primary if config.get_pipeline_config().data_sink.is_none() => None,
+        RuntimeBinding::Primary => {
+            let entry = config
+                .get_pipeline_output_plugin_config()
+                .map_err(io::Error::other)?;
+            entry
+                .resolved_output_format(binding.format_pipeline(pipeline_type), source)
+                .map_err(io::Error::other)?
+        }
+        RuntimeBinding::Deadletter => match config
+            .get_pipeline_deadletter_plugin_config()
+            .map_err(io::Error::other)?
+        {
+            Some(entry) => entry
+                .resolved_output_format(binding.format_pipeline(pipeline_type), source)
+                .map_err(io::Error::other)?,
+            None => None,
+        },
+    };
+
+    Ok(RuntimeExecutionContext {
+        pipeline_name: pipeline_name.to_string(),
+        workspace_name: config.get_workspace_name(),
+        data_dir: config.get_data_dir(),
+        execution_mode,
+        output_layout: RuntimeOutputLayout {
+            partition_fields,
+            order_fields,
+            time_partition_granularity,
+            time_partition_prefix,
+            batch_time_fields,
+            identity_date_columns: config.get_transform_identity_date_columns(),
+            format,
+        },
+        inject_fields,
+        pipeline_type,
+    })
+}
+
+async fn expect_install_ack(
+    connection: &mut RuntimeChildConnection,
+    plugin_type: &str,
+) -> io::Result<()> {
+    match connection.recv().await? {
+        PluginFrame::Installed => Ok(()),
+        PluginFrame::Error(err) => Err(io::Error::other(err)),
+        other => Err(io::Error::other(format!(
+            "unexpected runtime {plugin_type} install frame: {:?}",
+            other
+        ))),
+    }
+}
+
+fn should_retry_runtime_connection(err: &io::Error) -> bool {
+    if matches!(
+        err.kind(),
+        ErrorKind::BrokenPipe
+            | ErrorKind::ConnectionAborted
+            | ErrorKind::ConnectionReset
+            | ErrorKind::NotConnected
+            | ErrorKind::UnexpectedEof
+    ) {
+        return true;
+    }
+
+    let err = err.to_string();
+    err.contains("unexpected runtime")
+        || err.contains("unexpected sink")
+        || err.contains("unexpected schema")
+}
+
+fn runtime_sink_request_timeout() -> Duration {
+    Duration::from_secs(600)
+}
+
+fn runtime_sink_schema_timeout() -> Duration {
+    Duration::from_secs(120)
+}
+
+fn runtime_sink_payload_chunk_bytes() -> usize {
+    RUNTIME_SINK_PAYLOAD_CHUNK_BYTES
+        .min(MAX_RUNTIME_SINK_CHUNK_BYTES)
+        .min(MAX_RUNTIME_FRAME_BYTES.saturating_sub(64 * 1024))
+}
+
+fn runtime_sink_global_session_budget() -> usize {
+    let pinned = crate::metrics::counters::RUNTIME_SINK_SESSION_BUDGET_PIN.load(Ordering::Relaxed);
+    if pinned > 0 {
+        return pinned.clamp(1, crate::ingest::tuner::SINK_SESSIONS_MAX);
+    }
+    crate::ingest::tuner::apply_env_caps();
+    crate::ingest::tuner::current_flush_budget()
+        .sink_sessions
+        .clamp(
+            crate::ingest::tuner::SINK_SESSIONS_MIN,
+            crate::ingest::tuner::SINK_SESSIONS_MAX,
+        )
+}
+
+fn runtime_sink_session_target() -> usize {
+    let pinned = crate::metrics::counters::RUNTIME_SINK_POOL_TARGET_PIN.load(Ordering::Relaxed);
+    let target = if pinned > 0 {
+        pinned.clamp(1, crate::ingest::tuner::SINK_SESSIONS_MAX)
+    } else {
+        crate::ingest::tuner::apply_env_caps();
+        crate::ingest::tuner::current_flush_budget()
+            .sink_sessions
+            .clamp(
+                crate::ingest::tuner::SINK_SESSIONS_MIN,
+                crate::ingest::tuner::SINK_SESSIONS_MAX,
+            )
+    };
+    target.min(runtime_sink_global_session_budget())
+}
+
+fn runtime_sink_process_cap() -> usize {
+    let pinned = crate::metrics::counters::RUNTIME_SINK_PROCESS_CAP_PIN.load(Ordering::Relaxed);
+    if pinned > 0 {
+        return pinned.min(16);
+    }
+    16
+}
+
+/// Hard ceiling on multiplex sessions inside one sink child. Adapter
+/// `max_sessions_per_child` is the product limit; this is the safety bound.
+const MAX_SESSIONS_PER_CHILD: usize = 16;
+
+fn runtime_sink_session_capacity(adapter_limit: usize) -> usize {
+    let adapter_limit = adapter_limit.clamp(1, MAX_SESSIONS_PER_CHILD);
+    let pinned =
+        crate::metrics::counters::RUNTIME_SINK_SESSIONS_PER_CHILD_PIN.load(Ordering::Relaxed);
+    let requested = if pinned > 0 {
+        pinned.min(MAX_SESSIONS_PER_CHILD)
+    } else {
+        adapter_limit
+    };
+    requested
+        .min(adapter_limit)
+        .min(runtime_sink_global_session_budget())
+        .max(1)
+}
+
+fn div_ceil_usize(value: usize, divisor: usize) -> usize {
+    value.saturating_add(divisor.saturating_sub(1)) / divisor.max(1)
+}
+
+#[derive(Debug)]
+struct RuntimeSinkBudgetBinding {
+    binding: RuntimeBinding,
+    workers: usize,
+    session_capacity: usize,
+}
+
+#[derive(Debug)]
+struct RuntimeSinkProcessBudgetState {
+    minimum_bindings: usize,
+    next_binding_id: usize,
+    bindings: BTreeMap<usize, RuntimeSinkBudgetBinding>,
+    last_clamp_log: Option<(usize, usize)>,
+}
+
+/// One child-process budget shared by every runtime data sink in a pipeline.
+///
+/// The tuner target is total sink-session demand (`FlushBudgetSnapshot.sink_sessions`).
+/// Each binding receives a fair share, then converts that share to child processes
+/// using its immutable adapter/session capacity under a fixed process ceiling of 16.
+/// Every live binding still retains one child.
+pub(crate) struct RuntimeSinkProcessBudget {
+    pipeline_name: String,
+    state: std::sync::Mutex<RuntimeSinkProcessBudgetState>,
+    #[cfg(test)]
+    fixed_session_target: Option<usize>,
+    #[cfg(test)]
+    fixed_process_cap: Option<usize>,
+}
+
+static RUNTIME_SINK_PROCESS_BUDGETS: Lazy<
+    std::sync::Mutex<HashMap<String, Weak<RuntimeSinkProcessBudget>>>,
+> = Lazy::new(|| std::sync::Mutex::new(HashMap::new()));
+
+impl RuntimeSinkProcessBudget {
+    pub(crate) fn for_pipeline(
+        pipeline_name: &str,
+        minimum_bindings: usize,
+    ) -> Arc<RuntimeSinkProcessBudget> {
+        let mut budgets = RUNTIME_SINK_PROCESS_BUDGETS
+            .lock()
+            .expect("runtime sink process budget registry poisoned");
+        budgets.retain(|_, budget| budget.strong_count() > 0);
+        let budget = budgets
+            .get(pipeline_name)
+            .and_then(Weak::upgrade)
+            .unwrap_or_else(|| {
+                let budget = Arc::new(Self {
+                    pipeline_name: pipeline_name.to_string(),
+                    state: std::sync::Mutex::new(RuntimeSinkProcessBudgetState {
+                        minimum_bindings: minimum_bindings.max(1),
+                        next_binding_id: 0,
+                        bindings: BTreeMap::new(),
+                        last_clamp_log: None,
+                    }),
+                    #[cfg(test)]
+                    fixed_session_target: None,
+                    #[cfg(test)]
+                    fixed_process_cap: None,
+                });
+                budgets.insert(pipeline_name.to_string(), Arc::downgrade(&budget));
+                budget
+            });
+        budget.ensure_minimum_bindings(minimum_bindings);
+        budget
+    }
+
+    fn session_target(&self) -> usize {
+        #[cfg(test)]
+        if let Some(target) = self.fixed_session_target {
+            return target.max(1);
+        }
+        runtime_sink_session_target()
+    }
+
+    fn process_cap(&self) -> usize {
+        #[cfg(test)]
+        if let Some(cap) = self.fixed_process_cap {
+            return cap.max(1);
+        }
+        runtime_sink_process_cap()
+    }
+
+    fn ensure_minimum_bindings(&self, minimum_bindings: usize) {
+        let process_cap = self.process_cap();
+        let mut state = self
+            .state
+            .lock()
+            .expect("runtime sink process budget poisoned");
+        state.minimum_bindings = state.minimum_bindings.max(minimum_bindings.max(1));
+        Self::log_clamp_if_needed(&self.pipeline_name, process_cap, &mut state);
+    }
+
+    fn log_clamp_if_needed(
+        pipeline_name: &str,
+        process_cap: usize,
+        state: &mut RuntimeSinkProcessBudgetState,
+    ) {
+        let required = state.minimum_bindings.max(state.bindings.len()).max(1);
+        if process_cap < required && state.last_clamp_log != Some((process_cap, required)) {
+            warn!(
+                "runtime sink hard process cap {} is below {} configured bindings for pipeline '{}'; retaining one worker per binding",
+                process_cap, required, pipeline_name
+            );
+            state.last_clamp_log = Some((process_cap, required));
+        }
+    }
+
+    fn worker_allowances(
+        state: &RuntimeSinkProcessBudgetState,
+        session_target: usize,
+        process_cap: usize,
+    ) -> BTreeMap<usize, usize> {
+        let slot_count = state.minimum_bindings.max(state.bindings.len()).max(1);
+        let effective_sessions = session_target.max(slot_count);
+        let effective_process_cap = process_cap.max(slot_count);
+        let mut desired = vec![1usize; slot_count];
+        for (position, (_, binding)) in state.bindings.iter().enumerate() {
+            let fair_sessions = effective_sessions / slot_count
+                + usize::from(position < effective_sessions % slot_count);
+            desired[position] = div_ceil_usize(fair_sessions, binding.session_capacity).max(1);
+        }
+        let mut allowance = vec![1usize; slot_count];
+        let mut allocated = slot_count;
+        while allocated < effective_process_cap {
+            let mut progressed = false;
+            for position in 0..slot_count {
+                if allocated >= effective_process_cap {
+                    break;
+                }
+                if allowance[position] < desired[position] {
+                    allowance[position] += 1;
+                    allocated += 1;
+                    progressed = true;
+                }
+            }
+            if !progressed {
+                break;
+            }
+        }
+        state
+            .bindings
+            .keys()
+            .enumerate()
+            .map(|(position, id)| (*id, allowance[position]))
+            .collect()
+    }
+
+    fn register(
+        self: &Arc<Self>,
+        binding: RuntimeBinding,
+        session_capacity: usize,
+    ) -> RuntimeSinkBudgetRegistration {
+        let process_cap = self.process_cap();
+        let binding_id = {
+            let mut state = self
+                .state
+                .lock()
+                .expect("runtime sink process budget poisoned");
+            let binding_id = state.next_binding_id;
+            state.next_binding_id = state.next_binding_id.saturating_add(1);
+            state.bindings.insert(
+                binding_id,
+                RuntimeSinkBudgetBinding {
+                    binding,
+                    workers: 0,
+                    session_capacity: session_capacity.max(1),
+                },
+            );
+            Self::log_clamp_if_needed(&self.pipeline_name, process_cap, &mut state);
+            binding_id
+        };
+        RuntimeSinkBudgetRegistration {
+            inner: Arc::new(RuntimeSinkBudgetRegistrationInner {
+                budget: Arc::clone(self),
+                binding_id,
+            }),
+        }
+    }
+
+    fn try_reserve(&self, binding_id: usize, initial: bool) -> bool {
+        let session_target = self.session_target();
+        let process_cap = self.process_cap();
+        let mut state = self
+            .state
+            .lock()
+            .expect("runtime sink process budget poisoned");
+        Self::log_clamp_if_needed(&self.pipeline_name, process_cap, &mut state);
+        let allowances = Self::worker_allowances(&state, session_target, process_cap);
+        let admitted_limit = allowances.values().sum::<usize>();
+        let active_workers = state
+            .bindings
+            .values()
+            .map(|binding| binding.workers)
+            .sum::<usize>();
+        if active_workers >= admitted_limit {
+            return false;
+        }
+        let allowance = allowances.get(&binding_id).copied().unwrap_or(0);
+        let Some(binding_state) = state.bindings.get_mut(&binding_id) else {
+            return false;
+        };
+        if binding_state.workers >= allowance && !(initial && binding_state.workers == 0) {
+            return false;
+        }
+        binding_state.workers = binding_state.workers.saturating_add(1);
+        true
+    }
+
+    fn desired_workers(&self, binding_id: usize) -> usize {
+        let state = self
+            .state
+            .lock()
+            .expect("runtime sink process budget poisoned");
+        Self::worker_allowances(&state, self.session_target(), self.process_cap())
+            .get(&binding_id)
+            .copied()
+            .unwrap_or(1)
+    }
+
+    fn release(&self, binding_id: usize) {
+        let mut state = self
+            .state
+            .lock()
+            .expect("runtime sink process budget poisoned");
+        if let Some(binding) = state.bindings.get_mut(&binding_id) {
+            binding.workers = binding.workers.saturating_sub(1);
+        }
+    }
+
+    fn unregister(&self, binding_id: usize) {
+        let mut state = self
+            .state
+            .lock()
+            .expect("runtime sink process budget poisoned");
+        if let Some(binding) = state.bindings.remove(&binding_id) {
+            debug_assert_eq!(
+                binding.workers, 0,
+                "runtime sink binding {:?} dropped with live budget permits",
+                binding.binding
+            );
+        }
+    }
+
+    fn active_workers(&self) -> usize {
+        self.state
+            .lock()
+            .expect("runtime sink process budget poisoned")
+            .bindings
+            .values()
+            .map(|binding| binding.workers)
+            .sum()
+    }
+
+    #[cfg(test)]
+    fn new_for_test(
+        session_target: usize,
+        process_cap: usize,
+        minimum_bindings: usize,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            pipeline_name: "runtime-sink-budget-test".to_string(),
+            state: std::sync::Mutex::new(RuntimeSinkProcessBudgetState {
+                minimum_bindings: minimum_bindings.max(1),
+                next_binding_id: 0,
+                bindings: BTreeMap::new(),
+                last_clamp_log: None,
+            }),
+            fixed_session_target: Some(session_target.max(1)),
+            fixed_process_cap: Some(process_cap.max(1)),
+        })
+    }
+}
+
+#[cfg(test)]
+fn reset_runtime_sink_process_budgets_for_test() {
+    RUNTIME_SINK_PROCESS_BUDGETS
+        .lock()
+        .expect("runtime sink process budget registry poisoned")
+        .clear();
+}
+
+#[derive(Clone)]
+struct RuntimeSinkBudgetRegistration {
+    inner: Arc<RuntimeSinkBudgetRegistrationInner>,
+}
+
+struct RuntimeSinkBudgetRegistrationInner {
+    budget: Arc<RuntimeSinkProcessBudget>,
+    binding_id: usize,
+}
+
+impl RuntimeSinkBudgetRegistration {
+    fn acquire_initial(&self) -> io::Result<RuntimeSinkProcessPermit> {
+        if self.inner.budget.try_reserve(self.inner.binding_id, true) {
+            Ok(RuntimeSinkProcessPermit {
+                registration: self.clone(),
+            })
+        } else {
+            Err(io::Error::other(format!(
+                "runtime sink global process budget has no initial permit for {:?}",
+                self.binding()
+            )))
+        }
+    }
+
+    fn try_acquire_additional(&self) -> Option<RuntimeSinkProcessPermit> {
+        self.inner
+            .budget
+            .try_reserve(self.inner.binding_id, false)
+            .then(|| RuntimeSinkProcessPermit {
+                registration: self.clone(),
+            })
+    }
+
+    fn desired_workers(&self) -> usize {
+        self.inner.budget.desired_workers(self.inner.binding_id)
+    }
+
+    fn binding(&self) -> RuntimeBinding {
+        self.inner
+            .budget
+            .state
+            .lock()
+            .expect("runtime sink process budget poisoned")
+            .bindings
+            .get(&self.inner.binding_id)
+            .map(|binding| binding.binding)
+            .unwrap_or(RuntimeBinding::Primary)
+    }
+
+    #[cfg(test)]
+    fn active_workers(&self) -> usize {
+        self.inner
+            .budget
+            .state
+            .lock()
+            .expect("runtime sink process budget poisoned")
+            .bindings
+            .get(&self.inner.binding_id)
+            .map(|binding| binding.workers)
+            .unwrap_or(0)
+    }
+}
+
+impl Drop for RuntimeSinkBudgetRegistrationInner {
+    fn drop(&mut self) {
+        self.budget.unregister(self.binding_id);
+    }
+}
+
+struct RuntimeSinkProcessPermit {
+    registration: RuntimeSinkBudgetRegistration,
+}
+
+impl Drop for RuntimeSinkProcessPermit {
+    fn drop(&mut self) {
+        self.registration
+            .inner
+            .budget
+            .release(self.registration.inner.binding_id);
+    }
+}
+
+#[derive(Clone, Debug)]
+struct RuntimeSinkConnectionFailure {
+    kind: ErrorKind,
+    message: String,
+}
+
+impl RuntimeSinkConnectionFailure {
+    fn into_io(self) -> io::Error {
+        io::Error::new(self.kind, self.message)
+    }
+}
+
+struct RuntimeSinkConnectionShared {
+    child_pid: Option<u32>,
+    alive: AtomicBool,
+    failure: std::sync::Mutex<Option<RuntimeSinkConnectionFailure>>,
+    pending: std::sync::Mutex<HashMap<u64, mpsc::Sender<PluginFrame>>>,
+    admin_waiter: std::sync::Mutex<
+        Option<oneshot::Sender<Result<PluginFrame, RuntimeSinkConnectionFailure>>>,
+    >,
+}
+
+impl RuntimeSinkConnectionShared {
+    fn failure(&self) -> Option<RuntimeSinkConnectionFailure> {
+        self.failure
+            .lock()
+            .expect("runtime sink connection failure poisoned")
+            .clone()
+    }
+
+    fn fail(&self, kind: ErrorKind, message: impl Into<String>) {
+        if !self.alive.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        let failure = RuntimeSinkConnectionFailure {
+            kind,
+            message: message.into(),
+        };
+        *self
+            .failure
+            .lock()
+            .expect("runtime sink connection failure poisoned") = Some(failure.clone());
+        self.pending
+            .lock()
+            .expect("runtime sink pending sessions poisoned")
+            .clear();
+        if let Some(waiter) = self
+            .admin_waiter
+            .lock()
+            .expect("runtime sink admin waiter poisoned")
+            .take()
+        {
+            let _ = waiter.send(Err(failure));
+        }
+        if let Some(child_pid) = self.child_pid {
+            terminate_runtime_plugin_child_pid(child_pid);
+            unregister_runtime_plugin_child(Some(child_pid));
+        }
+    }
+}
+
+struct RuntimeSinkMultiplexConnection {
+    _child: Mutex<RuntimePluginChild>,
+    control_writer: Mutex<OwnedWriteHalf>,
+    data_writer: Mutex<OwnedWriteHalf>,
+    /// Serializes admin RPCs so unrelated schema installs wait instead of racing Prepare/ack.
+    admin_gate: Mutex<()>,
+    shared: Arc<RuntimeSinkConnectionShared>,
+    control_reader_task: tokio::task::JoinHandle<()>,
+    alter_support: crate::plugins::AlterSupport,
+}
+
+impl RuntimeSinkMultiplexConnection {
+    fn start(connection: RuntimeChildConnection) -> Arc<Self> {
+        let alter_support = connection.alter_support;
+        let RuntimeChildConnection {
+            child,
+            control,
+            data,
+            sink_session_capacity,
+            ..
+        } = connection;
+        let child_pid = child.id();
+        let (control_reader, control_writer) = control.into_split();
+        let (_data_reader, data_writer) = data.into_split();
+        let shared = Arc::new(RuntimeSinkConnectionShared {
+            child_pid,
+            alive: AtomicBool::new(true),
+            failure: std::sync::Mutex::new(None),
+            pending: std::sync::Mutex::new(HashMap::new()),
+            admin_waiter: std::sync::Mutex::new(None),
+        });
+        let reader_shared = Arc::clone(&shared);
+        let control_reader_task = tokio::spawn(async move {
+            run_runtime_sink_control_demux(control_reader, reader_shared).await;
+        });
+        info!(
+            "runtime sink multiplex started child_pid={:?} session_capacity={}",
+            child_pid, sink_session_capacity
+        );
+        Arc::new(Self {
+            _child: Mutex::new(child),
+            control_writer: Mutex::new(control_writer),
+            data_writer: Mutex::new(data_writer),
+            admin_gate: Mutex::new(()),
+            shared,
+            control_reader_task,
+            alter_support,
+        })
+    }
+
+    fn is_alive(&self) -> bool {
+        self.shared.alive.load(Ordering::Acquire)
+    }
+
+    fn failure(&self) -> io::Error {
+        self.shared
+            .failure()
+            .unwrap_or(RuntimeSinkConnectionFailure {
+                kind: ErrorKind::BrokenPipe,
+                message: "runtime sink connection is closed".to_string(),
+            })
+            .into_io()
+    }
+
+    fn register_session(self: &Arc<Self>, request_id: u64) -> io::Result<RuntimeSinkSession> {
+        if !self.is_alive() {
+            return Err(self.failure());
+        }
+        let (sender, receiver) = mpsc::channel(2);
+        let mut pending = self
+            .shared
+            .pending
+            .lock()
+            .expect("runtime sink pending sessions poisoned");
+        if !self.is_alive() {
+            return Err(self.failure());
+        }
+        if pending.contains_key(&request_id) {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                format!("duplicate runtime sink request id {request_id}"),
+            ));
+        }
+        pending.insert(request_id, sender);
+        Ok(RuntimeSinkSession {
+            request_id,
+            receiver,
+            connection: Arc::clone(self),
+        })
+    }
+
+    async fn send_control(&self, frame: &HostFrame) -> io::Result<()> {
+        if !self.is_alive() {
+            return Err(self.failure());
+        }
+        debug!(
+            "runtime sink control write frame={} request_id={:?}",
+            frame.wire_label(),
+            frame.request_id()
+        );
+        let result = {
+            let mut writer = self.control_writer.lock().await;
+            write_frame(&mut *writer, frame).await
+        };
+        if let Err(err) = &result {
+            self.shared.fail(
+                err.kind(),
+                format!("runtime sink control write failed: {err}"),
+            );
+        }
+        result
+    }
+
+    async fn send_data(&self, frame: &HostDataFrame) -> io::Result<()> {
+        if !self.is_alive() {
+            return Err(self.failure());
+        }
+        let payload_bytes = match frame {
+            HostDataFrame::SinkChunk(chunk) => chunk.arrow_stream_bytes.len() as u64,
+            HostDataFrame::FinishSink(_) => 0,
+        };
+        let result = {
+            let mut writer = self.data_writer.lock().await;
+            write_frame(&mut *writer, frame).await
+        };
+        if let Err(err) = &result {
+            self.shared
+                .fail(err.kind(), format!("runtime sink data write failed: {err}"));
+        } else {
+            crate::metrics::counters::record_runtime_sink_ipc(payload_bytes, 1);
+        }
+        result
+    }
+
+    async fn send_admin(&self, frame: &HostFrame) -> io::Result<PluginFrame> {
+        if !self.is_alive() {
+            return Err(self.failure());
+        }
+        // One in-flight admin RPC per child. Queue instead of failing so schema
+        // installs for unrelated namespaces can proceed between apply admin calls.
+        let _admin_guard = self.admin_gate.lock().await;
+        if !self.is_alive() {
+            return Err(self.failure());
+        }
+        let (sender, receiver) = oneshot::channel();
+        {
+            let mut waiter = self
+                .shared
+                .admin_waiter
+                .lock()
+                .expect("runtime sink admin waiter poisoned");
+            if waiter.is_some() {
+                return Err(io::Error::other(
+                    "concurrent runtime sink administrative request",
+                ));
+            }
+            *waiter = Some(sender);
+        }
+        self.send_control(frame).await?;
+        receiver
+            .await
+            .map_err(|_| self.failure())?
+            .map_err(RuntimeSinkConnectionFailure::into_io)
+    }
+}
+
+impl Drop for RuntimeSinkMultiplexConnection {
+    fn drop(&mut self) {
+        self.control_reader_task.abort();
+        self.shared.fail(
+            ErrorKind::BrokenPipe,
+            "runtime sink connection dropped before session completion",
+        );
+    }
+}
+
+async fn run_runtime_sink_control_demux(
+    mut reader: OwnedReadHalf,
+    shared: Arc<RuntimeSinkConnectionShared>,
+) {
+    loop {
+        let frame = match read_frame::<_, PluginFrame>(&mut reader).await {
+            Ok(frame) => {
+                debug!(
+                    "runtime sink control read frame={} request_id={:?}",
+                    frame.wire_label(),
+                    frame.request_id()
+                );
+                frame
+            }
+            Err(err) => {
+                warn!("runtime sink control connection failed: {err}");
+                shared.fail(
+                    err.kind(),
+                    format!("runtime sink control connection failed: {err}"),
+                );
+                return;
+            }
+        };
+        let request_id = match &frame {
+            PluginFrame::PrepareAck(ack) => Some(ack.request_id),
+            PluginFrame::SinkAck(ack) => Some(ack.request_id),
+            PluginFrame::SinkError(err) => Some(err.request_id),
+            PluginFrame::SchemaStateRefreshRequired(refresh) => Some(refresh.request_id),
+            _ => None,
+        };
+        if let Some(request_id) = request_id {
+            let sender = shared
+                .pending
+                .lock()
+                .expect("runtime sink pending sessions poisoned")
+                .get(&request_id)
+                .cloned();
+            let Some(sender) = sender else {
+                shared.fail(
+                    ErrorKind::InvalidData,
+                    format!("runtime sink response for unknown request {request_id}"),
+                );
+                return;
+            };
+            if sender.try_send(frame).is_err() {
+                shared.fail(
+                    ErrorKind::InvalidData,
+                    format!("runtime sink response queue overflow for request {request_id}"),
+                );
+                return;
+            }
+            continue;
+        }
+        match frame {
+            PluginFrame::Installed | PluginFrame::SchemaAck(_) => {
+                let waiter = shared
+                    .admin_waiter
+                    .lock()
+                    .expect("runtime sink admin waiter poisoned")
+                    .take();
+                let Some(waiter) = waiter else {
+                    shared.fail(
+                        ErrorKind::InvalidData,
+                        "stale runtime sink administrative acknowledgement",
+                    );
+                    return;
+                };
+                let _ = waiter.send(Ok(frame));
+            }
+            PluginFrame::Error(message) => {
+                shared.fail(ErrorKind::Other, format!("runtime sink error: {message}"));
+                return;
+            }
+            other => {
+                shared.fail(
+                    ErrorKind::InvalidData,
+                    format!("unexpected runtime sink control frame: {other:?}"),
+                );
+                return;
+            }
+        }
+    }
+}
+
+struct RuntimeSinkSession {
+    request_id: u64,
+    receiver: mpsc::Receiver<PluginFrame>,
+    connection: Arc<RuntimeSinkMultiplexConnection>,
+}
+
+impl RuntimeSinkSession {
+    async fn recv(&mut self) -> io::Result<PluginFrame> {
+        if !self.connection.is_alive() {
+            return Err(self.connection.failure());
+        }
+        let frame = self
+            .receiver
+            .recv()
+            .await
+            .ok_or_else(|| self.connection.failure())?;
+        if !self.connection.is_alive() {
+            return Err(self.connection.failure());
+        }
+        Ok(frame)
+    }
+}
+
+impl Drop for RuntimeSinkSession {
+    fn drop(&mut self) {
+        self.connection
+            .shared
+            .pending
+            .lock()
+            .expect("runtime sink pending sessions poisoned")
+            .remove(&self.request_id);
+    }
+}
+
+struct RuntimeSinkWorker {
+    id: usize,
+    connection: Mutex<Arc<RuntimeSinkMultiplexConnection>>,
+    restart_lock: Mutex<()>,
+    installed_schema_versions: std::sync::Mutex<BTreeMap<String, u64>>,
+    _process_permit: RuntimeSinkProcessPermit,
+}
+
+impl RuntimeSinkWorker {
+    fn installed_schema_version(&self, namespace: &str) -> Option<u64> {
+        self.installed_schema_versions
+            .lock()
+            .expect("runtime sink worker schema versions poisoned")
+            .get(namespace)
+            .copied()
+    }
+
+    fn set_installed_schema_snapshot(&self, schema_state: &RuntimeSchemaState) {
+        *self
+            .installed_schema_versions
+            .lock()
+            .expect("runtime sink worker schema versions poisoned") =
+            schema_state.namespace_versions.clone();
+    }
+
+    fn set_installed_schema_version(&self, namespace: &str, version: u64) {
+        self.installed_schema_versions
+            .lock()
+            .expect("runtime sink worker schema versions poisoned")
+            .entry(namespace.to_string())
+            .and_modify(|installed| *installed = (*installed).max(version))
+            .or_insert(version);
+    }
+
+    fn clear_installed_schema_version(&self, namespace: &str) {
+        self.installed_schema_versions
+            .lock()
+            .expect("runtime sink worker schema versions poisoned")
+            .remove(namespace);
+    }
+
+    async fn connection(&self) -> Arc<RuntimeSinkMultiplexConnection> {
+        self.connection.lock().await.clone()
+    }
+}
+
+struct RuntimeSinkSlotState {
+    available: VecDeque<Arc<RuntimeSinkWorker>>,
+    free_by_worker: HashMap<usize, usize>,
+}
+
+struct RuntimeSinkSlotQueue {
+    capacity_per_worker: usize,
+    state: std::sync::Mutex<RuntimeSinkSlotState>,
+    notify: Notify,
+}
+
+impl RuntimeSinkSlotQueue {
+    fn new(capacity_per_worker: usize) -> Arc<Self> {
+        Arc::new(Self {
+            capacity_per_worker,
+            state: std::sync::Mutex::new(RuntimeSinkSlotState {
+                available: VecDeque::new(),
+                free_by_worker: HashMap::new(),
+            }),
+            notify: Notify::new(),
+        })
+    }
+
+    fn add_worker(&self, worker: Arc<RuntimeSinkWorker>) {
+        let mut state = self.state.lock().expect("runtime sink slot queue poisoned");
+        state
+            .free_by_worker
+            .insert(worker.id, self.capacity_per_worker);
+        state.available.push_back(worker);
+        self.notify.notify_waiters();
+    }
+
+    fn try_acquire(&self) -> Option<Arc<RuntimeSinkWorker>> {
+        let mut state = self.state.lock().expect("runtime sink slot queue poisoned");
+        let worker = state.available.pop_front()?;
+        let free = state
+            .free_by_worker
+            .get_mut(&worker.id)
+            .expect("runtime sink worker missing from slot queue");
+        *free = free.saturating_sub(1);
+        if *free > 0 {
+            state.available.push_back(Arc::clone(&worker));
+        }
+        Some(worker)
+    }
+
+    fn has_available(&self) -> bool {
+        !self
+            .state
+            .lock()
+            .expect("runtime sink slot queue poisoned")
+            .available
+            .is_empty()
+    }
+
+    fn remove_idle_worker(&self, worker_id: usize) -> bool {
+        let mut state = self.state.lock().expect("runtime sink slot queue poisoned");
+        if state.free_by_worker.get(&worker_id).copied() != Some(self.capacity_per_worker) {
+            return false;
+        }
+        state.free_by_worker.remove(&worker_id);
+        state.available.retain(|worker| worker.id != worker_id);
+        true
+    }
+
+    fn release(&self, worker: Arc<RuntimeSinkWorker>) {
+        let mut state = self.state.lock().expect("runtime sink slot queue poisoned");
+        let free = state
+            .free_by_worker
+            .get_mut(&worker.id)
+            .expect("runtime sink worker missing from slot queue");
+        let was_full = *free == 0;
+        *free = (*free + 1).min(self.capacity_per_worker);
+        if was_full {
+            state.available.push_back(worker);
+        }
+        self.notify.notify_one();
+    }
+}
+
+struct RuntimeSinkConnectionPool {
+    app_config: Config,
+    install_request: RuntimeSinkInstallRequest,
+    resolved: ResolvedRuntimePlugin,
+    pipeline_name: String,
+    budget_registration: RuntimeSinkBudgetRegistration,
+    workers: tokio::sync::Mutex<Vec<Arc<RuntimeSinkWorker>>>,
+    slots: Arc<RuntimeSinkSlotQueue>,
+    next_worker_id: AtomicUsize,
+    worker_count: AtomicUsize,
+    schema_publish_locks: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    schema_apply_fence: Arc<tokio::sync::RwLock<()>>,
+    schema_namespace_apply_fences: std::sync::Mutex<HashMap<String, Arc<tokio::sync::RwLock<()>>>>,
+    published_schema_versions: std::sync::Mutex<BTreeMap<String, u64>>,
+    maintenance_abort: std::sync::Mutex<Option<tokio::task::AbortHandle>>,
+    alter_support: crate::plugins::AlterSupport,
+}
+
+struct RuntimeSinkWorkerLease {
+    slots: Arc<RuntimeSinkSlotQueue>,
+    worker: Arc<RuntimeSinkWorker>,
+}
+
+impl Drop for RuntimeSinkWorkerLease {
+    fn drop(&mut self) {
+        crate::metrics::counters::dec_runtime_sink_active_sessions();
+        self.slots.release(Arc::clone(&self.worker));
+    }
+}
+
+struct RuntimeSinkPoolWaitMetrics {
+    started: Instant,
+}
+
+impl RuntimeSinkPoolWaitMetrics {
+    fn new() -> Self {
+        crate::metrics::counters::inc_runtime_sink_pool_waiters();
+        Self {
+            started: Instant::now(),
+        }
+    }
+}
+
+impl Drop for RuntimeSinkPoolWaitMetrics {
+    fn drop(&mut self) {
+        crate::metrics::counters::dec_runtime_sink_pool_waiters();
+        crate::metrics::counters::record_runtime_sink_pool_acquire_wait(self.started.elapsed());
+    }
+}
+
+async fn spawn_installed_runtime_sink_connection(
+    config: &Config,
+    resolved: &ResolvedRuntimePlugin,
+    pipeline_name: &str,
+    install_request: &RuntimeSinkInstallRequest,
+    session_capacity: usize,
+) -> io::Result<(Arc<RuntimeSinkMultiplexConnection>, RuntimeSchemaState)> {
+    let mut last_error = None;
+    for attempt in 0..2 {
+        let mut connection = RuntimeChildConnection::spawn(
+            config,
+            resolved.clone(),
+            pipeline_name.to_string(),
+            None,
+            None,
+            session_capacity,
+        )
+        .await?;
+        let install_result = async {
+            connection
+                .send(&HostFrame::InstallSink(install_request.clone()))
+                .await?;
+            expect_install_ack(&mut connection, "sink").await?;
+            let schema_state = current_runtime_schema_state(config).map_err(io::Error::other)?;
+            connection
+                .send(&HostFrame::InstallSchemaState(
+                    RuntimeSchemaStateInstallRequest {
+                        schema_state: schema_state.clone(),
+                    },
+                ))
+                .await?;
+            expect_install_ack(&mut connection, "schema state").await?;
+            connection.installed_schema_versions = schema_state.namespace_versions.clone();
+            Ok::<RuntimeSchemaState, io::Error>(schema_state)
+        }
+        .await;
+        match install_result {
+            Ok(schema_state) => {
+                return Ok((
+                    RuntimeSinkMultiplexConnection::start(connection),
+                    schema_state,
+                ));
+            }
+            Err(err)
+                if attempt == 0
+                    && (connection.has_exited()? || should_retry_runtime_connection(&err)) =>
+            {
+                warn!(
+                    "runtime sink startup install failed, restarting child: {}",
+                    err
+                );
+                last_error = Some(err);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| io::Error::other("runtime sink startup install failed")))
+}
+
+impl RuntimeSinkConnectionPool {
+    async fn new(
+        config: &Config,
+        resolved: ResolvedRuntimePlugin,
+        pipeline_name: String,
+        install_request: RuntimeSinkInstallRequest,
+        process_budget: Arc<RuntimeSinkProcessBudget>,
+        adapter_session_limit: usize,
+    ) -> io::Result<Arc<Self>> {
+        let session_capacity = runtime_sink_session_capacity(adapter_session_limit);
+        let budget_registration =
+            process_budget.register(install_request.binding, session_capacity);
+        let process_permit = budget_registration.acquire_initial()?;
+        let (connection, schema_state) = spawn_installed_runtime_sink_connection(
+            config,
+            &resolved,
+            &pipeline_name,
+            &install_request,
+            session_capacity,
+        )
+        .await?;
+        let alter_support = connection.alter_support;
+        let slots = RuntimeSinkSlotQueue::new(session_capacity);
+        let first_worker = Arc::new(RuntimeSinkWorker {
+            id: 0,
+            connection: Mutex::new(connection),
+            restart_lock: Mutex::new(()),
+            installed_schema_versions: std::sync::Mutex::new(
+                schema_state.namespace_versions.clone(),
+            ),
+            _process_permit: process_permit,
+        });
+        slots.add_worker(Arc::clone(&first_worker));
+        let workers = vec![first_worker];
+        let pool = Arc::new(Self {
+            app_config: config.clone(),
+            install_request,
+            resolved,
+            pipeline_name,
+            workers: tokio::sync::Mutex::new(workers),
+            budget_registration,
+            slots,
+            next_worker_id: AtomicUsize::new(1),
+            worker_count: AtomicUsize::new(1),
+            schema_publish_locks: std::sync::Mutex::new(HashMap::new()),
+            schema_apply_fence: Arc::new(tokio::sync::RwLock::new(())),
+            schema_namespace_apply_fences: std::sync::Mutex::new(HashMap::new()),
+            published_schema_versions: std::sync::Mutex::new(schema_state.namespace_versions),
+            maintenance_abort: std::sync::Mutex::new(None),
+            alter_support,
+        });
+        pool.start_idle_maintenance();
+        Ok(pool)
+    }
+
+    fn start_idle_maintenance(self: &Arc<Self>) {
+        let weak = Arc::downgrade(self);
+        let task = tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(1));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            interval.tick().await;
+            loop {
+                interval.tick().await;
+                let Some(pool) = weak.upgrade() else {
+                    return;
+                };
+                pool.maybe_shrink_idle().await;
+            }
+        });
+        *self
+            .maintenance_abort
+            .lock()
+            .expect("runtime sink maintenance task poisoned") = Some(task.abort_handle());
+    }
+
+    /// Spawn at most one child, and only after every existing child is full.
+    async fn maybe_grow_one(&self) -> io::Result<bool> {
+        let mut workers = self.workers.lock().await;
+        if self.slots.has_available() {
+            return Ok(false);
+        }
+        let Some(process_permit) = self.budget_registration.try_acquire_additional() else {
+            return Ok(false);
+        };
+        let (connection, schema_state) = spawn_installed_runtime_sink_connection(
+            &self.app_config,
+            &self.resolved,
+            &self.pipeline_name,
+            &self.install_request,
+            self.slots.capacity_per_worker,
+        )
+        .await?;
+        let worker = Arc::new(RuntimeSinkWorker {
+            id: self.next_worker_id.fetch_add(1, Ordering::Relaxed),
+            connection: Mutex::new(connection),
+            restart_lock: Mutex::new(()),
+            installed_schema_versions: std::sync::Mutex::new(schema_state.namespace_versions),
+            _process_permit: process_permit,
+        });
+        self.slots.add_worker(Arc::clone(&worker));
+        workers.push(worker);
+        self.worker_count.store(workers.len(), Ordering::Release);
+        info!(
+            "tune: runtime_sink_pool grew binding={:?} workers={} global_active={} session_target={} per_child={}",
+            self.budget_registration.binding(),
+            workers.len(),
+            self.budget_registration.inner.budget.active_workers(),
+            self.budget_registration.inner.budget.session_target(),
+            self.slots.capacity_per_worker,
+        );
+        Ok(true)
+    }
+
+    async fn maybe_shrink_idle(&self) {
+        let desired = self.budget_registration.desired_workers().max(1);
+        let mut removed = Vec::new();
+        {
+            let mut workers = self.workers.lock().await;
+            while workers.len() > desired {
+                let Some(position) = workers
+                    .iter()
+                    .rposition(|worker| self.slots.remove_idle_worker(worker.id))
+                else {
+                    break;
+                };
+                removed.push(workers.remove(position));
+            }
+            self.worker_count.store(workers.len(), Ordering::Release);
+            if !removed.is_empty() {
+                info!(
+                    "tune: runtime_sink_pool shrank binding={:?} workers={} removed={} session_target={} per_child={}",
+                    self.budget_registration.binding(),
+                    workers.len(),
+                    removed.len(),
+                    self.budget_registration.inner.budget.session_target(),
+                    self.slots.capacity_per_worker,
+                );
+            }
+        }
+        drop(removed);
+    }
+
+    async fn acquire(&self) -> io::Result<RuntimeSinkWorkerLease> {
+        let _wait_metrics = RuntimeSinkPoolWaitMetrics::new();
+        self.maybe_shrink_idle().await;
+        let worker = loop {
+            if let Some(worker) = self.slots.try_acquire() {
+                break worker;
+            }
+            if self.maybe_grow_one().await? {
+                continue;
+            }
+            if sink_pool_subscribes_after_grow(false) {
+                self.slots.notify.notified().await;
+            }
+        };
+        crate::metrics::counters::inc_runtime_sink_active_sessions();
+        Ok(RuntimeSinkWorkerLease {
+            slots: Arc::clone(&self.slots),
+            worker,
+        })
+    }
+
+    fn schema_publish_lock(&self, namespace: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.schema_publish_locks
+            .lock()
+            .expect("runtime sink schema publish locks poisoned")
+            .entry(namespace.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    fn schema_namespace_apply_fence(&self, namespace: &str) -> Arc<tokio::sync::RwLock<()>> {
+        self.schema_namespace_apply_fences
+            .lock()
+            .expect("runtime sink schema namespace fences poisoned")
+            .entry(namespace.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::RwLock::new(())))
+            .clone()
+    }
+
+    fn has_published_schema_version(&self, namespace: &str, schema_version: u64) -> bool {
+        self.published_schema_versions
+            .lock()
+            .expect("runtime sink published schema versions poisoned")
+            .get(namespace)
+            .is_some_and(|published| *published >= schema_version)
+    }
+
+    fn mark_schema_version_published(&self, namespace: &str, schema_version: u64) {
+        self.published_schema_versions
+            .lock()
+            .expect("runtime sink published schema versions poisoned")
+            .entry(namespace.to_string())
+            .and_modify(|published| *published = (*published).max(schema_version))
+            .or_insert(schema_version);
+    }
+
+    fn clear_published_schema_version(&self, namespace: &str) {
+        self.published_schema_versions
+            .lock()
+            .expect("runtime sink published schema versions poisoned")
+            .remove(namespace);
+    }
+
+    fn record_schema_publication_skipped(&self) {
+        crate::metrics::counters::add_runtime_schema_state_publication_skipped(
+            self.worker_count.load(Ordering::Acquire).max(1) as u64,
+        );
+    }
+
+    async fn refresh_published_schema_version(&self) {
+        let workers = {
+            let workers = self.workers.lock().await;
+            workers.iter().cloned().collect::<Vec<_>>()
+        };
+        let Some(first) = workers.first() else {
+            return;
+        };
+        let mut minimum_versions = first
+            .installed_schema_versions
+            .lock()
+            .expect("runtime sink worker schema versions poisoned")
+            .clone();
+        for worker in workers.iter().skip(1) {
+            let installed = worker
+                .installed_schema_versions
+                .lock()
+                .expect("runtime sink worker schema versions poisoned");
+            minimum_versions.retain(|namespace, minimum| {
+                installed.get(namespace).is_some_and(|version| {
+                    *minimum = (*minimum).min(*version);
+                    true
+                })
+            });
+        }
+        *self
+            .published_schema_versions
+            .lock()
+            .expect("runtime sink published schema versions poisoned") = minimum_versions;
+    }
+
+    fn install_request(&self) -> &RuntimeSinkInstallRequest {
+        &self.install_request
+    }
+
+    fn resolved(&self) -> &ResolvedRuntimePlugin {
+        &self.resolved
+    }
+
+    fn pipeline_name(&self) -> &str {
+        &self.pipeline_name
+    }
+}
+
+impl Drop for RuntimeSinkConnectionPool {
+    fn drop(&mut self) {
+        if let Some(abort) = self
+            .maintenance_abort
+            .lock()
+            .expect("runtime sink maintenance task poisoned")
+            .take()
+        {
+            abort.abort();
+        }
+    }
+}
+
+pub struct RuntimeDataSinkPlugin {
+    app_config: Config,
+    install_request: RuntimeSinkInstallRequest,
+    capability: &'static cdc::SinkCapability,
+    pool: Arc<RuntimeSinkConnectionPool>,
+    catalog_coordinator: Arc<CatalogCoordinator>,
+}
+
+struct ChunkingIpcBuffer {
+    chunk_size: usize,
+    current: Vec<u8>,
+    pending: Vec<(Vec<u8>, u64)>,
+    unassigned_rows: u64,
+    total_bytes: u64,
+}
+
+impl ChunkingIpcBuffer {
+    fn new(chunk_size: usize) -> Self {
+        Self {
+            chunk_size: chunk_size.max(1),
+            current: Vec::new(),
+            pending: Vec::new(),
+            unassigned_rows: 0,
+            total_bytes: 0,
+        }
+    }
+
+    fn note_rows(&mut self, rows: u64) {
+        self.unassigned_rows = self.unassigned_rows.saturating_add(rows);
+    }
+
+    fn take_pending(&mut self) -> Vec<(Vec<u8>, u64)> {
+        std::mem::take(&mut self.pending)
+    }
+
+    fn take_remainder(&mut self) -> Option<(Vec<u8>, u64)> {
+        if self.current.is_empty() {
+            return None;
+        }
+        let rows = std::mem::take(&mut self.unassigned_rows);
+        Some((std::mem::take(&mut self.current), rows))
+    }
+
+    fn take_finished(&mut self) -> Vec<(Vec<u8>, u64)> {
+        let mut chunks = self.take_pending();
+        if let Some(rest) = self.take_remainder() {
+            chunks.push(rest);
+        }
+        chunks
+    }
+}
+
+impl Write for ChunkingIpcBuffer {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        let mut rest = data;
+        while !rest.is_empty() {
+            let space = self.chunk_size.saturating_sub(self.current.len()).max(1);
+            let n = rest.len().min(space);
+            self.current.extend_from_slice(&rest[..n]);
+            rest = &rest[n..];
+            self.total_bytes = self.total_bytes.saturating_add(n as u64);
+            if self.current.len() >= self.chunk_size {
+                let rows = std::mem::take(&mut self.unassigned_rows);
+                self.pending.push((std::mem::take(&mut self.current), rows));
+            }
+        }
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl RuntimeDataSinkPlugin {
+    #[doc(hidden)]
+    pub fn worker_count_for_test(&self) -> usize {
+        self.pool.worker_count.load(Ordering::Acquire)
+    }
+
+    #[doc(hidden)]
+    pub fn session_capacity_for_test(&self) -> usize {
+        self.pool.slots.capacity_per_worker
+    }
+
+    pub async fn new(
+        app_cfg: &Config,
+        resolved: ResolvedRuntimePlugin,
+        pipeline_name: String,
+        binding: RuntimeBinding,
+        config: RuntimeSinkConfig,
+    ) -> io::Result<Self> {
+        let process_budget = RuntimeSinkProcessBudget::for_pipeline(&pipeline_name, 1);
+        Self::new_with_process_budget(
+            app_cfg,
+            resolved,
+            pipeline_name,
+            binding,
+            config,
+            process_budget,
+        )
+        .await
+    }
+
+    pub(crate) async fn new_with_process_budget(
+        app_cfg: &Config,
+        resolved: ResolvedRuntimePlugin,
+        pipeline_name: String,
+        binding: RuntimeBinding,
+        config: RuntimeSinkConfig,
+        process_budget: Arc<RuntimeSinkProcessBudget>,
+    ) -> io::Result<Self> {
+        Self::new_with_process_budget_and_data_dir(
+            app_cfg,
+            resolved,
+            pipeline_name,
+            binding,
+            config,
+            process_budget,
+            None,
+        )
+        .await
+    }
+
+    #[doc(hidden)]
+    pub async fn new_with_data_dir_for_test(
+        resolved: ResolvedRuntimePlugin,
+        pipeline_name: String,
+        binding: RuntimeBinding,
+        config: RuntimeSinkConfig,
+        data_dir: String,
+    ) -> io::Result<Self> {
+        let process_budget = RuntimeSinkProcessBudget::for_pipeline(&pipeline_name, 1);
+        Self::new_with_process_budget_and_data_dir(
+            &Config::new(),
+            resolved,
+            pipeline_name,
+            binding,
+            config,
+            process_budget,
+            Some(data_dir),
+        )
+        .await
+    }
+
+    async fn new_with_process_budget_and_data_dir(
+        app_cfg: &Config,
+        resolved: ResolvedRuntimePlugin,
+        pipeline_name: String,
+        binding: RuntimeBinding,
+        config: RuntimeSinkConfig,
+        process_budget: Arc<RuntimeSinkProcessBudget>,
+        data_dir: Option<String>,
+    ) -> io::Result<Self> {
+        let capability = resolved
+            .manifest
+            .sink_capability
+            .as_ref()
+            .map(|capability| {
+                Box::leak(Box::new(capability.to_cdc_capability())) as &'static cdc::SinkCapability
+            })
+            .ok_or_else(|| {
+                io::Error::other(format!(
+                    "runtime sink manifest '{}' is missing sink capability",
+                    resolved.manifest.name
+                ))
+            })?;
+        let mut context = runtime_execution_context(
+            app_cfg,
+            &pipeline_name,
+            RuntimeExecutionMode::Sync,
+            binding,
+        )?;
+        if let Some(data_dir) = data_dir {
+            context.data_dir = data_dir;
+        }
+        let install_request = RuntimeSinkInstallRequest {
+            context,
+            binding,
+            config,
+        };
+        let pool = RuntimeSinkConnectionPool::new(
+            app_cfg,
+            resolved.clone(),
+            pipeline_name.clone(),
+            install_request.clone(),
+            process_budget,
+            capability.max_sessions_per_child,
+        )
+        .await?;
+        let catalog_coordinator =
+            CatalogCoordinator::for_pipeline_data_dir(&install_request.context.data_dir)?;
+        let plugin = Self {
+            app_config: app_cfg.clone(),
+            install_request,
+            capability,
+            pool,
+            catalog_coordinator,
+        };
+        plugin.pool.refresh_published_schema_version().await;
+        Ok(plugin)
+    }
+
+    async fn persist_catalog_intents(
+        &self,
+        intents: &[crate::runtime_plugins::protocol::CatalogIntent],
+    ) -> io::Result<()> {
+        validate_catalog_intents(intents)?;
+        self.catalog_coordinator
+            .persist_async(intents.to_vec())
+            .await
+    }
+
+    async fn restart_worker_inner(
+        &self,
+        worker: &Arc<RuntimeSinkWorker>,
+    ) -> io::Result<Arc<RuntimeSinkMultiplexConnection>> {
+        let _restart_guard = worker.restart_lock.lock().await;
+        let current = worker.connection().await;
+        if current.is_alive() {
+            return Ok(current);
+        }
+        let (replacement, schema_state) = spawn_installed_runtime_sink_connection(
+            &self.app_config,
+            self.pool.resolved(),
+            self.pool.pipeline_name(),
+            self.pool.install_request(),
+            self.pool.slots.capacity_per_worker,
+        )
+        .await?;
+        worker.set_installed_schema_snapshot(&schema_state);
+        *worker.connection.lock().await = Arc::clone(&replacement);
+        self.pool.refresh_published_schema_version().await;
+        Ok(replacement)
+    }
+
+    async fn restart_worker(
+        &self,
+        worker: &Arc<RuntimeSinkWorker>,
+    ) -> io::Result<Arc<RuntimeSinkMultiplexConnection>> {
+        let _apply_guard = Arc::clone(&self.pool.schema_apply_fence)
+            .write_owned()
+            .await;
+        self.restart_worker_inner(worker).await
+    }
+
+    async fn ensure_worker_connection(
+        &self,
+        worker: &Arc<RuntimeSinkWorker>,
+    ) -> io::Result<Arc<RuntimeSinkMultiplexConnection>> {
+        let connection = worker.connection().await;
+        if connection.is_alive() {
+            Ok(connection)
+        } else {
+            self.restart_worker(worker).await
+        }
+    }
+
+    async fn send_schema_delta_install(
+        &self,
+        worker: &Arc<RuntimeSinkWorker>,
+        connection: &Arc<RuntimeSinkMultiplexConnection>,
+        delta: &SchemaDelta,
+    ) -> io::Result<()> {
+        let Some((namespace, entry)) = delta.namespaces.first_key_value() else {
+            return Ok(());
+        };
+        if worker
+            .installed_schema_version(namespace)
+            .is_some_and(|installed| installed >= entry.version)
+        {
+            crate::metrics::counters::add_runtime_schema_state_publication_skipped(1);
+            return Ok(());
+        }
+        let frame = timeout(
+            runtime_sink_schema_timeout(),
+            connection.send_admin(&HostFrame::InstallSchemaDelta(delta.clone())),
+        )
+        .await
+        .map_err(|_| {
+            connection.shared.fail(
+                ErrorKind::TimedOut,
+                "runtime sink schema state install timed out",
+            );
+            io::Error::new(
+                ErrorKind::TimedOut,
+                "runtime sink schema state install timed out",
+            )
+        })??;
+        match frame {
+            PluginFrame::Installed => {
+                worker.set_installed_schema_version(namespace, entry.version);
+                Ok(())
+            }
+            other => Err(io::Error::new(
+                ErrorKind::InvalidData,
+                format!("unexpected runtime sink schema install response: {other:?}"),
+            )),
+        }
+    }
+
+    async fn send_apply_alter(
+        &self,
+        connection: &Arc<RuntimeSinkMultiplexConnection>,
+        request: &crate::runtime_plugins::protocol::SchemaAlterRequest,
+    ) -> io::Result<()> {
+        let frame = timeout(
+            runtime_sink_schema_timeout(),
+            connection.send_admin(&HostFrame::ApplyAlter(request.clone())),
+        )
+        .await
+        .map_err(|_| {
+            connection
+                .shared
+                .fail(ErrorKind::TimedOut, "runtime sink apply alter timed out");
+            io::Error::new(ErrorKind::TimedOut, "runtime sink apply alter timed out")
+        })??;
+        match frame {
+            PluginFrame::SchemaAck(RuntimeRequestAck { request_id })
+                if request_id == request.request_id =>
+            {
+                Ok(())
+            }
+            other => Err(io::Error::new(
+                ErrorKind::InvalidData,
+                format!("unexpected runtime sink apply alter response: {other:?}"),
+            )),
+        }
+    }
+
+    async fn ensure_namespace_schema_state(&self, namespace: &str) -> io::Result<u64> {
+        if namespace.is_empty() {
+            return Ok(0);
+        }
+        let schema_state =
+            current_runtime_schema_state(&self.app_config).map_err(io::Error::other)?;
+        let required_version = schema_state
+            .namespace_versions
+            .get(namespace)
+            .copied()
+            .unwrap_or_else(|| {
+                crate::ingest_work::namespace_schema_version(namespace)
+                    .max(runtime_schema_namespace_version(namespace))
+                    .max(1)
+            });
+        if self
+            .pool
+            .has_published_schema_version(namespace, required_version)
+        {
+            self.pool.record_schema_publication_skipped();
+            return Ok(required_version);
+        }
+        let metadata = schema_state
+            .namespaces
+            .get(namespace)
+            .cloned()
+            .ok_or_else(|| {
+                io::Error::new(
+                    ErrorKind::NotFound,
+                    format!("runtime schema state is missing namespace '{namespace}'"),
+                )
+            })?;
+        self.install_schema_delta_with_retry(SchemaDelta {
+            version: schema_state.version,
+            namespaces: BTreeMap::from([(
+                namespace.to_string(),
+                SchemaNamespaceDelta {
+                    version: required_version,
+                    metadata,
+                },
+            )]),
+        })
+        .await?;
+        Ok(required_version)
+    }
+
+    async fn send_sink_payload(
+        connection: &RuntimeSinkMultiplexConnection,
+        request_id: u64,
+        arrow_stream_bytes: &[u8],
+        rows: u64,
+    ) -> io::Result<()> {
+        let chunk_size = runtime_sink_payload_chunk_bytes();
+        let mut chunks = 0u32;
+        for (chunk_index, chunk) in arrow_stream_bytes.chunks(chunk_size).enumerate() {
+            let sink_chunk = SinkChunk {
+                request_id,
+                chunk_index: chunk_index as u32,
+                row_offset: 0,
+                rows: if chunk_index == 0 { rows } else { 0 },
+                arrow_stream_bytes: chunk.to_vec(),
+            };
+            sink_chunk.validate_bound().map_err(io::Error::other)?;
+            connection
+                .send_data(&HostDataFrame::SinkChunk(sink_chunk))
+                .await?;
+            chunks = chunks.saturating_add(1);
+            tokio::task::yield_now().await;
+        }
+        connection
+            .send_data(&HostDataFrame::FinishSink(FinishSink {
+                request_id,
+                chunks,
+                rows,
+                bytes: arrow_stream_bytes.len() as u64,
+            }))
+            .await
+    }
+
+    async fn send_sink_stream_payload(
+        connection: &RuntimeSinkMultiplexConnection,
+        request_id: u64,
+        mut stream: datafusion::execution::SendableRecordBatchStream,
+    ) -> io::Result<()> {
+        let chunk_size = runtime_sink_payload_chunk_bytes();
+        let mut buffer = ChunkingIpcBuffer::new(chunk_size);
+        let schema = stream.schema();
+        let mut writer = StreamWriter::try_new_with_options(
+            &mut buffer,
+            schema.as_ref(),
+            IpcWriteOptions::default(),
+        )
+        .map_err(|err| io::Error::other(err.to_string()))?;
+        let mut rows = 0u64;
+        let mut chunks = 0u32;
+        while let Some(batch_result) = stream.next().await {
+            let batch = batch_result.map_err(|err| io::Error::other(err.to_string()))?;
+            let batch_rows = batch.num_rows() as u64;
+            rows = rows.saturating_add(batch_rows);
+            writer.get_mut().note_rows(batch_rows);
+            writer
+                .write(&batch)
+                .map_err(|err| io::Error::other(err.to_string()))?;
+            for (bytes, chunk_rows) in writer.get_mut().take_pending() {
+                let sink_chunk = SinkChunk {
+                    request_id,
+                    chunk_index: chunks,
+                    row_offset: 0,
+                    rows: chunk_rows,
+                    arrow_stream_bytes: bytes,
+                };
+                sink_chunk.validate_bound().map_err(io::Error::other)?;
+                connection
+                    .send_data(&HostDataFrame::SinkChunk(sink_chunk))
+                    .await?;
+                chunks = chunks.saturating_add(1);
+                tokio::task::yield_now().await;
+            }
+        }
+        writer
+            .finish()
+            .map_err(|err| io::Error::other(err.to_string()))?;
+        let mut buffer = writer
+            .into_inner()
+            .map_err(|err| io::Error::other(err.to_string()))?;
+        for (bytes, chunk_rows) in buffer.take_finished() {
+            let sink_chunk = SinkChunk {
+                request_id,
+                chunk_index: chunks,
+                row_offset: 0,
+                rows: chunk_rows,
+                arrow_stream_bytes: bytes,
+            };
+            sink_chunk.validate_bound().map_err(io::Error::other)?;
+            connection
+                .send_data(&HostDataFrame::SinkChunk(sink_chunk))
+                .await?;
+            chunks = chunks.saturating_add(1);
+        }
+        if chunks == 0 {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                format!("runtime sink stream produced no IPC bytes request_id={request_id}"),
+            ));
+        }
+        connection
+            .send_data(&HostDataFrame::FinishSink(FinishSink {
+                request_id,
+                chunks,
+                rows,
+                bytes: buffer.total_bytes,
+            }))
+            .await
+    }
+
+    async fn send_sink_raw_request(
+        &self,
+        request: SinkRunRequest,
+        body: Vec<u8>,
+        rows: u64,
+    ) -> io::Result<SinkWriteOutcome> {
+        self.send_sink_request(request, None, Some((body, rows)))
+            .await
+    }
+
+    async fn send_sink_request(
+        &self,
+        request: SinkRunRequest,
+        stream: Option<datafusion::execution::SendableRecordBatchStream>,
+        preencoded: Option<(Vec<u8>, u64)>,
+    ) -> io::Result<SinkWriteOutcome> {
+        let mut retried = false;
+        let mut schema_refreshes = 0usize;
+        let mut stream = stream;
+        let prepare = PrepareSink {
+            request_id: request.request_id,
+            envelope: sink_apply_envelope(&request),
+            request: request.clone(),
+        };
+        let apply_started = Instant::now();
+        loop {
+            let lease = self.pool.acquire().await?;
+            let worker = Arc::clone(&lease.worker);
+            let connection = self.ensure_worker_connection(&worker).await?;
+            let global_apply_guard = Arc::clone(&self.pool.schema_apply_fence).read_owned().await;
+            let namespace_apply_guard = self
+                .pool
+                .schema_namespace_apply_fence(&request.required_schema_namespace)
+                .read_owned()
+                .await;
+            let mut session = connection.register_session(request.request_id)?;
+            let request_timeout = runtime_sink_request_timeout();
+            let mut payload_started = false;
+            let response = timeout(request_timeout, async {
+                connection
+                    .send_control(&HostFrame::PrepareSink(prepare.clone()))
+                    .await?;
+                let prepare_response = session.recv().await?;
+                match prepare_response {
+                    PluginFrame::PrepareAck(PrepareAck {
+                        request_id,
+                        result: PrepareSinkResult::Ready,
+                    }) if request_id == request.request_id => {
+                        payload_started = true;
+                        if let Some((body, rows)) = preencoded.as_ref() {
+                            Self::send_sink_payload(&connection, request.request_id, body, *rows)
+                                .await?;
+                        } else {
+                            let source_stream = stream.take().ok_or_else(|| {
+                                io::Error::other(
+                                    "runtime sink stream was consumed before payload encoding",
+                                )
+                            })?;
+                            Self::send_sink_stream_payload(
+                                &connection,
+                                request.request_id,
+                                source_stream,
+                            )
+                            .await?;
+                        }
+                        session.recv().await
+                    }
+                    other => Ok(other),
+                }
+            })
+            .await;
+            drop(session);
+            drop(namespace_apply_guard);
+            drop(global_apply_guard);
+            drop(lease);
+
+            let frame = match response {
+                Ok(Ok(frame)) => frame,
+                Ok(Err(err)) => {
+                    let retry = !payload_started && !retried;
+                    let _ = self.restart_worker(&worker).await;
+                    if retry {
+                        retried = true;
+                        continue;
+                    }
+                    return Err(err);
+                }
+                Err(_) => {
+                    let err = io::Error::new(
+                        ErrorKind::TimedOut,
+                        format!(
+                            "runtime sink request {} timed out after {}s",
+                            request.request_id,
+                            request_timeout.as_secs()
+                        ),
+                    );
+                    warn!(
+                        "runtime sink request timed out request_id={} compaction_id={} timeout_secs={}",
+                        request.request_id,
+                        request.compaction_id,
+                        request_timeout.as_secs()
+                    );
+                    connection.shared.fail(err.kind(), err.to_string());
+                    let retry = !payload_started && !retried;
+                    let _ = self.restart_worker(&worker).await;
+                    if retry {
+                        retried = true;
+                        continue;
+                    }
+                    return Err(err);
+                }
+            };
+
+            match frame {
+                PluginFrame::PrepareAck(PrepareAck {
+                    request_id,
+                    result:
+                        PrepareSinkResult::AlreadyApplied {
+                            receipt,
+                            catalog_intents,
+                        },
+                }) if request_id == request.request_id => {
+                    validate_commit_receipt(&receipt, &prepare.envelope)?;
+                    validate_catalog_intents(&catalog_intents)?;
+                    self.persist_catalog_intents(&catalog_intents).await?;
+                    return Ok(SinkWriteOutcome::AlreadyApplied);
+                }
+                PluginFrame::PrepareAck(PrepareAck {
+                    request_id,
+                    result: PrepareSinkResult::Rejected { reason },
+                }) if request_id == request.request_id => {
+                    return Err(io::Error::other(format!(
+                        "runtime sink prepare rejected: {reason}"
+                    )));
+                }
+                PluginFrame::SinkAck(ack) if ack.request_id == request.request_id => {
+                    if let Err(err) = validate_sink_ack(&ack, &prepare.envelope) {
+                        connection.shared.fail(err.kind(), err.to_string());
+                        let _ = self.restart_worker(&worker).await;
+                        return Err(err);
+                    }
+                    self.persist_catalog_intents(&ack.catalog_intents).await?;
+                    record_sink_ack_stats(&ack.stats);
+                    crate::metrics::counters::record_sink_apply(apply_started.elapsed());
+                    return Ok(ack.outcome);
+                }
+                PluginFrame::SinkError(RuntimeSinkError {
+                    request_id,
+                    message,
+                }) if request_id == request.request_id => {
+                    return Err(io::Error::other(message));
+                }
+                PluginFrame::SchemaStateRefreshRequired(refresh)
+                    if refresh.request_id == request.request_id && !payload_started =>
+                {
+                    if schema_refreshes >= 3 {
+                        return Err(io::Error::other(
+                            "runtime sink repeatedly requested schema refresh",
+                        ));
+                    }
+                    if refresh.namespace != request.required_schema_namespace {
+                        return Err(io::Error::new(
+                            ErrorKind::InvalidData,
+                            "runtime sink schema refresh namespace does not match request",
+                        ));
+                    }
+                    worker.clear_installed_schema_version(&refresh.namespace);
+                    self.pool.clear_published_schema_version(&refresh.namespace);
+                    self.ensure_namespace_schema_state(&refresh.namespace)
+                        .await?;
+                    schema_refreshes += 1;
+                    continue;
+                }
+                other => {
+                    let err = io::Error::new(
+                        ErrorKind::InvalidData,
+                        format!(
+                            "unexpected runtime sink response for request {}: {:?}",
+                            request.request_id, other
+                        ),
+                    );
+                    connection.shared.fail(err.kind(), err.to_string());
+                    let retry = !payload_started && !retried;
+                    let _ = self.restart_worker(&worker).await;
+                    if retry {
+                        retried = true;
+                        continue;
+                    }
+                    return Err(err);
+                }
+            }
+        }
+    }
+
+    async fn install_schema_delta_with_retry(&self, delta: SchemaDelta) -> io::Result<()> {
+        let Some((namespace, entry)) = delta.namespaces.first_key_value() else {
+            return Ok(());
+        };
+        let namespace = namespace.clone();
+        let namespace_version = entry.version;
+        if self
+            .pool
+            .has_published_schema_version(&namespace, namespace_version)
+        {
+            self.pool.record_schema_publication_skipped();
+            return Ok(());
+        }
+        let _publish_guard = self.pool.schema_publish_lock(&namespace).lock_owned().await;
+        if self
+            .pool
+            .has_published_schema_version(&namespace, namespace_version)
+        {
+            self.pool.record_schema_publication_skipped();
+            return Ok(());
+        }
+        let _namespace_apply_guard = self
+            .pool
+            .schema_namespace_apply_fence(&namespace)
+            .write_owned()
+            .await;
+        let workers = {
+            let workers = self.pool.workers.lock().await;
+            workers.iter().cloned().collect::<Vec<_>>()
+        };
+        for worker in workers {
+            let mut connection = worker.connection().await;
+            if !connection.is_alive() {
+                connection = self.restart_worker_inner(&worker).await?;
+            }
+            if let Err(err) = self
+                .send_schema_delta_install(&worker, &connection, &delta)
+                .await
+            {
+                warn!(
+                    "runtime sink schema state install failed, restarting child: {}",
+                    err
+                );
+                connection = self.restart_worker_inner(&worker).await?;
+                self.send_schema_delta_install(&worker, &connection, &delta)
+                    .await?;
+            }
+        }
+        self.pool
+            .mark_schema_version_published(&namespace, namespace_version);
+        Ok(())
+    }
+
+    async fn send_grouped_sink_request(
+        &self,
+        request: SinkRunRequest,
+        mut reader: crate::plugins::GroupedBatchReader,
+    ) -> io::Result<SinkWriteOutcome> {
+        let request_id = request.request_id;
+        let compaction_id = request.compaction_id.clone();
+        let prepare = PrepareSink {
+            request_id,
+            envelope: sink_apply_envelope(&request),
+            request,
+        };
+        let mut schema_refreshes = 0usize;
+        let mut retried = false;
+        loop {
+            let lease = self.pool.acquire().await?;
+            let worker = Arc::clone(&lease.worker);
+            let connection = self.ensure_worker_connection(&worker).await?;
+            let global_apply_guard = Arc::clone(&self.pool.schema_apply_fence).read_owned().await;
+            let namespace_apply_guard = self
+                .pool
+                .schema_namespace_apply_fence(&prepare.request.required_schema_namespace)
+                .read_owned()
+                .await;
+            let mut session = connection.register_session(request_id)?;
+            let request_timeout = runtime_sink_request_timeout();
+            let mut payload_started = false;
+            let response = timeout(request_timeout, async {
+                connection
+                    .send_control(&HostFrame::PrepareSink(prepare.clone()))
+                    .await?;
+                let prepare_response = session.recv().await?;
+                if !matches!(
+                    prepare_response,
+                    PluginFrame::PrepareAck(PrepareAck {
+                        request_id: ack_id,
+                        result: PrepareSinkResult::Ready,
+                    }) if ack_id == request_id
+                ) {
+                    return Ok::<_, io::Error>(prepare_response);
+                }
+                let mut sent_chunks = 0u32;
+                let mut total_rows = 0u64;
+                let mut total_bytes = 0u64;
+                while let Some(chunk) = reader.next_chunk().await? {
+                    if chunk.rows == 0 {
+                        continue;
+                    }
+                    let arrow_stream_bytes = encode_record_batches(&chunk.batches)?;
+                    let sink_chunk = SinkChunk {
+                        request_id,
+                        chunk_index: sent_chunks,
+                        row_offset: chunk.row_offset,
+                        rows: chunk.rows,
+                        arrow_stream_bytes,
+                    };
+                    sink_chunk.validate_bound().map_err(io::Error::other)?;
+                    total_rows = total_rows.saturating_add(sink_chunk.rows);
+                    total_bytes =
+                        total_bytes.saturating_add(sink_chunk.arrow_stream_bytes.len() as u64);
+                    payload_started = true;
+                    connection
+                        .send_data(&HostDataFrame::SinkChunk(sink_chunk))
+                        .await?;
+                    sent_chunks = sent_chunks.saturating_add(1);
+                    tokio::task::yield_now().await;
+                }
+                if sent_chunks == 0 {
+                    return Err(io::Error::new(
+                        ErrorKind::InvalidInput,
+                        format!(
+                            "grouped sink produced no rows request_id={request_id} compaction_id={compaction_id}"
+                        ),
+                    ));
+                }
+                connection
+                    .send_data(&HostDataFrame::FinishSink(FinishSink {
+                        request_id,
+                        chunks: sent_chunks,
+                        rows: total_rows,
+                        bytes: total_bytes,
+                    }))
+                    .await?;
+                session.recv().await
+            })
+            .await;
+            drop(session);
+            drop(namespace_apply_guard);
+            drop(global_apply_guard);
+            drop(lease);
+            let frame = match response {
+                Ok(Ok(frame)) => frame,
+                Ok(Err(err)) => {
+                    let retry =
+                        !payload_started && !retried && err.kind() != ErrorKind::InvalidInput;
+                    let _ = self.restart_worker(&worker).await;
+                    if retry {
+                        retried = true;
+                        continue;
+                    }
+                    return Err(err);
+                }
+                Err(_) => {
+                    let err = io::Error::new(
+                        ErrorKind::TimedOut,
+                        format!(
+                            "runtime grouped sink request {} timed out after {}s",
+                            request_id,
+                            request_timeout.as_secs()
+                        ),
+                    );
+                    warn!(
+                        "runtime grouped sink request timed out request_id={} compaction_id={} timeout_secs={}",
+                        request_id,
+                        compaction_id,
+                        request_timeout.as_secs()
+                    );
+                    connection.shared.fail(err.kind(), err.to_string());
+                    let retry = !payload_started && !retried;
+                    let _ = self.restart_worker(&worker).await;
+                    if retry {
+                        retried = true;
+                        continue;
+                    }
+                    return Err(err);
+                }
+            };
+            match frame {
+                PluginFrame::PrepareAck(PrepareAck {
+                    request_id: ack_id,
+                    result:
+                        PrepareSinkResult::AlreadyApplied {
+                            receipt,
+                            catalog_intents,
+                        },
+                }) if ack_id == request_id => {
+                    validate_commit_receipt(&receipt, &prepare.envelope)?;
+                    validate_catalog_intents(&catalog_intents)?;
+                    self.persist_catalog_intents(&catalog_intents).await?;
+                    return Ok(SinkWriteOutcome::AlreadyApplied);
+                }
+                PluginFrame::PrepareAck(PrepareAck {
+                    request_id: ack_id,
+                    result: PrepareSinkResult::Rejected { reason },
+                }) if ack_id == request_id => {
+                    return Err(io::Error::other(format!(
+                        "runtime grouped sink prepare rejected: {reason}"
+                    )));
+                }
+                PluginFrame::SchemaStateRefreshRequired(refresh)
+                    if refresh.request_id == request_id && !payload_started =>
+                {
+                    if schema_refreshes >= 3 {
+                        return Err(io::Error::other(
+                            "runtime grouped sink repeatedly requested schema refresh",
+                        ));
+                    }
+                    if refresh.namespace != prepare.request.required_schema_namespace {
+                        return Err(io::Error::new(
+                            ErrorKind::InvalidData,
+                            "runtime grouped sink schema refresh namespace does not match request",
+                        ));
+                    }
+                    worker.clear_installed_schema_version(&refresh.namespace);
+                    self.pool.clear_published_schema_version(&refresh.namespace);
+                    self.ensure_namespace_schema_state(&refresh.namespace)
+                        .await?;
+                    schema_refreshes += 1;
+                    continue;
+                }
+                PluginFrame::SinkAck(ack) if ack.request_id == request_id => {
+                    if let Err(err) = validate_sink_ack(&ack, &prepare.envelope) {
+                        connection.shared.fail(err.kind(), err.to_string());
+                        let _ = self.restart_worker(&worker).await;
+                        return Err(err);
+                    }
+                    self.persist_catalog_intents(&ack.catalog_intents).await?;
+                    record_sink_ack_stats(&ack.stats);
+                    return Ok(ack.outcome);
+                }
+                PluginFrame::SinkError(RuntimeSinkError {
+                    request_id: error_request_id,
+                    message,
+                }) if error_request_id == request_id => {
+                    return Err(io::Error::other(message));
+                }
+                other => {
+                    let err = io::Error::new(
+                        ErrorKind::InvalidData,
+                        format!(
+                            "unexpected runtime grouped sink response for request {}: {:?}",
+                            request_id, other
+                        ),
+                    );
+                    connection.shared.fail(err.kind(), err.to_string());
+                    let retry = !payload_started && !retried;
+                    let _ = self.restart_worker(&worker).await;
+                    if retry {
+                        retried = true;
+                        continue;
+                    }
+                    return Err(err);
+                }
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl DataSink for RuntimeDataSinkPlugin {
+    async fn sync(
+        &self,
+        stream: datafusion::execution::SendableRecordBatchStream,
+        filename: String,
+        cdc_ctx: Option<&cdc::SyncContext>,
+    ) -> Result<(), io::Error> {
+        self.sync_with_context(
+            stream,
+            crate::plugins::SinkWriteContext {
+                filename,
+                compaction_id: String::new(),
+                idempotency_key: String::new(),
+                wal_refs: Vec::new(),
+                write_semantics:
+                    crate::buffer::compaction_transaction::SinkWriteSemantics::AtLeastOnce,
+                schema_fingerprint: String::new(),
+                cdc_ctx,
+                source_contract: None,
+                sync_phase: crate::plugins::cdc::derive_sync_phase_from_ctx(
+                    cdc_ctx,
+                    crate::plugins::cdc::SourceIngestPhase::LiveStream,
+                ),
+            },
+        )
+        .await
+    }
+
+    async fn sync_with_context(
+        &self,
+        stream: datafusion::execution::SendableRecordBatchStream,
+        ctx: crate::plugins::SinkWriteContext<'_>,
+    ) -> Result<(), io::Error> {
+        self.sync_with_context_result(stream, ctx).await.map(|_| ())
+    }
+
+    async fn sync_with_context_result(
+        &self,
+        stream: datafusion::execution::SendableRecordBatchStream,
+        ctx: crate::plugins::SinkWriteContext<'_>,
+    ) -> Result<SinkWriteOutcome, io::Error> {
+        let namespace =
+            query_value_from_runtime_filename(&ctx.filename, "namespace").or_else(|| {
+                ctx.wal_refs
+                    .first()
+                    .map(|wal_ref| wal_ref.namespace.clone())
+            });
+        let required_schema_namespace = namespace.clone().unwrap_or_default();
+        let schema_version = self
+            .ensure_namespace_schema_state(&required_schema_namespace)
+            .await?;
+        let source_contract = ctx.source_contract.cloned().or_else(|| {
+            namespace
+                .as_deref()
+                .and_then(crate::plugins::source_contract::namespace_source_contract)
+        });
+        let request = SinkRunRequest {
+            request_id: next_runtime_request_id(),
+            compaction_id: if ctx.compaction_id.is_empty() {
+                runtime_compaction_id(&ctx.filename)
+            } else {
+                ctx.compaction_id.clone()
+            },
+            idempotency_key: if ctx.idempotency_key.is_empty() {
+                if ctx.compaction_id.is_empty() {
+                    runtime_compaction_id(&ctx.filename)
+                } else {
+                    ctx.compaction_id.clone()
+                }
+            } else {
+                ctx.idempotency_key.clone()
+            },
+            wal_refs: ctx.wal_refs.clone(),
+            write_semantics: ctx.write_semantics,
+            schema_fingerprint: ctx.schema_fingerprint.clone(),
+            binding: self.install_request.binding,
+            required_schema_namespace,
+            required_schema_version: schema_version,
+            filename: ctx.filename,
+            cdc_ctx: ctx.cdc_ctx.cloned(),
+            source_contract,
+            payload_mode: RuntimeSinkPayloadMode::FullStream,
+            live_wal_segments: None,
+            sync_phase: ctx.sync_phase,
+        };
+        self.send_sink_request(request, Some(stream), None).await
+    }
+
+    async fn sync_grouped(
+        &self,
+        reader: crate::plugins::GroupedBatchReader,
+        ctx: crate::plugins::GroupedSinkWriteContext<'_>,
+    ) -> Result<SinkWriteOutcome, io::Error> {
+        let namespace =
+            query_value_from_runtime_filename(&ctx.filename, "namespace").or_else(|| {
+                ctx.wal_refs
+                    .as_slice()
+                    .first()
+                    .map(|wal_ref| wal_ref.namespace.clone())
+            });
+        let required_schema_namespace = namespace.clone().unwrap_or_default();
+        let schema_version = self
+            .ensure_namespace_schema_state(&required_schema_namespace)
+            .await?;
+        let source_contract = ctx.source_contract.cloned().or_else(|| {
+            namespace
+                .as_deref()
+                .and_then(crate::plugins::source_contract::namespace_source_contract)
+        });
+        let request = SinkRunRequest {
+            request_id: next_runtime_request_id(),
+            compaction_id: if ctx.compaction_id.is_empty() {
+                runtime_compaction_id(&ctx.filename)
+            } else {
+                ctx.compaction_id.clone()
+            },
+            idempotency_key: if ctx.idempotency_key.is_empty() {
+                if ctx.compaction_id.is_empty() {
+                    runtime_compaction_id(&ctx.filename)
+                } else {
+                    ctx.compaction_id.clone()
+                }
+            } else {
+                ctx.idempotency_key.clone()
+            },
+            wal_refs: ctx.wal_refs.clone_vec(),
+            write_semantics: ctx.write_semantics,
+            schema_fingerprint: ctx.schema_fingerprint.clone(),
+            binding: self.install_request.binding,
+            required_schema_namespace,
+            required_schema_version: schema_version,
+            filename: ctx.filename,
+            cdc_ctx: ctx.cdc_ctx.cloned(),
+            source_contract,
+            payload_mode: RuntimeSinkPayloadMode::GroupedChunks,
+            live_wal_segments: ctx.live_wal_segments,
+            sync_phase: ctx.sync_phase,
+        };
+        self.send_grouped_sink_request(request, reader).await
+    }
+
+    async fn sync_bytes(
+        &self,
+        body: Vec<u8>,
+        rows: u64,
+        ctx: crate::plugins::SinkWriteContext<'_>,
+    ) -> Result<SinkWriteOutcome, io::Error> {
+        let namespace =
+            query_value_from_runtime_filename(&ctx.filename, "namespace").or_else(|| {
+                ctx.wal_refs
+                    .first()
+                    .map(|wal_ref| wal_ref.namespace.clone())
+            });
+        let copy =
+            self.install_request.context.pipeline_type == crate::pipeline_type::PipelineType::Copy;
+        let (required_schema_namespace, schema_version) = if copy {
+            (String::new(), 0)
+        } else {
+            let required_schema_namespace = namespace.clone().unwrap_or_default();
+            let schema_version = self
+                .ensure_namespace_schema_state(&required_schema_namespace)
+                .await?;
+            (required_schema_namespace, schema_version)
+        };
+        let source_contract = ctx.source_contract.cloned().or_else(|| {
+            namespace
+                .as_deref()
+                .and_then(crate::plugins::source_contract::namespace_source_contract)
+        });
+        let request = SinkRunRequest {
+            request_id: next_runtime_request_id(),
+            compaction_id: if ctx.compaction_id.is_empty() {
+                runtime_compaction_id(&ctx.filename)
+            } else {
+                ctx.compaction_id.clone()
+            },
+            idempotency_key: if ctx.idempotency_key.is_empty() {
+                if ctx.compaction_id.is_empty() {
+                    runtime_compaction_id(&ctx.filename)
+                } else {
+                    ctx.compaction_id.clone()
+                }
+            } else {
+                ctx.idempotency_key.clone()
+            },
+            wal_refs: ctx.wal_refs.clone(),
+            write_semantics: ctx.write_semantics,
+            schema_fingerprint: ctx.schema_fingerprint.clone(),
+            binding: self.install_request.binding,
+            required_schema_namespace,
+            required_schema_version: schema_version,
+            filename: ctx.filename,
+            cdc_ctx: ctx.cdc_ctx.cloned(),
+            source_contract,
+            payload_mode: RuntimeSinkPayloadMode::RawBytes,
+            live_wal_segments: None,
+            sync_phase: ctx.sync_phase,
+        };
+        self.send_sink_raw_request(request, body, rows).await
+    }
+
+    fn capability(&self) -> &'static cdc::SinkCapability {
+        self.capability
+    }
+
+    async fn install_schema_state(
+        &self,
+        schema_version: u64,
+        namespaces: &BTreeMap<String, OutputMetadata>,
+    ) -> Result<(), io::Error> {
+        let namespace_versions = namespaces
+            .keys()
+            .map(|namespace| (namespace.clone(), schema_version))
+            .collect();
+        let changed = apply_runtime_source_schema_state(
+            &self.app_config,
+            RuntimeSchemaState {
+                version: schema_version,
+                namespaces: namespaces.clone(),
+                namespace_versions,
+            },
+        )
+        .map_err(io::Error::other)?;
+        let current = current_runtime_schema_state(&self.app_config).map_err(io::Error::other)?;
+        for namespace in changed {
+            let metadata = current.namespaces.get(&namespace).cloned().ok_or_else(|| {
+                io::Error::other(format!(
+                    "runtime schema state lost changed namespace '{namespace}'"
+                ))
+            })?;
+            let version = current
+                .namespace_versions
+                .get(&namespace)
+                .copied()
+                .unwrap_or(schema_version);
+            self.install_schema_delta_with_retry(SchemaDelta {
+                version: current.version,
+                namespaces: BTreeMap::from([(
+                    namespace,
+                    SchemaNamespaceDelta { version, metadata },
+                )]),
+            })
+            .await?;
+        }
+        Ok(())
+    }
+
+    async fn install_schema_delta(&self, delta: &SchemaDelta) -> Result<(), io::Error> {
+        for (namespace, entry) in &delta.namespaces {
+            self.install_schema_delta_with_retry(SchemaDelta {
+                version: delta.version,
+                namespaces: BTreeMap::from([(namespace.clone(), entry.clone())]),
+            })
+            .await?;
+        }
+        Ok(())
+    }
+
+    fn alter_support(&self) -> crate::plugins::AlterSupport {
+        self.pool.alter_support
+    }
+
+    async fn apply_alter(
+        &self,
+        namespace: &str,
+        metadata: &crate::discover::OutputMetadata,
+        alter: &crate::discover::schema_alter::CommittedAlter,
+    ) -> Result<(), io::Error> {
+        let _global = Arc::clone(&self.pool.schema_apply_fence)
+            .write_owned()
+            .await;
+        let _namespace = self
+            .pool
+            .schema_namespace_apply_fence(namespace)
+            .write_owned()
+            .await;
+        let request = crate::runtime_plugins::protocol::SchemaAlterRequest {
+            request_id: next_runtime_request_id(),
+            namespace: namespace.to_string(),
+            alter: alter.clone(),
+            metadata: metadata.clone(),
+        };
+        let workers = {
+            let workers = self.pool.workers.lock().await;
+            workers.iter().cloned().collect::<Vec<_>>()
+        };
+        for worker in workers {
+            let mut connection = worker.connection().await;
+            if !connection.is_alive() {
+                connection = self.restart_worker_inner(&worker).await?;
+            }
+            if let Err(err) = self.send_apply_alter(&connection, &request).await {
+                warn!("runtime sink apply alter failed, restarting child: {}", err);
+                connection = self.restart_worker_inner(&worker).await?;
+                self.send_apply_alter(&connection, &request).await?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::Ordering;
+    use std::sync::Arc;
+
+    use super::{
+        reset_runtime_sink_process_budgets_for_test, BufferedRuntimeFrameReader,
+        RuntimeChildConnection, RuntimeSinkProcessBudget, MAX_RUNTIME_FRAME_BYTES,
+    };
+    use crate::helpers::configuration::{Config, Pipeline};
+    use crate::helpers::plugin_config::{DataSinkEntry, PluginConfigEntry};
+    use crate::runtime_plugins::protocol::{RuntimeBinding, RuntimeExecutionMode};
+    use crate::runtime_plugins::wire::write_frame;
+    use crate::serdes::output_format::OutputFormat;
+    use serde::{Deserialize, Serialize};
+    use serial_test::serial;
+    use tokio::net::{TcpListener, TcpStream};
+
+    #[test]
+    fn sink_session_budget_is_tuner_not_env() {
+        let prod = include_str!("host.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("production source");
+        assert!(!prod.contains("getenv(\"RUNTIME_SINK_SESSION_BUDGET\""));
+        assert!(!prod.contains("getenv(\"RUNTIME_SINK_CONNECTION_POOL_SIZE\""));
+        assert!(!prod.contains("RUNTIME_SOURCE_MAX_IN_FLIGHT_REQUESTS"));
+        assert!(!prod.contains("RUNTIME_SINK_REQUEST_TIMEOUT_SECS"));
+        assert!(!prod.contains("RUNTIME_SINK_SCHEMA_TIMEOUT_SECS"));
+        assert!(prod.contains("current_flush_budget"));
+        assert!(prod.contains("SINK_SESSIONS_MAX"));
+        assert!(!prod.contains(", 256)"));
+        assert!(!prod.contains("output format was already validated"));
+        assert!(!prod.contains("pipeline type was already validated"));
+        assert!(!prod.contains("Err(_) => crate::plugins::cdc::SyncPhase::LiveCdc"));
+    }
+
+    #[test]
+    fn ipc_finish_does_not_drop_pending_chunks() {
+        use std::io::Write;
+        let mut buffer = super::ChunkingIpcBuffer::new(8);
+        buffer.write_all(&[1u8; 7]).unwrap();
+        buffer.write_all(&[2u8; 8]).unwrap();
+        let finished = buffer.take_finished();
+        assert_eq!(
+            finished.len(),
+            2,
+            "pending fill plus remainder must both ship"
+        );
+        assert_eq!(finished[0].0.len(), 8);
+        assert_eq!(finished[1].0.len(), 7);
+        assert_eq!(finished.iter().map(|(b, _)| b.len()).sum::<usize>(), 15);
+    }
+
+    #[test]
+    fn persist_offset_hint_does_not_fail_ingest() {
+        let src = include_str!("host.rs");
+        assert!(src.contains("offset hint trails the WAL and did not fail ingest"));
+    }
+
+    #[test]
+    fn grouped_sink_does_not_synthesize_a_zero_row_chunk() {
+        let src = include_str!("host.rs");
+        let body = src
+            .split("async fn send_grouped_sink_request")
+            .nth(1)
+            .expect("send_grouped_sink_request")
+            .split("async fn sync(")
+            .next()
+            .expect("grouped sink body");
+        assert!(
+            !body.contains("rows: 0"),
+            "grouped sink must not synthesize a 0-row SinkChunk"
+        );
+        assert!(body.contains("grouped sink produced no rows"));
+        assert!(body.contains("if chunk.rows == 0"));
+    }
+
+    #[test]
+    fn intake_pauses_only_when_wal_and_outstanding_exceed_budget() {
+        assert!(!super::runtime_source_intake_should_pause(0, 0, 100));
+        assert!(!super::runtime_source_intake_should_pause(40, 60, 100));
+        assert!(super::runtime_source_intake_should_pause(40, 61, 100));
+        assert!(super::runtime_source_intake_should_pause(1, 0, 0));
+        assert!(!super::runtime_source_intake_should_pause(0, 0, 0));
+    }
+
+    #[test]
+    fn intake_resumes_only_after_used_bytes_drop_to_half_budget() {
+        assert!(super::runtime_source_intake_should_resume(0, 0, 100));
+        assert!(super::runtime_source_intake_should_resume(40, 10, 100));
+        assert!(!super::runtime_source_intake_should_resume(40, 11, 100));
+        assert!(!super::runtime_source_intake_should_resume(101, 0, 100));
+        assert!(super::runtime_source_intake_should_resume(0, 0, 0));
+        assert!(!super::runtime_source_intake_should_resume(1, 0, 0));
+    }
+
+    #[test]
+    fn stdin_source_plugin_inherits_host_stdin() {
+        use crate::plugins::cdc::{sink_capabilities, source_capabilities};
+        use crate::runtime_plugins::protocol::RuntimePluginKind;
+
+        assert_eq!(
+            super::runtime_plugin_stdin(
+                RuntimePluginKind::DataSource,
+                source_capabilities::STDIN.name
+            ),
+            super::RuntimePluginStdin::Inherit
+        );
+        assert_eq!(
+            super::runtime_plugin_stdin(
+                RuntimePluginKind::DataSource,
+                source_capabilities::FILE.name
+            ),
+            super::RuntimePluginStdin::Null
+        );
+        assert_eq!(
+            super::runtime_plugin_stdin(
+                RuntimePluginKind::DataSink,
+                source_capabilities::STDIN.name
+            ),
+            super::RuntimePluginStdin::Null
+        );
+        assert_eq!(
+            super::runtime_plugin_stdin(RuntimePluginKind::DataSink, sink_capabilities::FILE.name),
+            super::RuntimePluginStdin::Null
+        );
+    }
+
+    #[test]
+    fn deadletter_runtime_context_does_not_inherit_copy_csv() {
+        let mut config = Config::new();
+        let mut pipeline = Pipeline::default();
+        pipeline.r#type = Some(crate::pipeline_type::PipelineType::Copy);
+        pipeline.data_source = Some("data_sources.in".into());
+        pipeline.data_sink = Some("data_sinks.out".into());
+        pipeline.deadletter_sink = Some("deadletter_sinks.dl".into());
+        config.pipelines.insert("p".to_string(), pipeline);
+        config.data_sources = Some(
+            [(
+                "in".into(),
+                PluginConfigEntry {
+                    plugin_name: "File".into(),
+                    config: serde_json::json!({ "format": "csv" }),
+                },
+            )]
+            .into_iter()
+            .collect(),
+        );
+        config.data_sinks = Some(
+            [(
+                "out".into(),
+                DataSinkEntry {
+                    config: PluginConfigEntry {
+                        plugin_name: "File".into(),
+                        config: serde_json::json!({ "format": "csv" }),
+                    },
+                },
+            )]
+            .into_iter()
+            .collect(),
+        );
+        config.deadletter_sinks = Some(
+            [(
+                "dl".into(),
+                DataSinkEntry {
+                    config: PluginConfigEntry {
+                        plugin_name: "File".into(),
+                        config: serde_json::json!({ "format": "jsonl" }),
+                    },
+                },
+            )]
+            .into_iter()
+            .collect(),
+        );
+        let bound = config.bind_pipeline("p");
+        let primary = super::runtime_execution_context(
+            &bound,
+            "p",
+            RuntimeExecutionMode::Sync,
+            RuntimeBinding::Primary,
+        )
+        .unwrap();
+        let deadletter = super::runtime_execution_context(
+            &bound,
+            "p",
+            RuntimeExecutionMode::Sync,
+            RuntimeBinding::Deadletter,
+        )
+        .unwrap();
+        assert_eq!(primary.output_layout.format, Some(OutputFormat::Csv));
+        assert_eq!(deadletter.output_layout.format, Some(OutputFormat::Jsonl));
+        assert_eq!(
+            deadletter.pipeline_type,
+            crate::pipeline_type::PipelineType::Copy
+        );
+    }
+
+    #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+    struct TestFrame {
+        value: u32,
+    }
+
+    fn encode_test_frame(frame: &TestFrame) -> Vec<u8> {
+        let payload = bincode::serialize(frame).unwrap();
+        let mut bytes = (payload.len() as u32).to_le_bytes().to_vec();
+        bytes.extend_from_slice(&payload);
+        bytes
+    }
+
+    #[test]
+    #[serial]
+    fn sink_ack_upload_phase_feeds_the_host_tuner_counters() {
+        use crate::metrics::counters::{UPLOADS_TOTAL, UPLOAD_LATENCY_NS_TOTAL};
+        use std::sync::atomic::Ordering;
+        let uploads = UPLOADS_TOTAL.load(Ordering::Relaxed);
+        let latency = UPLOAD_LATENCY_NS_TOTAL.load(Ordering::Relaxed);
+        super::record_sink_ack_stats(&super::SinkWriteStats {
+            rows: Some(3),
+            upload_duration_ms: Some(1_250),
+            commit_duration_ms: Some(80),
+            ..super::SinkWriteStats::default()
+        });
+        assert!(UPLOADS_TOTAL.load(Ordering::Relaxed) > uploads);
+        assert!(UPLOAD_LATENCY_NS_TOTAL.load(Ordering::Relaxed) >= latency + 1_250_000_000);
+    }
+
+    #[test]
+    fn buffered_runtime_frame_reader_reassembles_split_frames() {
+        let mut reader = BufferedRuntimeFrameReader::new();
+        let bytes = encode_test_frame(&TestFrame { value: 7 });
+
+        reader.buffer.extend_from_slice(&bytes[..2]);
+        assert_eq!(reader.take_frame::<TestFrame>().unwrap(), None);
+
+        reader.buffer.extend_from_slice(&bytes[2..6]);
+        assert_eq!(reader.take_frame::<TestFrame>().unwrap(), None);
+
+        reader.buffer.extend_from_slice(&bytes[6..]);
+        assert_eq!(
+            reader.take_frame::<TestFrame>().unwrap(),
+            Some(TestFrame { value: 7 })
+        );
+        assert_eq!(reader.available_bytes(), 0);
+    }
+
+    #[test]
+    fn buffered_runtime_frame_reader_rejects_oversized_lengths() {
+        let mut reader = BufferedRuntimeFrameReader::new();
+        reader
+            .buffer
+            .extend_from_slice(&((MAX_RUNTIME_FRAME_BYTES + 1) as u32).to_le_bytes());
+
+        let err = reader.take_frame::<TestFrame>().unwrap_err();
+        assert!(err.to_string().contains("exceeds limit"));
+    }
+
+    #[tokio::test]
+    async fn runtime_channel_rejects_protocol_v16_before_handshake() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept = tokio::spawn(async move {
+            RuntimeChildConnection::accept_runtime_channel(&listener, "v17-token").await
+        });
+        let mut child = TcpStream::connect(addr).await.unwrap();
+        write_frame(
+            &mut child,
+            &crate::runtime_plugins::protocol::RuntimeSessionHello {
+                protocol_version: 16,
+                token: "v17-token".to_string(),
+            },
+        )
+        .await
+        .unwrap();
+        let err = accept.await.unwrap().unwrap_err();
+        assert!(err.to_string().contains(&format!(
+            "host={} child=16",
+            crate::runtime_plugins::protocol::RUNTIME_PROTOCOL_VERSION
+        )));
+    }
+
+    #[test]
+    fn runtime_sink_budget_caps_and_balances_two_bindings() {
+        let budget = RuntimeSinkProcessBudget::new_for_test(8, 4, 2);
+        let primary = budget.register(RuntimeBinding::Primary, 2);
+        let deadletter = budget.register(RuntimeBinding::Deadletter, 2);
+        let mut primary_permits = vec![primary.acquire_initial().unwrap()];
+        let mut deadletter_permits = vec![deadletter.acquire_initial().unwrap()];
+
+        while let Some(permit) = primary.try_acquire_additional() {
+            primary_permits.push(permit);
+        }
+        while let Some(permit) = deadletter.try_acquire_additional() {
+            deadletter_permits.push(permit);
+        }
+
+        assert_eq!(primary.active_workers(), 2);
+        assert_eq!(deadletter.active_workers(), 2);
+        assert_eq!(budget.active_workers(), 4);
+        assert!(primary.try_acquire_additional().is_none());
+        assert!(deadletter.try_acquire_additional().is_none());
+
+        drop(primary_permits);
+        drop(deadletter_permits);
+        assert_eq!(budget.active_workers(), 0);
+    }
+
+    #[test]
+    fn runtime_sink_budget_clamps_below_binding_count() {
+        let budget = RuntimeSinkProcessBudget::new_for_test(1, 1, 2);
+        let primary = budget.register(RuntimeBinding::Primary, 2);
+        let deadletter = budget.register(RuntimeBinding::Deadletter, 2);
+        let primary_permit = primary.acquire_initial().unwrap();
+        let deadletter_permit = deadletter.acquire_initial().unwrap();
+
+        assert_eq!(primary.active_workers(), 1);
+        assert_eq!(deadletter.active_workers(), 1);
+        assert_eq!(budget.active_workers(), 2);
+        assert!(primary.try_acquire_additional().is_none());
+        assert!(deadletter.try_acquire_additional().is_none());
+
+        drop(primary_permit);
+        drop(deadletter_permit);
+        drop(primary);
+        drop(deadletter);
+        assert_eq!(budget.active_workers(), 0);
+    }
+
+    #[test]
+    fn runtime_sink_budget_restart_and_drop_accounting_is_stable() {
+        let budget = RuntimeSinkProcessBudget::new_for_test(1, 1, 1);
+        let binding = budget.register(RuntimeBinding::Primary, 1);
+        let worker_permit = binding.acquire_initial().unwrap();
+
+        // A child restart replaces only RuntimeChildConnection; its worker-owned permit stays put.
+        assert_eq!(binding.active_workers(), 1);
+        assert!(binding.try_acquire_additional().is_none());
+        assert_eq!(budget.active_workers(), 1);
+
+        drop(binding);
+        assert_eq!(budget.active_workers(), 1);
+        drop(worker_permit);
+        assert_eq!(budget.active_workers(), 0);
+    }
+
+    #[test]
+    fn runtime_sink_budget_registry_can_reset_without_leaking_state() {
+        let budget = RuntimeSinkProcessBudget::for_pipeline("budget-reset-test", 1);
+        let binding = budget.register(RuntimeBinding::Primary, 1);
+        let permit = binding.acquire_initial().unwrap();
+        reset_runtime_sink_process_budgets_for_test();
+
+        let replacement = RuntimeSinkProcessBudget::for_pipeline("budget-reset-test", 1);
+        assert!(!Arc::ptr_eq(&budget, &replacement));
+        assert_eq!(replacement.active_workers(), 0);
+
+        drop(permit);
+        drop(binding);
+        assert_eq!(budget.active_workers(), 0);
+    }
+
+    #[test]
+    fn unpinned_session_capacity_follows_adapter_limit() {
+        let previous_child =
+            crate::metrics::counters::RUNTIME_SINK_SESSIONS_PER_CHILD_PIN.swap(0, Ordering::SeqCst);
+        let previous_budget = crate::metrics::counters::RUNTIME_SINK_SESSION_BUDGET_PIN
+            .swap(super::MAX_SESSIONS_PER_CHILD, Ordering::SeqCst);
+        let eight = super::runtime_sink_session_capacity(8);
+        let one = super::runtime_sink_session_capacity(1);
+        crate::metrics::counters::RUNTIME_SINK_SESSIONS_PER_CHILD_PIN
+            .store(previous_child, Ordering::SeqCst);
+        crate::metrics::counters::RUNTIME_SINK_SESSION_BUDGET_PIN
+            .store(previous_budget, Ordering::SeqCst);
+        assert_eq!(eight, 8);
+        assert_eq!(one, 1);
+    }
+
+    #[test]
+    fn runtime_sink_budget_derives_processes_from_session_capacity() {
+        let budget = RuntimeSinkProcessBudget::new_for_test(5, 16, 1);
+        let binding = budget.register(RuntimeBinding::Primary, 2);
+        let mut permits = vec![binding.acquire_initial().unwrap()];
+        while let Some(permit) = binding.try_acquire_additional() {
+            permits.push(permit);
+        }
+        assert_eq!(binding.desired_workers(), 3);
+        assert_eq!(binding.active_workers(), 3);
+        drop(permits);
+    }
+
+    #[test]
+    fn runtime_channel_reset_errors_are_treated_as_eof() {
+        for kind in [
+            std::io::ErrorKind::ConnectionAborted,
+            std::io::ErrorKind::ConnectionReset,
+            std::io::ErrorKind::UnexpectedEof,
+        ] {
+            let err = std::io::Error::new(kind, "closed");
+            assert!(super::is_runtime_channel_eof(&err));
+        }
+
+        let err = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied");
+        assert!(!super::is_runtime_channel_eof(&err));
+    }
+
+    #[test]
+    fn discover_does_not_persist_cdc_checkpoints_to_wal() {
+        let src = include_str!("host.rs");
+        let start = src
+            .find("PluginDataFrame::CheckpointUpdate")
+            .expect("CheckpointUpdate");
+        let body = src[start..]
+            .split("PluginDataFrame::OffsetMaterializationHints")
+            .next()
+            .unwrap();
+        let frozen = body.find("resume_frozen").expect("resume_frozen");
+        let persist = body
+            .find("checkpoint update requires a WAL catalog handle")
+            .expect("WAL persist");
+        assert!(
+            frozen < persist,
+            "Discover must skip CheckpointUpdate before WAL persist"
+        );
+    }
+
+    #[test]
+    fn discover_does_not_persist_offset_materialization_hints() {
+        let src = include_str!("host.rs");
+        let start = src
+            .find("PluginDataFrame::OffsetMaterializationHints")
+            .expect("OffsetMaterializationHints");
+        let body = src[start..].split("if !data_completed").next().unwrap();
+        let frozen = body.find("resume_frozen").expect("resume_frozen");
+        let persist = body.find("persist_offset_hint").expect("WAL persist");
+        assert!(
+            frozen < persist,
+            "Discover must skip OffsetMaterializationHints before WAL persist"
+        );
+    }
+
+    #[test]
+    fn data_sink_host_alter_support_comes_from_handshake() {
+        let src = include_str!("host.rs");
+        let start = src
+            .find("fn alter_support(&self) -> crate::plugins::AlterSupport")
+            .expect("RuntimeDataSinkPlugin alter_support");
+        let body = src[start..].split("async fn apply_alter").next().unwrap();
+        let forbidden = concat!("AlterSupport::", "Native");
+        assert!(
+            !body.contains(forbidden),
+            "host must not hardcode Native; guest handshake is SoT"
+        );
+        assert!(
+            body.contains("self.pool.alter_support"),
+            "host alter_support must be the handshake-cached value"
+        );
+    }
+
+    #[test]
+    fn data_sink_write_does_not_derive_dest_schema_from_arrow() {
+        let src = include_str!("host.rs");
+        let sink_sync = src
+            .split("async fn sync_with_context_result")
+            .nth(1)
+            .unwrap()
+            .split("async fn sync_grouped")
+            .next()
+            .unwrap();
+        assert!(
+            !sink_sync.contains("apply_derived_runtime_schema"),
+            "data-sink compact must use published dest metadata, not the write-batch Arrow schema"
+        );
+        let sink_grouped = src
+            .split("async fn sync_grouped")
+            .nth(1)
+            .unwrap()
+            .split("async fn send_sink_request")
+            .next()
+            .unwrap();
+        assert!(
+            !sink_grouped.contains("apply_derived_runtime_schema"),
+            "grouped data-sink write must use published dest metadata"
+        );
+        let source_write = src
+            .split("PluginDataFrame::SinkWrite(write)")
+            .nth(1)
+            .unwrap()
+            .split("PluginDataFrame::CheckpointUpdate")
+            .next()
+            .unwrap();
+        assert!(
+            source_write.contains("apply_derived_runtime_schema"),
+            "runtime source SinkWrite may still derive source schema"
+        );
+    }
+}

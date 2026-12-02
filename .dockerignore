@@ -1,0 +1,7 @@
+./.idea
+./data
+./legacy
+./target
+./.dockerignore
+./.gitignore
+./README.md

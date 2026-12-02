@@ -1,0 +1,61 @@
+name: AthenaIceberg equality-commit e2e
+description: Build mfd and AthenaIceberg runtime plugins once, then run equality-delete commit scenarios.
+inputs:
+  scenarios:
+    description: Space-separated runtime e2e harness scenario names
+    required: false
+    default: postgres_iceberg_cdc_late_delete stripe_iceberg_replace_partition stripe_iceberg_merge_by_key
+  mode:
+    description: Harness mode (smoke or full)
+    required: false
+    default: full
+runs:
+  using: composite
+  steps:
+    - name: Build mfd and equality-commit runtime plugins
+      shell: bash
+      env:
+        CARGO_BUILD_JOBS: "2"
+        CARGO_INCREMENTAL: "0"
+        RUSTFLAGS: "-C debuginfo=0"
+      run: |
+        cargo build \
+          -p mfd \
+          -p mfd-plugin-data-source-postgres \
+          -p mfd-plugin-data-source-stripe \
+          -p mfd-plugin-data-sink-athena-iceberg
+
+    - name: Stage local runtime manifests
+      id: local_runtime
+      shell: bash
+      env:
+        CARGO_TARGET_DIR: target
+      run: |
+        set -euo pipefail
+        manifest_dir="${RUNNER_TEMP:-/tmp}/mfd-iceberg-equality-commit-manifests"
+        mkdir -p "${manifest_dir}"
+        stage_manifest() {
+          python3 .github/scripts/local_runtime_plugins.py \
+            --config "$1" \
+            --pipeline "$2" \
+            --output-dir "${manifest_dir}" \
+            --skip-cargo-build
+        }
+        stage_manifest .github/actions/e2e/postgres_iceberg_cdc_late_delete/mfd.yml postgres_iceberg_cdc_late_delete
+        stage_manifest .github/actions/e2e/stripe_iceberg_replace_partition/mfd.yml stripe_iceberg_replace_partition
+        stage_manifest .github/actions/e2e/stripe_iceberg_merge_by_key/mfd.yml stripe_iceberg_merge_by_key
+        echo "manifest_dir=${manifest_dir}" >> "$GITHUB_OUTPUT"
+
+    - name: Run Iceberg equality-commit e2e scenarios
+      shell: bash
+      env:
+        USE_LOCAL_PLUGIN_CODE: "1"
+        SKIPPR_LOCAL_RUNTIME_PLUGIN_MANIFEST_DIR: ${{ steps.local_runtime.outputs.manifest_dir }}
+      run: |
+        set -euo pipefail
+        # shellcheck disable=SC2086
+        python3 .github/scripts/runtime_e2e_harness.py run ${{ inputs.scenarios }} \
+          --mode "${{ inputs.mode }}" \
+          --mfd target/debug/mfd \
+          --prepare-aws-state \
+          --skip-dynamodb-purge

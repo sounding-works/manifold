@@ -1,0 +1,36 @@
+mfd:
+  workspace: test
+  mfd_el_storage_mode: local
+pipelines:
+  dynamodb_manifoldlake_cdc:
+    auto_approve: true
+    env: test
+    type: cdc
+    buffer_threshold_bytes: 20000000
+    buffer_threshold_seconds: 2
+    data_source: data_sources.dynamodb_cdc
+    data_sink: data_sinks.lake
+    cdc:
+      default:
+        business_key_columns:
+        - id
+        - rmc
+    transform:
+      batch_time_fields: event_ts
+      batch_time_unit: day
+data_sources:
+  dynamodb_cdc:
+    Dynamodb:
+      table_name: mfd_dynamo_cdc
+      region: us-east-1
+      endpoint_url: http://127.0.0.1:18013
+      cdc_mode: snapshot_then_cdc
+data_sinks:
+  lake:
+    ManifoldLake:
+      warehouse: LAKE_WAREHOUSE_PLACEHOLDER
+      catalog_table: mfd-dynamo-cdc-catalog
+      region: us-east-1
+      table_namespace: bronze
+      object_store:
+        type: file

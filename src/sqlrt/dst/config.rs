@@ -1,0 +1,178 @@
+use crate::helpers::configuration::{
+    query_namespace_business_keys, CdcPipelineConfig, Config, Pipeline, Transform,
+};
+use crate::pipeline_type::PipelineType;
+use crate::plugins::cdc::MutationKind;
+use crate::plugins::cdc::{
+    derive_and_validate, sink_capabilities, source_capabilities, CompatibilityResult,
+    EffectiveGuarantee, SourceOrderModel,
+};
+use crate::sqlrt::cdc_reconcile::{attach_cdc_sidecar, reconcile_cdc};
+use crate::sqlrt::dst::{batch_from_row, UserRow};
+use std::collections::HashMap;
+
+#[test]
+fn d_copy_cannot_set_flatten() {
+    let mut config = Config::new();
+    let mut pipeline = Pipeline::default();
+    pipeline.r#type = Some(PipelineType::Copy);
+    pipeline.transform = Some(Transform {
+        flatten_events: Some(true),
+        ..Default::default()
+    });
+    config.pipelines.insert("p".into(), pipeline);
+    let violations = config.bind_pipeline("p").get_config_dependency_violations();
+    assert!(
+        violations
+            .iter()
+            .any(|v| v.contains("type: copy cannot set transform.flatten_events")),
+        "{violations:?}"
+    );
+}
+
+#[test]
+fn g_copy_cannot_set_sql_compute() {
+    let mut config = Config::new();
+    let mut pipeline = Pipeline::default();
+    pipeline.r#type = Some(PipelineType::Copy);
+    pipeline.transform = Some(Transform {
+        compute: Some(vec![crate::helpers::configuration::ComputeItem::Sql {
+            name: "p.totals".into(),
+            value: "CREATE TABLE p.totals AS SELECT customer_id, SUM(amount) AS invoice_total FROM p.orders GROUP BY customer_id".into(),
+        }]),
+        ..Default::default()
+    });
+    config.pipelines.insert("p".into(), pipeline);
+    let violations = config.bind_pipeline("p").get_config_dependency_violations();
+    assert!(
+        violations
+            .iter()
+            .any(|v| v.contains("type: copy cannot set transform.compute sql or sdl")),
+        "{violations:?}"
+    );
+}
+
+#[test]
+fn b_mixed_namespaces_yaml_cdc_keys() {
+    let pipeline: Pipeline = serde_yaml::from_str(
+        r#"
+type: cdc
+cdc:
+  default:
+    business_key_columns: [id]
+  namespaces:
+    orders:
+      business_key_columns: [order_id, line]
+"#,
+    )
+    .unwrap();
+    assert_eq!(pipeline.r#type, Some(PipelineType::Cdc));
+    let cdc = pipeline.cdc.unwrap();
+    let contracts = cdc.resolve_contracts(&HashMap::new());
+    assert_eq!(
+        contracts
+            .for_namespace("orders")
+            .unwrap()
+            .business_key_columns,
+        vec!["order_id".to_string(), "line".to_string()]
+    );
+    assert_eq!(
+        query_namespace_business_keys(PipelineType::Cdc, Some(&cdc), &HashMap::new(), "other",),
+        vec!["id".to_string()]
+    );
+}
+
+#[test]
+fn b_missing_cdc_keys_fail_closed() {
+    let cdc = CdcPipelineConfig::default();
+    let keys = query_namespace_business_keys(PipelineType::Cdc, Some(&cdc), &HashMap::new(), "ns");
+    assert!(keys.is_empty());
+    let err = reconcile_cdc(&[], &[], &Default::default(), &keys).unwrap_err();
+    assert!(
+        err.to_string().contains("requires business_key_columns"),
+        "{err}"
+    );
+    match derive_and_validate(
+        &source_capabilities::POSTGRES,
+        &sink_capabilities::SKIPPRLAKE,
+        "ns",
+        &[],
+    ) {
+        CompatibilityResult::Incompatible(reasons) => {
+            assert!(reasons.iter().any(|r| r.contains("business_key_columns")));
+        }
+        other => panic!("empty keys must fail exact-once closed, got {other:?}"),
+    }
+}
+
+#[test]
+fn b_unsupported_order_rejected_for_exact_once() {
+    assert_eq!(
+        source_capabilities::SQS.order_model,
+        SourceOrderModel::UnsupportedForFinalState
+    );
+    match derive_and_validate(
+        &source_capabilities::SQS,
+        &sink_capabilities::SKIPPRLAKE,
+        "events",
+        &["id".into()],
+    ) {
+        CompatibilityResult::Compatible(EffectiveGuarantee::ExactOnceFinalState) => {
+            panic!("UnsupportedForFinalState must not grant ExactOnceFinalState")
+        }
+        CompatibilityResult::Compatible(EffectiveGuarantee::CdcEncoded)
+        | CompatibilityResult::Incompatible(_) => {}
+    }
+}
+
+#[test]
+fn b_composite_business_keys() {
+    let keys = vec!["id".to_string(), "name".to_string()];
+    let a = UserRow {
+        id: 1,
+        name: "left".into(),
+        amount: 1,
+    };
+    let b = UserRow {
+        id: 1,
+        name: "right".into(),
+        amount: 2,
+    };
+    let batches = vec![
+        attach_cdc_sidecar(
+            batch_from_row(&a),
+            &[MutationKind::Insert],
+            &[vec![1]],
+            1,
+            0,
+            0,
+        )
+        .unwrap(),
+        attach_cdc_sidecar(
+            batch_from_row(&b),
+            &[MutationKind::Insert],
+            &[vec![1]],
+            2,
+            0,
+            0,
+        )
+        .unwrap(),
+    ];
+    let collapsed = reconcile_cdc(&[], &batches, &Default::default(), &keys).unwrap();
+    let n: usize = collapsed
+        .batches
+        .iter()
+        .map(|batch| batch.num_rows())
+        .sum::<usize>();
+    assert_eq!(n, 2, "composite keys keep both (id,name) identities");
+}
+
+#[test]
+fn h_unknown_pipeline_fail_closed() {
+    let config = Config::new();
+    let err = config.validate_pipeline("no-such-pipeline").unwrap_err();
+    assert!(
+        err.contains("pipeline 'no-such-pipeline' is not defined"),
+        "{err}"
+    );
+}

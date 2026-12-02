@@ -1,0 +1,11 @@
+[package]
+name = "mfd-lease"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Pipeline identity, catalog epoch, and durable error types"
+
+[dependencies]
+serde = { workspace = true, features = ["derive"] }
+thiserror.workspace = true
+uuid = { version = "1", features = ["v4", "serde"] }

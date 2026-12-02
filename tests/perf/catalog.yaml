@@ -1,0 +1,1490 @@
+# mfd-regression scenario catalog. WAL leftover import is out of suite.
+# Ingest/copy: File/Stdin/S3/Kafka → DuckDB/ManifoldLake/file/ClickHouse/Kafka.
+# File parquet is the Arrow IPC ingest codec (YAML format: parquet). File json/csv/avro
+# cover the shared byte ingest codec (same decode as Kafka/Kinesis/AMQP/MQTT/HTTP vanilla
+# json/avro). Kafka source cells also bench debezium_json unwrap. Postgres snapshot ingest
+# (cdc_mode: snapshot, sync --once exits) lands Iceberg and ClickHouse. Postgres CDC ingest
+# cells stay out until sync --once actually exits; CDC lives on query_after_cdc.
+# Query (q-*): ingest then mfd query. File parquet Iceberg vs DuckDB.
+# CDC query: SnapshotThenLogExactOnce for Postgres, MySQL, DynamoDB (count / update /
+# late-delete / reinsert / sum / overlap / iceberg-only), plus ALTER on that lake
+# then continue CDC then query.
+# File migrate query cells ALTER already-ingested rows, ingest a second batch, then query.
+# SQL SELECT / CREATE TABLE / migrate: historical = drained DuckDB SELECT; stream = ManifoldLake STREAM with live WAL pin.
+# wal_pin: drained = the measured query pinned no WAL (W \ E empty, lake only);
+#          live    = the measured query read WAL held behind the compaction hold.
+# SQL filter/derive and CREATE TABLE: File = historical batch, Stdin = stream source.
+# Migrate ingest cells: historical = ALTER after compact then continue ingest; stream = ALTER under a WAL compaction hold then continue ingest.
+defaults:
+  rows: 10000
+  smoke_rows: 200
+  linux_rows: 50000
+  required_perf: [sync]
+  table: events
+
+scenarios:
+  ingest-a-duckdb:
+    group: smoke
+    kind: ingest
+    sink: duckdb
+    fixture: exact_arrow
+    profile: none
+    required_perf: [ingest_profile, plugin_ipc, sync, wal_persist, wal_compact, wal_reclaim]
+    asserts:
+      exact_arrow_eq_total: true
+      exact_fallback_rows: 0
+      bronze_count: true
+      amount_sum: true
+
+  ingest-a-manifoldlake:
+    group: smoke
+    kind: ingest
+    sink: manifoldlake
+    fixture: exact_arrow
+    profile: none
+    required_perf: [ingest_profile, plugin_ipc, sync, wal_persist, wal_compact, wal_reclaim]
+    asserts:
+      exact_arrow_eq_total: true
+      exact_fallback_rows: 0
+      bronze_count: true
+      amount_sum: true
+      leftover_seg_count: 0
+
+  copy-b-json-json:
+    group: smoke
+    kind: copy
+    sink: file
+    fixture: exact_arrow
+    profile: none
+    required_perf: [sync, wal_persist, copy_ingest, copy_profile]
+    asserts:
+      identity: true
+
+  copy-py-stamp-json-json:
+    group: always
+    kind: copy
+    sink: file
+    fixture: exact_arrow
+    transform_py: stamp
+    profile: none
+    required_perf: [sync, wal_persist, copy_ingest, copy_profile]
+    asserts:
+      identity: true
+      dest_has: [mapped]
+
+  copy-py-site-lookup:
+    group: always
+    kind: copy
+    sink: file
+    fixture: site_lookup
+    transform_py: site
+    batch_partition_fields: detail.site
+    profile: none
+    required_perf: [sync, wal_persist, copy_ingest, copy_profile]
+    asserts:
+      identity: true
+
+  ingest-py-site-duckdb:
+    group: always
+    kind: ingest
+    sink: duckdb
+    fixture: site_lookup_hit
+    flatten_events: true
+    transform_py: site
+    profile: none
+    required_perf: [ingest_profile, plugin_ipc, sync, wal_persist, wal_compact, wal_reclaim]
+    asserts:
+      bronze_count: true
+      dest_has: [site]
+
+  ingest-py-site-stream-duckdb:
+    group: always
+    kind: ingest
+    sink: duckdb
+    source: stdin
+    fixture: site_lookup_hit
+    flatten_events: true
+    transform_py: site
+    profile: none
+    required_perf: [ingest_profile, plugin_ipc, sync, wal_persist]
+    asserts:
+      bronze_count: true
+      dest_has: [site]
+
+  ingest-py-sql-compose-duckdb:
+    group: always
+    kind: ingest
+    sink: file
+    sink_format: parquet
+    fixture: exact_arrow
+    flatten_events: true
+    transform_py: stamp
+    transform_sql: compose
+    profile: none
+    required_perf: [ingest_profile, plugin_ipc, sync, wal_persist, wal_compact, wal_reclaim, stream_transform]
+    asserts:
+      bronze_count: true
+      dest_has: [mapped, amount_gbp]
+
+  ingest-json-parquet:
+    group: smoke
+    kind: ingest
+    sink: file
+    sink_format: parquet
+    fixture: exact_arrow_ts
+    profile: none
+    required_perf: [ingest_profile, plugin_ipc, sync, wal_persist, wal_compact, wal_reclaim]
+    asserts:
+      exact_arrow_eq_total: true
+      exact_fallback_rows: 0
+      bronze_count: true
+      amount_sum: true
+
+  ingest-csv-duckdb:
+    group: smoke
+    kind: ingest
+    sink: duckdb
+    source_format: csv
+    fixture: exact_arrow
+    profile: none
+    required_perf: [ingest_profile, plugin_ipc, sync, wal_persist, wal_compact, wal_reclaim]
+    asserts:
+      exact_arrow_eq_total: true
+      exact_fallback_rows: 0
+      bronze_count: true
+      amount_sum: true
+      row_count: true
+
+  ingest-csv-manifoldlake:
+    group: always
+    kind: ingest
+    sink: manifoldlake
+    source_format: csv
+    fixture: exact_arrow
+    profile: none
+    required_perf: [ingest_profile, plugin_ipc, sync, wal_persist, wal_compact, wal_reclaim]
+    asserts:
+      exact_arrow_eq_total: true
+      exact_fallback_rows: 0
+      bronze_count: true
+      amount_sum: true
+      leftover_seg_count: 0
+
+  ingest-avro-duckdb:
+    group: always
+    kind: ingest
+    sink: duckdb
+    source_format: avro
+    fixture: exact_arrow
+    profile: none
+    required_perf: [ingest_profile, plugin_ipc, sync, wal_persist, wal_compact, wal_reclaim]
+    asserts:
+      exact_arrow_eq_total: true
+      exact_fallback_rows: 0
+      bronze_count: true
+      amount_sum: true
+
+  ingest-avro-manifoldlake:
+    group: always
+    kind: ingest
+    sink: manifoldlake
+    source_format: avro
+    fixture: exact_arrow
+    profile: none
+    required_perf: [ingest_profile, plugin_ipc, sync, wal_persist, wal_compact, wal_reclaim]
+    asserts:
+      exact_arrow_eq_total: true
+      exact_fallback_rows: 0
+      bronze_count: true
+      amount_sum: true
+      leftover_seg_count: 0
+
+  duckdb-ndjson:
+    group: smoke
+    kind: duckdb_ingest
+    duckdb_pattern: ndjson
+    fixture: exact_arrow
+    rows: 100000
+    smoke_rows: 5000
+    linux_rows: 50000
+    required_perf: [sync]
+    asserts:
+      row_count: true
+      amount_sum: true
+
+  duckdb-csv:
+    group: smoke
+    kind: duckdb_ingest
+    duckdb_pattern: csv
+    fixture: exact_arrow
+    rows: 100000
+    smoke_rows: 5000
+    linux_rows: 50000
+    required_perf: [sync]
+    asserts:
+      row_count: true
+      amount_sum: true
+
+  duckdb-json-array:
+    group: always
+    kind: duckdb_ingest
+    duckdb_pattern: json_array
+    fixture: nested_flatten
+    rows: 20000
+    smoke_rows: 2000
+    linux_rows: 10000
+    required_perf: [sync]
+    asserts:
+      row_count: true
+
+  duckdb-insert-values:
+    group: always
+    kind: duckdb_ingest
+    duckdb_pattern: insert_values
+    fixture: exact_arrow
+    rows: 5000
+    smoke_rows: 500
+    linux_rows: 2000
+    required_perf: [sync]
+    asserts:
+      row_count: true
+      amount_sum: true
+
+  ingest-slow-flatten-duckdb:
+    group: always
+    kind: ingest
+    sink: duckdb
+    fixture: nested_flatten
+    flatten_events: true
+    profile: none
+    required_perf: [ingest_profile, plugin_ipc, sync, wal_persist]
+    asserts:
+      exact_arrow_rows: 0
+      bronze_count: true
+
+  ingest-sql-compose-duckdb:
+    group: always
+    kind: ingest
+    sink: file
+    sink_format: parquet
+    fixture: exact_arrow
+    transform_sql: compose
+    profile: none
+    required_perf: [ingest_profile, plugin_ipc, sync, wal_persist, wal_compact, wal_reclaim, stream_transform]
+    asserts:
+      exact_arrow_eq_total: true
+      exact_fallback_rows: 0
+      bronze_count: true
+      amount_sum: true
+      dest_has: [id, name, amount, amount_gbp]
+
+  ingest-sql-filter-duckdb:
+    group: always
+    kind: ingest
+    sink: duckdb
+    fixture: exact_arrow
+    transform_sql: filter
+    profile: none
+    required_perf: [ingest_profile, plugin_ipc, sync, wal_persist, wal_compact, wal_reclaim, stream_transform]
+    asserts:
+      bronze_count: true
+      amount_sum: true
+
+  ingest-sql-derive-duckdb:
+    group: always
+    kind: ingest
+    sink: file
+    sink_format: parquet
+    fixture: exact_arrow
+    transform_sql: derive
+    profile: none
+    required_perf: [ingest_profile, plugin_ipc, sync, wal_persist, wal_compact, wal_reclaim, stream_transform]
+    asserts:
+      exact_arrow_eq_total: true
+      exact_fallback_rows: 0
+      bronze_count: true
+      amount_sum: true
+      dest_has: [id, name, amount, amount_gbp]
+
+  ingest-sql-filter-stream-duckdb:
+    group: always
+    kind: ingest
+    sink: duckdb
+    source: stdin
+    fixture: exact_arrow
+    transform_sql: filter
+    profile: none
+    required_perf: [ingest_profile, plugin_ipc, sync, wal_persist, wal_compact, wal_reclaim, stream_transform]
+    asserts:
+      bronze_count: true
+      amount_sum: true
+
+  ingest-sql-derive-stream-duckdb:
+    group: always
+    kind: ingest
+    sink: file
+    sink_format: parquet
+    source: stdin
+    fixture: exact_arrow
+    transform_sql: derive
+    profile: none
+    required_perf: [ingest_profile, plugin_ipc, sync, wal_persist, wal_compact, wal_reclaim, stream_transform]
+    asserts:
+      exact_fallback_rows: 0
+      bronze_count: true
+      amount_sum: true
+      dest_has: [id, name, amount, amount_gbp]
+
+  ingest-sql-compose-stream-duckdb:
+    group: always
+    kind: ingest
+    sink: file
+    sink_format: parquet
+    source: stdin
+    fixture: exact_arrow
+    transform_sql: compose
+    profile: none
+    required_perf: [ingest_profile, plugin_ipc, sync, wal_persist, wal_compact, wal_reclaim, stream_transform]
+    asserts:
+      exact_fallback_rows: 0
+      bronze_count: true
+      amount_sum: true
+      dest_has: [id, name, amount, amount_gbp]
+
+  ingest-create-table-both-duckdb:
+    group: always
+    kind: ingest
+    sink: duckdb
+    fixture: exact_arrow
+    transform_compute: both
+    profile: none
+    required_perf: [ingest_profile, plugin_ipc, sync, wal_persist, wal_compact, wal_reclaim, stream_processor]
+    asserts:
+      exact_arrow_eq_total: true
+      exact_fallback_rows: 0
+      bronze_count: true
+      amount_sum: true
+
+  ingest-create-table-sum-duckdb:
+    group: always
+    kind: ingest
+    sink: duckdb
+    fixture: exact_arrow
+    transform_compute: sum
+    profile: none
+    required_perf: [ingest_profile, plugin_ipc, sync, wal_persist, wal_compact, wal_reclaim, stream_processor]
+    asserts:
+      exact_arrow_eq_total: true
+      exact_fallback_rows: 0
+      bronze_count: true
+      amount_sum: true
+
+  ingest-create-table-count-duckdb:
+    group: always
+    kind: ingest
+    sink: duckdb
+    fixture: exact_arrow
+    transform_compute: count
+    profile: none
+    required_perf: [ingest_profile, plugin_ipc, sync, wal_persist, wal_compact, wal_reclaim, stream_processor]
+    asserts:
+      exact_arrow_eq_total: true
+      exact_fallback_rows: 0
+      bronze_count: true
+      amount_sum: true
+
+  ingest-create-table-both-stream-duckdb:
+    group: always
+    kind: ingest
+    sink: duckdb
+    source: stdin
+    fixture: exact_arrow
+    transform_compute: both
+    profile: none
+    required_perf: [ingest_profile, plugin_ipc, sync, wal_persist, wal_compact, wal_reclaim, stream_processor]
+    asserts:
+      exact_fallback_rows: 0
+      bronze_count: true
+      amount_sum: true
+
+  ingest-create-table-sum-stream-duckdb:
+    group: always
+    kind: ingest
+    sink: duckdb
+    source: stdin
+    fixture: exact_arrow
+    transform_compute: sum
+    profile: none
+    required_perf: [ingest_profile, plugin_ipc, sync, wal_persist, wal_compact, wal_reclaim, stream_processor]
+    asserts:
+      exact_fallback_rows: 0
+      bronze_count: true
+      amount_sum: true
+
+  ingest-create-table-count-stream-duckdb:
+    group: always
+    kind: ingest
+    sink: duckdb
+    source: stdin
+    fixture: exact_arrow
+    transform_compute: count
+    profile: none
+    required_perf: [ingest_profile, plugin_ipc, sync, wal_persist, wal_compact, wal_reclaim, stream_processor]
+    asserts:
+      exact_fallback_rows: 0
+      bronze_count: true
+      amount_sum: true
+
+  ingest-migrate-rename-duckdb:
+    group: always
+    kind: ingest_migrate
+    sink: duckdb
+    fixture: exact_arrow
+    alter: rename
+    mode: historical
+    continue_ingest: true
+    profile: none
+    required_perf: [ingest_profile, plugin_ipc, sync, wal_persist, wal_compact, wal_reclaim]
+    asserts:
+      bronze_count: true
+      dest_has: [display_name]
+      dest_missing: [name]
+
+  ingest-migrate-merge-duckdb:
+    group: always
+    kind: ingest_migrate
+    sink: duckdb
+    fixture: exact_arrow_merge
+    alter: merge
+    mode: historical
+    continue_ingest: true
+    profile: none
+    required_perf: [ingest_profile, plugin_ipc, sync, wal_persist, wal_compact, wal_reclaim]
+    asserts:
+      bronze_count: true
+      amount_sum: true
+      dest_missing: [amount_string]
+
+  ingest-migrate-drop-duckdb:
+    group: always
+    kind: ingest_migrate
+    sink: duckdb
+    fixture: exact_arrow
+    alter: drop
+    mode: historical
+    continue_ingest: true
+    profile: none
+    required_perf: [ingest_profile, plugin_ipc, sync, wal_persist, wal_compact, wal_reclaim]
+    asserts:
+      bronze_count: true
+      dest_missing: [name]
+
+  ingest-migrate-promote-duckdb:
+    group: always
+    kind: ingest_migrate
+    sink: duckdb
+    fixture: exact_arrow
+    alter: promote
+    mode: historical
+    continue_ingest: true
+    profile: none
+    required_perf: [ingest_profile, plugin_ipc, sync, wal_persist, wal_compact, wal_reclaim]
+    asserts:
+      bronze_count: true
+      dest_has: [id]
+
+  ingest-migrate-rename-stream-duckdb:
+    group: always
+    kind: ingest_migrate
+    sink: duckdb
+    fixture: exact_arrow
+    alter: rename
+    mode: stream
+    continue_ingest: true
+    profile: none
+    required_perf: [ingest_profile, plugin_ipc, sync, wal_persist]
+    asserts:
+      dest_has: [display_name]
+      dest_missing: [name]
+
+  ingest-migrate-merge-stream-duckdb:
+    group: always
+    kind: ingest_migrate
+    sink: duckdb
+    fixture: exact_arrow_merge
+    alter: merge
+    mode: stream
+    continue_ingest: true
+    profile: none
+    required_perf: [ingest_profile, plugin_ipc, sync, wal_persist]
+    asserts:
+      dest_missing: [amount_string]
+
+  ingest-migrate-drop-stream-duckdb:
+    group: always
+    kind: ingest_migrate
+    sink: duckdb
+    fixture: exact_arrow
+    alter: drop
+    mode: stream
+    continue_ingest: true
+    profile: none
+    required_perf: [ingest_profile, plugin_ipc, sync, wal_persist]
+    asserts:
+      dest_missing: [name]
+
+  ingest-migrate-promote-stream-duckdb:
+    group: always
+    kind: ingest_migrate
+    sink: duckdb
+    fixture: exact_arrow
+    alter: promote
+    mode: stream
+    continue_ingest: true
+    profile: none
+    required_perf: [ingest_profile, plugin_ipc, sync, wal_persist]
+    asserts:
+      dest_has: [id]
+
+  copy-format-matrix:
+    group: always
+    kind: wrap_existing
+    script: .github/actions/e2e/file_copy/run_matrix.py
+    required_perf: [sync, wal_persist]
+    asserts:
+      min_sync_events: 12
+      min_wal_persist_events: 12
+
+  ingest-file-postgres:
+    group: always
+    kind: ingest
+    sink: postgres
+    fixture: exact_arrow
+    requires: docker
+    profile: none
+    required_perf: [ingest_profile, plugin_ipc, sync, wal_persist]
+    asserts:
+      bronze_count: true
+
+  copy-stdin-file:
+    group: always
+    kind: copy_stdin
+    sink: file
+    fixture: exact_arrow
+    profile: none
+    required_perf: [sync, wal_persist, copy_ingest, copy_profile]
+    asserts:
+      identity: true
+
+  copy-socket-file:
+    group: always
+    kind: copy_socket
+    sink: file
+    fixture: exact_arrow
+    profile: none
+    required_perf: [sync, wal_persist, copy_ingest, copy_profile]
+    asserts:
+      identity: true
+
+  ingest-s3-manifoldlake:
+    group: optional_r2
+    kind: ingest_s3
+    sink: manifoldlake
+    source_format: json
+    fixture: exact_arrow
+    secrets: r2
+    skip_if_missing_secrets: true
+    profile: none
+    required_perf: [ingest_profile, plugin_ipc, sync, wal_persist]
+    asserts:
+      bronze_count: true
+      amount_sum: true
+
+  ingest-s3-duckdb:
+    group: optional_r2
+    kind: ingest_s3
+    sink: duckdb
+    source_format: json
+    fixture: exact_arrow
+    secrets: r2
+    skip_if_missing_secrets: true
+    profile: none
+    required_perf: [ingest_profile, plugin_ipc, sync, wal_persist]
+    asserts:
+      bronze_count: true
+      amount_sum: true
+
+  ingest-s3-csv-duckdb:
+    group: optional_r2
+    kind: ingest_s3
+    sink: duckdb
+    source_format: csv
+    fixture: exact_arrow
+    secrets: r2
+    skip_if_missing_secrets: true
+    profile: none
+    required_perf: [ingest_profile, plugin_ipc, sync, wal_persist]
+    asserts:
+      bronze_count: true
+      amount_sum: true
+
+  ingest-s3-csv-manifoldlake:
+    group: optional_r2
+    kind: ingest_s3
+    sink: manifoldlake
+    source_format: csv
+    fixture: exact_arrow
+    secrets: r2
+    skip_if_missing_secrets: true
+    profile: none
+    required_perf: [ingest_profile, plugin_ipc, sync, wal_persist]
+    asserts:
+      bronze_count: true
+      amount_sum: true
+
+  ingest-s3-avro-duckdb:
+    group: optional_r2
+    kind: ingest_s3
+    sink: duckdb
+    source_format: avro
+    fixture: exact_arrow
+    secrets: r2
+    skip_if_missing_secrets: true
+    profile: none
+    required_perf: [ingest_profile, plugin_ipc, sync, wal_persist]
+    asserts:
+      bronze_count: true
+      amount_sum: true
+
+  ingest-s3-avro-manifoldlake:
+    group: optional_r2
+    kind: ingest_s3
+    sink: manifoldlake
+    source_format: avro
+    fixture: exact_arrow
+    secrets: r2
+    skip_if_missing_secrets: true
+    profile: none
+    required_perf: [ingest_profile, plugin_ipc, sync, wal_persist]
+    asserts:
+      bronze_count: true
+      amount_sum: true
+
+  ingest-kafka-json-duckdb:
+    group: always
+    kind: ingest_kafka
+    sink: duckdb
+    source_format: json
+    fixture: exact_arrow
+    requires: docker
+    profile: none
+    required_perf: [ingest_profile, plugin_ipc, sync, wal_persist]
+    asserts:
+      bronze_count: true
+      amount_sum: true
+
+  ingest-kafka-avro-duckdb:
+    group: always
+    kind: ingest_kafka
+    sink: duckdb
+    source_format: avro
+    fixture: exact_arrow
+    requires: docker
+    profile: none
+    required_perf: [ingest_profile, plugin_ipc, sync, wal_persist]
+    asserts:
+      bronze_count: true
+      amount_sum: true
+
+  ingest-kafka-debezium-json-duckdb:
+    group: always
+    kind: ingest_kafka
+    sink: duckdb
+    source_format: debezium_json
+    fixture: exact_arrow
+    requires: docker
+    profile: none
+    required_perf: [ingest_profile, plugin_ipc, sync, wal_persist]
+    asserts:
+      bronze_count: true
+      amount_sum: true
+
+  ingest-parquet-duckdb:
+    group: always
+    kind: ingest
+    sink: duckdb
+    fixture: exact_arrow
+    source_format: parquet
+    profile: none
+    required_perf: [ingest_profile, plugin_ipc, sync, wal_persist, wal_compact, wal_reclaim]
+    asserts:
+      exact_arrow_eq_total: true
+      exact_fallback_rows: 0
+      bronze_count: true
+      amount_sum: true
+
+  ingest-parquet-manifoldlake:
+    group: always
+    kind: ingest
+    sink: manifoldlake
+    fixture: exact_arrow
+    source_format: parquet
+    profile: none
+    required_perf: [ingest_profile, plugin_ipc, sync, wal_persist, wal_compact, wal_reclaim]
+    asserts:
+      exact_arrow_eq_total: true
+      exact_fallback_rows: 0
+      bronze_count: true
+      amount_sum: true
+      leftover_seg_count: 0
+
+  ingest-a-clickhouse:
+    group: always
+    kind: ingest
+    sink: clickhouse
+    fixture: exact_arrow
+    requires: docker
+    profile: none
+    required_perf: [ingest_profile, plugin_ipc, sync, wal_persist]
+    asserts:
+      bronze_count: true
+      amount_sum: true
+
+  ingest-parquet-clickhouse:
+    group: always
+    kind: ingest
+    sink: clickhouse
+    fixture: exact_arrow
+    source_format: parquet
+    requires: docker
+    profile: none
+    required_perf: [ingest_profile, plugin_ipc, sync, wal_persist]
+    asserts:
+      bronze_count: true
+      amount_sum: true
+
+  ingest-file-kafka:
+    group: always
+    kind: ingest
+    sink: kafka
+    fixture: exact_arrow_ts
+    requires: docker
+    profile: none
+    required_perf: [ingest_profile, plugin_ipc, sync, wal_persist]
+    asserts:
+      bronze_count: true
+      amount_sum: true
+
+  ingest-pg-snapshot-manifoldlake:
+    group: always
+    kind: ingest_pg_snapshot
+    sink: manifoldlake
+    fixture: exact_arrow
+    requires: docker
+    profile: none
+    required_perf: [ingest_profile, plugin_ipc, sync, wal_persist, wal_compact, wal_reclaim]
+    asserts:
+      bronze_count: true
+      amount_sum: true
+
+  ingest-pg-snapshot-clickhouse:
+    group: always
+    kind: ingest_pg_snapshot
+    sink: clickhouse
+    fixture: exact_arrow
+    requires: docker
+    profile: none
+    required_perf: [ingest_profile, plugin_ipc, sync, wal_persist]
+    asserts:
+      bronze_count: true
+      amount_sum: true
+
+  copy-s3-file:
+    group: optional_r2
+    kind: wrap_existing
+    script: .github/actions/e2e/s3_file_copy/run_matrix.py
+    secrets: r2
+    skip_if_missing_secrets: true
+    required_perf: [sync, wal_persist]
+    asserts:
+      min_sync_events: 12
+      min_wal_persist_events: 12
+
+  copy-file-s3:
+    group: optional_r2
+    kind: wrap_existing
+    script: .github/actions/e2e/s3_file_copy/run_s3_sink.py
+    secrets: r2
+    skip_if_missing_secrets: true
+    required_perf: [sync, wal_persist]
+    asserts:
+      min_sync_events: 12
+      min_wal_persist_events: 12
+
+  copy-s3-s3:
+    group: optional_r2
+    kind: wrap_existing
+    script: .github/actions/e2e/s3_s3_copy/run.py
+    secrets: r2
+    skip_if_missing_secrets: true
+    required_perf: [sync, wal_persist]
+    asserts:
+      min_sync_events: 12
+      min_wal_persist_events: 12
+
+  q-wal-count-iceberg:
+    group: smoke
+    kind: query_after_ingest
+    sink: manifoldlake
+    fixture: exact_arrow
+    sql: "SELECT count(*) AS n FROM perf_cell.perf_cell"
+    asserts:
+      query_count: true
+      iceberg_parquet: true
+
+  q-wal-point-iceberg:
+    group: smoke
+    kind: query_after_ingest
+    sink: manifoldlake
+    fixture: exact_arrow
+    sql: "SELECT id FROM perf_cell.perf_cell WHERE id = 1"
+    asserts:
+      query_point: true
+      iceberg_parquet: true
+
+  q-union-count-duckdb:
+    group: smoke
+    kind: query_after_ingest
+    sink: duckdb
+    fixture: exact_arrow
+    sql: "SELECT count(*) AS n FROM perf_cell.perf_cell"
+    asserts:
+      query_count: true
+      iceberg_parquet: true
+
+  q-wal-group-iceberg:
+    group: always
+    kind: query_after_ingest
+    sink: manifoldlake
+    fixture: exact_arrow
+    sql: "SELECT count(*) AS n FROM perf_cell.perf_cell GROUP BY name"
+    asserts:
+      query_group: true
+      iceberg_parquet: true
+
+  q-stream-tail-iceberg:
+    group: always
+    kind: query_after_ingest
+    sink: manifoldlake
+    fixture: exact_arrow
+    wal_tail: true
+    sql: "STREAM * FROM perf_cell LIMIT 10"
+    asserts:
+      stream_limit: true
+      iceberg_parquet: true
+      wal_pin: live
+
+  q-iceberg-only-iceberg:
+    group: always
+    kind: query_after_ingest
+    sink: manifoldlake
+    fixture: exact_arrow
+    sql: "SELECT count(*) AS n FROM perf_cell.perf_cell"
+    asserts:
+      query_count: true
+      iceberg_parquet: true
+      wal_pin: drained
+
+  q-union-point-duckdb:
+    group: always
+    kind: query_after_ingest
+    sink: duckdb
+    fixture: exact_arrow
+    sql: "SELECT id FROM perf_cell.perf_cell WHERE id = 1"
+    asserts:
+      query_point: true
+      iceberg_parquet: true
+
+  q-union-group-duckdb:
+    group: always
+    kind: query_after_ingest
+    sink: duckdb
+    fixture: exact_arrow
+    sql: "SELECT count(*) AS n FROM perf_cell.perf_cell GROUP BY name"
+    asserts:
+      query_group: true
+      iceberg_parquet: true
+
+  q-iceberg-only-duckdb:
+    group: always
+    kind: query_after_ingest
+    sink: duckdb
+    fixture: exact_arrow
+    sql: "SELECT count(*) AS n FROM perf_cell.perf_cell"
+    asserts:
+      query_count: true
+      iceberg_parquet: true
+      wal_pin: drained
+
+  q-union-overlap-duckdb:
+    group: smoke
+    kind: query_after_ingest
+    sink: duckdb
+    fixture: exact_arrow
+    overlap: true
+    sql: "SELECT count(*) AS n FROM perf_cell.perf_cell"
+    asserts:
+      query_count: true
+      query_unique: true
+      iceberg_parquet: true
+      wal_pin: live
+
+  q-cdc-union-count-pg:
+    group: always
+    kind: query_after_cdc
+    cdc_source: pg
+    cdc_case: count
+    sql: "SELECT count(*) AS n FROM postgres_manifoldlake_cdc.postgres_orders"
+    required_perf: [sync, query_collect, query_pin, query_reconcile]
+    asserts:
+      query_count: 3
+      query_reconcile: true
+
+  q-cdc-union-update-pg:
+    group: always
+    kind: query_after_cdc
+    cdc_source: pg
+    cdc_case: update
+    sql: "SELECT name FROM postgres_manifoldlake_cdc.postgres_orders WHERE id = 1"
+    required_perf: [sync, query_collect, query_pin, query_reconcile]
+    asserts:
+      query_name: alpha-prime
+      query_reconcile: true
+
+  q-cdc-union-delete-pg:
+    group: always
+    kind: query_after_cdc
+    cdc_source: pg
+    cdc_case: delete
+    sql: "SELECT count(*) AS n FROM postgres_manifoldlake_cdc.postgres_orders"
+    required_perf: [sync, query_collect, query_pin, query_reconcile]
+    asserts:
+      query_count: 1
+      query_absent_id: 2
+      query_reconcile: true
+
+  q-cdc-union-reinsert-pg:
+    group: always
+    kind: query_after_cdc
+    cdc_source: pg
+    cdc_case: reinsert
+    sql: "SELECT name FROM postgres_manifoldlake_cdc.postgres_orders WHERE id = 2"
+    required_perf: [sync, query_collect, query_pin, query_reconcile]
+    asserts:
+      query_name: beta-new
+      query_reconcile: true
+
+  q-cdc-union-sum-pg:
+    group: always
+    kind: query_after_cdc
+    cdc_source: pg
+    cdc_case: sum
+    sql: "SELECT SUM(amount) FROM postgres_manifoldlake_cdc.postgres_orders"
+    required_perf: [sync, query_collect, query_pin, query_reconcile]
+    asserts:
+      query_sum: 200
+      query_reconcile: true
+
+  q-cdc-overlap-pg:
+    group: always
+    kind: query_after_cdc
+    cdc_source: pg
+    cdc_case: overlap
+    overlap: true
+    sql: "SELECT name FROM postgres_manifoldlake_cdc.postgres_orders WHERE id = 1"
+    required_perf: [sync, query_collect, query_pin, query_reconcile]
+    asserts:
+      query_name: alpha-wal
+      query_reconcile: true
+      wal_pin: live
+
+  q-cdc-iceberg-only-pg:
+    group: always
+    kind: query_after_cdc
+    cdc_source: pg
+    cdc_case: iceberg-only
+    sql: "SELECT count(*) AS n FROM postgres_manifoldlake_cdc.postgres_orders"
+    asserts:
+      query_count: 3
+      wal_pin: drained
+
+  q-cdc-union-count-mysql:
+    group: always
+    kind: query_after_cdc
+    cdc_source: mysql
+    cdc_case: count
+    sql: "SELECT count(*) AS n FROM mysql_manifoldlake_cdc.mysql_orders"
+    required_perf: [sync, query_collect, query_pin, query_reconcile]
+    asserts:
+      query_count: 3
+      query_reconcile: true
+
+  q-cdc-union-update-mysql:
+    group: always
+    kind: query_after_cdc
+    cdc_source: mysql
+    cdc_case: update
+    sql: "SELECT name FROM mysql_manifoldlake_cdc.mysql_orders WHERE id = 1"
+    required_perf: [sync, query_collect, query_pin, query_reconcile]
+    asserts:
+      query_name: alpha-prime
+      query_reconcile: true
+
+  q-cdc-union-delete-mysql:
+    group: always
+    kind: query_after_cdc
+    cdc_source: mysql
+    cdc_case: delete
+    sql: "SELECT count(*) AS n FROM mysql_manifoldlake_cdc.mysql_orders"
+    required_perf: [sync, query_collect, query_pin, query_reconcile]
+    asserts:
+      query_count: 1
+      query_absent_id: 2
+      query_reconcile: true
+
+  q-cdc-union-reinsert-mysql:
+    group: always
+    kind: query_after_cdc
+    cdc_source: mysql
+    cdc_case: reinsert
+    sql: "SELECT name FROM mysql_manifoldlake_cdc.mysql_orders WHERE id = 2"
+    required_perf: [sync, query_collect, query_pin, query_reconcile]
+    asserts:
+      query_name: beta-new
+      query_reconcile: true
+
+  q-cdc-union-sum-mysql:
+    group: always
+    kind: query_after_cdc
+    cdc_source: mysql
+    cdc_case: sum
+    sql: "SELECT SUM(amount) FROM mysql_manifoldlake_cdc.mysql_orders"
+    required_perf: [sync, query_collect, query_pin, query_reconcile]
+    asserts:
+      query_sum: 200
+      query_reconcile: true
+
+  q-cdc-overlap-mysql:
+    group: always
+    kind: query_after_cdc
+    cdc_source: mysql
+    cdc_case: overlap
+    overlap: true
+    sql: "SELECT name FROM mysql_manifoldlake_cdc.mysql_orders WHERE id = 1"
+    required_perf: [sync, query_collect, query_pin, query_reconcile]
+    asserts:
+      query_name: alpha-wal
+      query_reconcile: true
+      wal_pin: live
+
+  q-cdc-iceberg-only-mysql:
+    group: always
+    kind: query_after_cdc
+    cdc_source: mysql
+    cdc_case: iceberg-only
+    sql: "SELECT count(*) AS n FROM mysql_manifoldlake_cdc.mysql_orders"
+    asserts:
+      query_count: 3
+      wal_pin: drained
+
+  q-cdc-union-count-ddb:
+    group: always
+    kind: query_after_cdc
+    cdc_source: ddb
+    cdc_case: count
+    sql: "SELECT count(*) AS n FROM dynamodb_manifoldlake_cdc.dynamodb_manifoldlake_cdc"
+    required_perf: [sync, query_collect, query_pin, query_reconcile]
+    asserts:
+      query_count: 3
+      query_reconcile: true
+
+  q-cdc-partition-day-ddb:
+    group: always
+    kind: query_after_cdc
+    cdc_source: ddb
+    cdc_partition_day: true
+    cdc_case: count
+    sql: "SELECT * FROM dynamodb_manifoldlake_cdc.dynamodb_manifoldlake_cdc WHERE id = '1'"
+    required_perf: [sync, query_collect, query_pin, query_reconcile]
+    asserts:
+      query_has: event_ts
+      query_missing: mfd_event_time
+      query_reconcile: true
+
+  q-cdc-union-update-ddb:
+    group: always
+    kind: query_after_cdc
+    cdc_source: ddb
+    cdc_case: update
+    sql: "SELECT name FROM dynamodb_manifoldlake_cdc.dynamodb_manifoldlake_cdc WHERE id = '1'"
+    required_perf: [sync, query_collect, query_pin, query_reconcile]
+    asserts:
+      query_name: alpha-prime
+      query_reconcile: true
+
+  q-cdc-union-delete-ddb:
+    group: always
+    kind: query_after_cdc
+    cdc_source: ddb
+    cdc_case: delete
+    sql: "SELECT count(*) AS n FROM dynamodb_manifoldlake_cdc.dynamodb_manifoldlake_cdc"
+    required_perf: [sync, query_collect, query_pin, query_reconcile]
+    asserts:
+      query_count: 1
+      query_absent_id: 2
+      query_reconcile: true
+
+  q-cdc-union-reinsert-ddb:
+    group: always
+    kind: query_after_cdc
+    cdc_source: ddb
+    cdc_case: reinsert
+    sql: "SELECT name FROM dynamodb_manifoldlake_cdc.dynamodb_manifoldlake_cdc WHERE id = '2'"
+    required_perf: [sync, query_collect, query_pin, query_reconcile]
+    asserts:
+      query_name: beta-new
+      query_reconcile: true
+
+  q-cdc-union-sum-ddb:
+    group: always
+    kind: query_after_cdc
+    cdc_source: ddb
+    cdc_case: sum
+    sql: "SELECT SUM(amount) FROM dynamodb_manifoldlake_cdc.dynamodb_manifoldlake_cdc"
+    required_perf: [sync, query_collect, query_pin, query_reconcile]
+    asserts:
+      query_sum: 200
+      query_reconcile: true
+
+  q-cdc-overlap-ddb:
+    group: always
+    kind: query_after_cdc
+    cdc_source: ddb
+    cdc_case: overlap
+    overlap: true
+    sql: "SELECT name FROM dynamodb_manifoldlake_cdc.dynamodb_manifoldlake_cdc WHERE id = '1'"
+    required_perf: [sync, query_collect, query_pin, query_reconcile]
+    asserts:
+      query_name: alpha-wal
+      query_reconcile: true
+      wal_pin: live
+
+  q-cdc-iceberg-only-ddb:
+    group: always
+    kind: query_after_cdc
+    cdc_source: ddb
+    cdc_case: iceberg-only
+    sql: "SELECT count(*) AS n FROM dynamodb_manifoldlake_cdc.dynamodb_manifoldlake_cdc"
+    asserts:
+      query_count: 3
+      wal_pin: drained
+
+  q-cdc-migrate-rename-pg:
+    group: always
+    kind: query_after_cdc
+    cdc_source: pg
+    cdc_case: update
+    alter: rename
+    continue_ingest: true
+    sql: "SELECT display_name FROM postgres_manifoldlake_cdc.postgres_orders WHERE id = 1"
+    required_perf: [sync, query_collect, query_pin, query_reconcile]
+    asserts:
+      query_name: alpha-prime
+      query_reconcile: true
+      query_has: [display_name]
+      query_missing: [name]
+
+  q-cdc-migrate-drop-pg:
+    group: always
+    kind: query_after_cdc
+    cdc_source: pg
+    cdc_case: count
+    alter: drop
+    continue_ingest: true
+    sql: "SELECT count(*) AS n FROM postgres_manifoldlake_cdc.postgres_orders"
+    required_perf: [sync, query_collect, query_pin, query_reconcile]
+    asserts:
+      query_count: 3
+      query_reconcile: true
+      query_missing: [name]
+
+  q-cdc-migrate-promote-pg:
+    group: always
+    kind: query_after_cdc
+    cdc_source: pg
+    cdc_case: update
+    alter: promote
+    continue_ingest: true
+    sql: "SELECT id, name FROM postgres_manifoldlake_cdc.postgres_orders WHERE id = 1"
+    required_perf: [sync, query_collect, query_pin, query_reconcile]
+    asserts:
+      query_name: alpha-prime
+      query_reconcile: true
+      query_has: [id]
+
+  q-cdc-migrate-rename-mysql:
+    group: always
+    kind: query_after_cdc
+    cdc_source: mysql
+    cdc_case: update
+    alter: rename
+    continue_ingest: true
+    sql: "SELECT display_name FROM mysql_manifoldlake_cdc.mysql_orders WHERE id = 1"
+    required_perf: [sync, query_collect, query_pin, query_reconcile]
+    asserts:
+      query_name: alpha-prime
+      query_reconcile: true
+      query_has: [display_name]
+      query_missing: [name]
+
+  q-cdc-migrate-drop-mysql:
+    group: always
+    kind: query_after_cdc
+    cdc_source: mysql
+    cdc_case: count
+    alter: drop
+    continue_ingest: true
+    sql: "SELECT count(*) AS n FROM mysql_manifoldlake_cdc.mysql_orders"
+    required_perf: [sync, query_collect, query_pin, query_reconcile]
+    asserts:
+      query_count: 3
+      query_reconcile: true
+      query_missing: [name]
+
+  q-cdc-migrate-promote-mysql:
+    group: always
+    kind: query_after_cdc
+    cdc_source: mysql
+    cdc_case: update
+    alter: promote
+    continue_ingest: true
+    sql: "SELECT id, name FROM mysql_manifoldlake_cdc.mysql_orders WHERE id = 1"
+    required_perf: [sync, query_collect, query_pin, query_reconcile]
+    asserts:
+      query_name: alpha-prime
+      query_reconcile: true
+      query_has: [id]
+
+  q-cdc-migrate-rename-ddb:
+    group: always
+    kind: query_after_cdc
+    cdc_source: ddb
+    cdc_case: update
+    alter: rename
+    continue_ingest: true
+    sql: "SELECT display_name FROM dynamodb_manifoldlake_cdc.dynamodb_manifoldlake_cdc WHERE id = '1'"
+    required_perf: [sync, query_collect, query_pin, query_reconcile]
+    asserts:
+      query_name: alpha-prime
+      query_reconcile: true
+      query_has: [display_name]
+      query_missing: [name]
+
+  q-cdc-migrate-drop-ddb:
+    group: always
+    kind: query_after_cdc
+    cdc_source: ddb
+    cdc_case: count
+    alter: drop
+    continue_ingest: true
+    sql: "SELECT count(*) AS n FROM dynamodb_manifoldlake_cdc.dynamodb_manifoldlake_cdc"
+    required_perf: [sync, query_collect, query_pin, query_reconcile]
+    asserts:
+      query_count: 3
+      query_reconcile: true
+      query_missing: [name]
+
+  q-cdc-migrate-promote-ddb:
+    group: always
+    kind: query_after_cdc
+    cdc_source: ddb
+    cdc_case: update
+    alter: promote
+    continue_ingest: true
+    sql: "SELECT id, name FROM dynamodb_manifoldlake_cdc.dynamodb_manifoldlake_cdc WHERE id = '1'"
+    required_perf: [sync, query_collect, query_pin, query_reconcile]
+    asserts:
+      query_name: alpha-prime
+      query_reconcile: true
+      query_has: [id]
+
+  q-sql-compose-duckdb:
+    group: always
+    kind: query_after_ingest
+    sink: duckdb
+    fixture: exact_arrow
+    transform_sql: compose
+    sql: "SELECT name, amount_gbp FROM perf_cell.perf_cell WHERE id = 1"
+    asserts:
+      query_name: user_1
+      iceberg_parquet: true
+      wal_pin: drained
+      query_has: [name, amount_gbp]
+
+  q-sql-compose-stream-iceberg:
+    group: always
+    kind: query_after_ingest
+    sink: manifoldlake
+    fixture: exact_arrow
+    transform_sql: compose
+    wal_tail: true
+    sql: "STREAM * FROM perf_cell LIMIT 10"
+    asserts:
+      stream_limit: true
+      iceberg_parquet: true
+      wal_pin: live
+      query_has: [name, amount_gbp]
+
+  q-create-table-duckdb:
+    group: always
+    kind: query_after_ingest
+    sink: duckdb
+    fixture: exact_arrow
+    transform_compute: both
+    sql: "SELECT count(*) AS n FROM perf_cell.perf_cell"
+    asserts:
+      query_count: true
+      iceberg_parquet: true
+      wal_pin: drained
+
+  q-create-table-stream-iceberg:
+    group: always
+    kind: query_after_ingest
+    sink: manifoldlake
+    fixture: exact_arrow
+    transform_compute: both
+    wal_tail: true
+    sql: "STREAM * FROM perf_cell LIMIT 10"
+    asserts:
+      stream_limit: true
+      iceberg_parquet: true
+      wal_pin: live
+
+  q-migrate-rename-duckdb:
+    group: always
+    kind: query_after_ingest
+    sink: duckdb
+    fixture: exact_arrow
+    alter: rename
+    continue_ingest: true
+    sql: "SELECT display_name FROM perf_cell.perf_cell WHERE id = 1"
+    asserts:
+      query_name: user_1
+      iceberg_parquet: true
+      wal_pin: drained
+      query_has: [display_name]
+      query_missing: [name]
+
+  q-migrate-merge-duckdb:
+    group: always
+    kind: query_after_ingest
+    sink: duckdb
+    fixture: exact_arrow_merge
+    alter: merge
+    continue_ingest: true
+    sql: "SELECT amount FROM perf_cell.perf_cell WHERE id = 1"
+    asserts:
+      iceberg_parquet: true
+      wal_pin: drained
+      query_has: [amount]
+      query_missing: [amount_string]
+
+  q-migrate-drop-duckdb:
+    group: always
+    kind: query_after_ingest
+    sink: duckdb
+    fixture: exact_arrow
+    alter: drop
+    continue_ingest: true
+    sql: "SELECT id, amount FROM perf_cell.perf_cell WHERE id = 1"
+    asserts:
+      query_point: true
+      iceberg_parquet: true
+      wal_pin: drained
+      query_has: [id, amount]
+      query_missing: [name]
+
+  q-migrate-promote-duckdb:
+    group: always
+    kind: query_after_ingest
+    sink: duckdb
+    fixture: exact_arrow
+    alter: promote
+    continue_ingest: true
+    sql: "SELECT id FROM perf_cell.perf_cell WHERE id = 1"
+    asserts:
+      query_point: true
+      iceberg_parquet: true
+      wal_pin: drained
+      query_has: [id]
+
+  q-migrate-rename-stream-iceberg:
+    group: always
+    kind: query_after_ingest
+    sink: manifoldlake
+    fixture: exact_arrow
+    alter: rename
+    continue_ingest: true
+    wal_tail: true
+    sql: "STREAM * FROM perf_cell LIMIT 10"
+    asserts:
+      stream_limit: true
+      iceberg_parquet: true
+      wal_pin: live
+      query_has: [display_name]
+      query_missing: [name]
+
+  q-migrate-merge-stream-iceberg:
+    group: always
+    kind: query_after_ingest
+    sink: manifoldlake
+    fixture: exact_arrow_merge
+    alter: merge
+    continue_ingest: true
+    wal_tail: true
+    sql: "STREAM * FROM perf_cell LIMIT 10"
+    asserts:
+      stream_limit: true
+      iceberg_parquet: true
+      wal_pin: live
+      query_missing: [amount_string]
+
+  q-migrate-drop-stream-iceberg:
+    group: always
+    kind: query_after_ingest
+    sink: manifoldlake
+    fixture: exact_arrow
+    alter: drop
+    continue_ingest: true
+    wal_tail: true
+    sql: "STREAM * FROM perf_cell LIMIT 10"
+    asserts:
+      stream_limit: true
+      iceberg_parquet: true
+      wal_pin: live
+      query_missing: [name]
+
+  q-migrate-promote-stream-iceberg:
+    group: always
+    kind: query_after_ingest
+    sink: manifoldlake
+    fixture: exact_arrow
+    alter: promote
+    continue_ingest: true
+    wal_tail: true
+    sql: "STREAM * FROM perf_cell LIMIT 10"
+    asserts:
+      stream_limit: true
+      iceberg_parquet: true
+      wal_pin: live
+      query_has: [id]

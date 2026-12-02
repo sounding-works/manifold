@@ -1,0 +1,36 @@
+[package]
+name = "mfd-plugin-data-source-sftp"
+version = "0.1.20"
+edition = "2021"
+
+[[bin]]
+name = "mfd-plugin-data-source-sftp"
+path = "src/main.rs"
+
+[dependencies]
+async-trait.workspace = true
+arrow.workspace = true
+bytes.workspace = true
+datafusion.workspace = true
+parquet.workspace = true
+clap.workspace = true
+tokio.workspace = true
+mfd-runtime-sdk.workspace = true
+
+glob = "0.3.0"
+serde.workspace = true
+serde_derive = "1.0.105"
+ssh2 = { version = "0.9" }
+tracing = "0.1"
+[package.metadata.mfd-plugin]
+kind = "DataSource"
+plugin_name = "Sftp"
+
+[package.metadata.mfd-plugin.source_capability]
+name = "Sftp"
+guarantee_tier = "IncrementalOnly"
+checkpoint_style = "ObjectIdentity"
+bootstrap_style = "FullScan"
+order_model = "UnsupportedForFinalState"
+supports_deletes = false
+event_id_semantics = "ObjectPath"

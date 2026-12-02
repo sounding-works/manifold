@@ -1,0 +1,30 @@
+[package]
+name = "mfd-plugin-data-source-pcap"
+version = "0.1.20"
+edition = "2021"
+
+[[bin]]
+name = "mfd-plugin-data-source-pcap"
+path = "src/main.rs"
+
+[dependencies]
+async-trait.workspace = true
+datafusion.workspace = true
+clap.workspace = true
+tokio.workspace = true
+mfd-runtime-sdk.workspace = true
+
+serde.workspace = true
+serde_derive = "1.0.105"
+[package.metadata.mfd-plugin]
+kind = "DataSource"
+plugin_name = "Pcap"
+
+[package.metadata.mfd-plugin.source_capability]
+name = "Pcap"
+guarantee_tier = "Unsupported"
+checkpoint_style = "None"
+bootstrap_style = "None"
+order_model = "UnsupportedForFinalState"
+supports_deletes = false
+event_id_semantics = "None"

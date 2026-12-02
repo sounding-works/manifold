@@ -1,0 +1,142 @@
+# Local Development
+
+## System dependencies
+
+The repository assumes:
+
+- Rust from `rust-toolchain.toml`
+- `protoc` for Arrow/Lance-related builds
+- OpenSSL development headers
+- `libssh2` and `pkg-config` on platforms that build the SFTP plugin
+
+CI also installs additional platform-specific dependencies on macOS and Windows for OpenSSL, `libssh2`, and vcpkg-backed builds.
+
+## Fast feedback loop
+
+`mfd` is the engine. Data Engineer (`sde`) and ReAct crates live in sibling
+repos (`sde`, `react`). This tree no longer depends on CodeArtifact `react-cargo`.
+
+One-time engine build:
+
+```bash
+cd mfd
+cargo build --bin mfd
+```
+
+Optional overrides:
+
+- `MFD_MANIFEST_PATH` — path to `mfd/Cargo.toml` if the IDE cannot find mfd in the workspace
+
+```bash
+cargo check --bin mfd
+cargo test --bin mfd
+```
+
+Use these commands as the default local loop:
+
+```bash
+cargo check --workspace
+cargo test -p mfd -- --nocapture
+python3 -m unittest discover -s .github/scripts -p 'test_*.py'
+```
+
+Add these when relevant:
+
+```bash
+cargo check --all-features
+cargo test -p mfd-plugin-data-sink-postgres -- --nocapture
+cargo test -p mfd --test runtime_plugin_global_guards -- --nocapture
+cargo test -p mfd --test runtime_source_plugin_guards -- --nocapture
+```
+
+`cargo check --all-features` matters whenever you touch feature-gated code or shared crates that fan out into many plugin builds.
+
+## Matching CI more closely
+
+The main CI workflow does four distinct validation passes:
+
+1. release-planning and catalog scripts
+2. workspace or package compilation on each target platform
+3. host test execution on Linux, plus postgres sink tests
+4. runtime-plugin AWS e2e scenarios after published manifests are staged
+
+If you only have time for one local compile gate, prefer:
+
+```bash
+cargo check --workspace
+```
+
+That catches the common hard-cutover failures where a plugin crate compiles shared helper modules but forgot to declare the helper crates it depends on.
+
+## Runtime e2e workflow
+
+The runtime e2e harness lives at `.github/scripts/runtime_e2e_harness.py`.
+
+List supported scenarios:
+
+```bash
+python3 .github/scripts/runtime_e2e_harness.py list
+```
+
+Prepare shared AWS test state when needed:
+
+```bash
+python3 .github/scripts/runtime_e2e_harness.py prepare-aws-state
+```
+
+Stage a local release-like manifest tree for the current S3/Athena/Glue runtime plugins:
+
+```bash
+python3 .github/scripts/runtime_e2e_harness.py stage-local-runtime-release \
+  --mfd target/debug/mfd
+```
+
+The `run` command rejects a host binary that lives next to runtime plugin executables, because the host is not supposed to ship bundled plugins. For local runs, copy `mfd` into a clean directory first:
+
+```bash
+tmpdir="$(mktemp -d)"
+mkdir -p "$tmpdir/debug"
+cp target/debug/mfd "$tmpdir/debug/mfd"
+```
+
+Then run a fast smoke:
+
+```bash
+python3 .github/scripts/runtime_e2e_harness.py run bike_hire \
+  --mode smoke \
+  --mfd "$tmpdir/debug/mfd" \
+  --local-runtime-manifest-dir /path/to/staged-local-runtime-release
+```
+
+For day-to-day iteration, prefer `bike_hire` over `bike_hire_many`. The chaos scenarios are slower and are better left for release validation or targeted exactly-once work.
+
+## Pinning published runtime plugin versions
+
+When testing a published version instead of a local staged manifest tree, use repeated `PLUGIN=VERSION` flags:
+
+```bash
+python3 .github/scripts/runtime_e2e_harness.py run bike_hire \
+  --mode smoke \
+  --runtime-plugin-version S3=8.1.0 \
+  --runtime-plugin-version Athena=8.1.0 \
+  --runtime-plugin-version Glue=8.1.0
+```
+
+Do not combine `--runtime-plugin-version` with `--local-runtime-manifest-dir`; the harness treats those as mutually exclusive sources of truth.
+
+## Docs preview
+
+Markdown lives at `docs/docs/`. VitePress config is `docs/.vitepress/config.mjs`.
+
+```bash
+npm --prefix docs ci
+npm --prefix docs run dev
+```
+
+Build the site that publishes to elt.manifold.soundingworks.uk:
+
+```bash
+npm --prefix docs run build
+```
+
+Maintainer-only notes under `docs/docs/maintainers/` are excluded from the public build.

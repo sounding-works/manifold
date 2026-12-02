@@ -1,0 +1,133 @@
+name: Python CI/CD Pipeline
+on:
+  push:
+    tags:
+      - "[0-9]*"
+      - "python-v*"
+  workflow_dispatch:
+jobs:
+  linux:
+    if: github.event.pull_request.head.repo.full_name == github.repository || github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    env:
+      R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+    defaults:
+      run:
+        working-directory: mfd
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: mfd/cloud
+          path: cloud
+          token: ${{ secrets.SKIPPR_CLOUD_CHECKOUT_TOKEN }}
+      - uses: actions/checkout@v4
+        with:
+          path: mfd
+      - name: Install Linux x86 build deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y protobuf-compiler cmake libcurl4-openssl-dev libssl-dev pkg-config
+      - uses: dtolnay/rust-toolchain@1.94.1
+        with:
+          components: rustfmt, clippy
+      - name: R2 sccache
+        if: env.R2_ACCESS_KEY_ID != ''
+        uses: ./mfd/.github/actions/configure-r2-sccache
+        with:
+          account_id: ${{ secrets.R2_ACCOUNT_ID }}
+          access_key_id: ${{ secrets.R2_ACCESS_KEY_ID }}
+          secret_access_key: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+      - run: cargo run -p mfd-connect-gen -- --check
+      - run: cargo test -p mfd --lib
+      - run: python3 .github/scripts/test_python_bindings_ci.py
+      - run: python3 .github/scripts/test_rust_ci.py
+      - run: python3 .github/scripts/test_host_dependency_boundaries.py
+      - run: python3 .github/scripts/test_publish_runtime_plugins.py
+      - run: python3 .github/scripts/test_runtime_plugin_release_plan.py
+      - run: python3 .github/scripts/test_bump_changed_plugin_crates.py
+      - run: python3 .github/scripts/test_runtime_plugin_catalog.py
+      - run: ./scripts/test-python.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheels-linux
+          path: mfd/target/wheels/*.whl
+          retention-days: 1
+          if-no-files-found: error
+      - run: |
+          cd docs
+          npm install
+          npx vitepress build
+  darwin:
+    if: github.event.pull_request.head.repo.full_name == github.repository || github.event_name != 'pull_request'
+    runs-on: [self-hosted, mfd-darwin-arm64]
+    env:
+      R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+    defaults:
+      run:
+        working-directory: mfd
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: mfd/cloud
+          path: cloud
+          token: ${{ secrets.SKIPPR_CLOUD_CHECKOUT_TOKEN }}
+      - uses: actions/checkout@v4
+        with:
+          path: mfd
+      - name: Install macOS build deps
+        run: |
+          if ! command -v protoc >/dev/null 2>&1; then
+            brew install protobuf
+          fi
+      - uses: dtolnay/rust-toolchain@1.94.1
+        with:
+          components: rustfmt, clippy
+      - name: R2 sccache
+        if: env.R2_ACCESS_KEY_ID != ''
+        uses: ./mfd/.github/actions/configure-r2-sccache
+        with:
+          account_id: ${{ secrets.R2_ACCOUNT_ID }}
+          access_key_id: ${{ secrets.R2_ACCESS_KEY_ID }}
+          secret_access_key: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+      - run: cargo run -p mfd-connect-gen -- --check
+      - run: python3 .github/scripts/test_python_bindings_ci.py
+      - run: python3 .github/scripts/test_rust_ci.py
+      - run: python3 .github/scripts/test_publish_runtime_plugins.py
+      - run: python3 .github/scripts/test_runtime_plugin_release_plan.py
+      - run: python3 .github/scripts/test_bump_changed_plugin_crates.py
+      - run: ./scripts/test-python.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheels-darwin
+          path: mfd/target/wheels/*.whl
+          retention-days: 1
+          if-no-files-found: error
+  python-publish:
+    if: github.repository == 'skipprd/manifold' && startsWith(github.ref, 'refs/tags/') && github.ref != 'refs/tags/0.0.0' && !startsWith(github.ref, 'refs/tags/test') && !startsWith(github.ref, 'refs/tags/python-')
+    needs: [linux, darwin]
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: mfd
+      - name: Release notes from CHANGELOG.md
+        working-directory: mfd
+        run: python3 .github/scripts/release_notes.py "${{ github.ref_name }}" > /dev/null
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: wheels-*
+          path: dist
+          merge-multiple: true
+      - id: pypi
+        working-directory: mfd
+        env:
+          SKIPPR_WHEEL_DIST: ${{ github.workspace }}/dist
+        run: python3 .github/scripts/python_wheel_version.py --skip-if-published
+      - if: steps.pypi.outputs.needed == 'true'
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist
+          attestations: false

@@ -1,0 +1,19 @@
+[package]
+name = "mfd-query-plan"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "FlightSqlExec physical node and ManifoldPhysicalCodec for QueryRuntime"
+
+[dependencies]
+base64.workspace = true
+arrow-flight = { workspace = true }
+async-trait.workspace = true
+bytes.workspace = true
+datafusion.workspace = true
+datafusion-proto = "55.2.0"
+futures.workspace = true
+prost = "0.14"
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net"] }
+tonic = { version = "0.14.1", default-features = false, features = ["transport", "codegen"] }

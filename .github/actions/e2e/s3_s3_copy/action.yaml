@@ -1,0 +1,44 @@
+name: S3 to S3 copy matrix
+description: "Copy json/csv/xml through type: copy, S3 (R2) → S3 (R2)."
+inputs:
+  mfd_path:
+    required: true
+  plugin_binaries_dir:
+    required: false
+    default: ""
+  r2_account_id:
+    required: true
+  r2_access_key_id:
+    required: true
+  r2_secret_access_key:
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Install Python deps
+      shell: bash
+      run: python3 -m pip install --quiet boto3
+    - name: S3 → S3 copy matrix
+      shell: bash
+      env:
+        AWS_ACCESS_KEY_ID: ${{ inputs.r2_access_key_id }}
+        AWS_SECRET_ACCESS_KEY: ${{ inputs.r2_secret_access_key }}
+        AWS_DEFAULT_REGION: auto
+        AWS_EC2_METADATA_DISABLED: "true"
+        R2_ACCOUNT_ID: ${{ inputs.r2_account_id }}
+        MFD_PATH: ${{ inputs.mfd_path }}
+        PLUGIN_BINARIES_DIR: ${{ inputs.plugin_binaries_dir }}
+        SKIPPR_RUNTIME_LOG_LEVEL: info
+        SKIPPR_LOG_LEVEL: info
+        RUST_LOG: mfd=info
+      run: |
+        set -euo pipefail
+        source "${GITHUB_WORKSPACE}/.github/scripts/e2e_stage_plugins.sh"
+        work="${RUNNER_TEMP:-/tmp}/mfd-s3-s3-copy"
+        mkdir -p "${work}"
+        e2e_stage_plugins .github/actions/e2e/s3_s3_copy/mfd.yml s3_s3_copy "${work}/manifests"
+        export COPY_WORK="${work}"
+        export R2_S3_ENDPOINT="https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
+        export COPY_S3_PREFIX="s3-s3-copy/${GITHUB_RUN_ID}/"
+        python3 .github/actions/e2e/s3_s3_copy/run.py
+        e2e_assert_downloaded 'mfd-plugin-data-source-s3*' 'mfd-plugin-data-sink-s3*'

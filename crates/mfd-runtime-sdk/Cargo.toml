@@ -1,0 +1,28 @@
+[package]
+name = "mfd-runtime-sdk"
+version = "0.1.4"
+edition = "2021"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+async-trait.workspace = true
+arrow.workspace = true
+bytes.workspace = true
+clap.workspace = true
+datafusion.workspace = true
+futures.workspace = true
+serde.workspace = true
+serde_derive.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+mfd-core.workspace = true
+mfd-plugin-macros = { path = "../mfd-plugin-macros" }
+arrow-schema.workspace = true
+bincode = { version = "1.3", features = [] }
+libc = "0.2.151"
+
+[dev-dependencies]
+tempfile = "3"

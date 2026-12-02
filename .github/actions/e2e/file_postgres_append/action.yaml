@@ -1,0 +1,73 @@
+name: File append into Postgres
+description: CSV file source into a Docker Postgres sink on GitHub-hosted runners.
+inputs:
+  mfd_path:
+    required: true
+  plugin_binaries_dir:
+    required: false
+    default: ""
+runs:
+  using: composite
+  steps:
+    - name: Start Postgres sink
+      shell: bash
+      run: |
+        set -euo pipefail
+        docker rm -f mfd-file-postgres >/dev/null 2>&1 || true
+        docker run -d --name mfd-file-postgres \
+          -e POSTGRES_PASSWORD=postgres \
+          -e POSTGRES_DB=mfd_sink \
+          -p 5433:5432 \
+          postgres:16-alpine
+        ready=0
+        for _ in $(seq 1 60); do
+          if docker exec mfd-file-postgres psql -U postgres -d mfd_sink -c 'SELECT 1' >/dev/null 2>&1; then
+            ready=1
+            break
+          fi
+          sleep 1
+        done
+        if [ "${ready}" != "1" ]; then
+          echo "postgres sink container did not accept SQL" >&2
+          docker logs mfd-file-postgres >&2 || true
+          exit 1
+        fi
+    - name: Sync CSV into Postgres
+      shell: bash
+      env:
+        PLUGIN_BINARIES_DIR: ${{ inputs.plugin_binaries_dir }}
+      run: |
+        set -euo pipefail
+        source "${GITHUB_WORKSPACE}/.github/scripts/e2e_stage_plugins.sh"
+        work="${RUNNER_TEMP:-/tmp}/mfd-file-postgres"
+        mkdir -p "${work}/people" "${work}/data"
+        cp tests/fixtures/formats/people.csv "${work}/people/people.csv"
+        sed "s|SOURCE_DIR|${work}/people|" \
+          .github/actions/e2e/file_postgres_append/mfd.yml \
+          > "${work}/mfd.yml"
+        e2e_stage_plugins "${work}/mfd.yml" file_postgres_append "${work}/manifests"
+        DATA_DIR="${work}/data" DATA_DIR_MIN_FREE_BYTES=0 DATA_DIR_HIGH_WATERMARK_PCT=0 \
+          "${{ inputs.mfd_path }}" --config "${work}/mfd.yml" \
+          sync --log --pipeline file_postgres_append --once
+        count="$(docker exec mfd-file-postgres psql -U postgres -d mfd_sink -Atc \
+          "SELECT count(*) FROM public.file_postgres_append;")"
+        echo "count=${count}"
+        test "${count}" = "2"
+        mkdir -p "${work}/migrations"
+        printf '%s\n' \
+          'ALTER TABLE file_postgres_append RENAME COLUMN category TO category_code;' \
+          > "${work}/migrations/20261020_rename_category.sql"
+        DATA_DIR="${work}/data" DATA_DIR_MIN_FREE_BYTES=0 DATA_DIR_HIGH_WATERMARK_PCT=0 \
+          "${{ inputs.mfd_path }}" --config "${work}/mfd.yml" \
+          migrate --pipeline file_postgres_append
+        DATA_DIR="${work}/data" DATA_DIR_MIN_FREE_BYTES=0 DATA_DIR_HIGH_WATERMARK_PCT=0 \
+          "${{ inputs.mfd_path }}" --config "${work}/mfd.yml" \
+          query --plain --sql "SELECT category_code FROM file_postgres_append.file_postgres_append LIMIT 1"
+        cols="$(docker exec mfd-file-postgres psql -U postgres -d mfd_sink -Atc \
+          "SELECT column_name FROM information_schema.columns WHERE table_name = 'file_postgres_append' ORDER BY 1;")"
+        echo "${cols}" | grep -qx 'category_code'
+        echo "${cols}" | grep -qvx 'category'
+        DATA_DIR="${work}/data" DATA_DIR_MIN_FREE_BYTES=0 DATA_DIR_HIGH_WATERMARK_PCT=0 \
+          "${{ inputs.mfd_path }}" --config "${work}/mfd.yml" \
+          sync --log --pipeline file_postgres_append --once
+        e2e_assert_downloaded 'mfd-plugin-data-source-file*' 'mfd-plugin-data-sink-postgres*'

@@ -1,0 +1,33 @@
+use mfd_plugin_data_source_dynamodb::*;
+use mfd_runtime_sdk::append_source_runtime::run_append_data_source_main;
+use mfd_runtime_sdk::plugins::cdc;
+use mfd_runtime_sdk::plugins::DataSource;
+
+mfd_runtime_sdk::runtime_main!(async {
+    if let Err(err) = run().await {
+        eprintln!("mfd-plugin-data-source-dynamodb: {}", err);
+        std::process::exit(1);
+    }
+});
+
+async fn run() -> std::io::Result<()> {
+    run_append_data_source_main(
+        "mfd-plugin-data-source-dynamodb",
+        "Dynamodb",
+        cdc::source_capabilities::by_name("Dynamodb").map(Into::into),
+        |start| {
+            Box::pin(async move {
+                start
+                    .config
+                    .0
+                    .expect_plugin("Dynamodb")
+                    .map_err(std::io::Error::other)?;
+                let cfg: DataSourceDynamodbPluginConfig =
+                    start.config.0.decode().map_err(std::io::Error::other)?;
+                let plugin = DataSourceDynamodbPlugin::with_runtime_config(cfg, start.once).await;
+                Ok(Box::new(plugin) as Box<dyn DataSource + Send>)
+            })
+        },
+    )
+    .await
+}

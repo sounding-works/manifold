@@ -1,0 +1,4709 @@
+use std::collections::{BTreeMap, HashMap};
+use std::fmt::Debug;
+use std::fs;
+use std::fs::File;
+use std::io::Read;
+
+use std::path::{Path, PathBuf};
+
+use std::sync::Arc;
+use yaml_rust::YamlLoader;
+
+use dashmap::DashMap;
+use lazy_static::lazy_static;
+use once_cell::sync::Lazy;
+use once_cell::sync::OnceCell;
+
+// use aws_config::profile::profile_file::ProfileFileKind::Config;
+use serde::de::DeserializeOwned;
+use serde::Deserialize as _;
+use serde_derive::{Deserialize, Serialize};
+
+use serde_json::Value;
+
+use crate::adapters::storage::StorageAdapter;
+use crate::discover::{Metadata, PipelineMetadata};
+use crate::helpers::plugin_config::{DataSinkEntry, PluginConfigEntry};
+use crate::helpers::wal_storage::{ElStorageMode, ManifoldStore, ManifoldStoreKind};
+
+use crate::helpers::timed_rwlock::TimedRwLock;
+use crate::helpers::Helpers;
+use toml;
+use tracing::{debug, error, info, warn};
+
+lazy_static! {
+    static ref ENV_CACHE: TimedRwLock<DashMap<String, String>> =
+        TimedRwLock::new("env_cache".to_string(), DashMap::new());
+}
+
+const DEFAULT_CONFIG: &'static str = "NULL_VALUE";
+
+pub static DATA_DIR_INIT_ONCE: OnceCell<()> = OnceCell::new();
+
+/// Host namespace uniqueness projection of plugin `DuckdbConfig`. Same serde
+/// shape; mfd cannot depend on the plugin crate.
+#[derive(Debug, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+struct DuckdbPairing {
+    warehouse: String,
+    table_namespace: String,
+}
+
+impl DuckdbPairing {
+    fn warehouse_key(&self) -> String {
+        mfd_iceberg_catalog::warehouse_key(&self.warehouse)
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        mfd_iceberg_catalog::validate_file_warehouse(&self.warehouse, &self.table_namespace)
+    }
+}
+
+impl PartialEq for DuckdbPairing {
+    fn eq(&self, other: &Self) -> bool {
+        self.warehouse_key() == other.warehouse_key()
+            && self.table_namespace == other.table_namespace
+    }
+}
+
+impl Eq for DuckdbPairing {}
+
+static BLOCKING_PRIMARY_DATA_PLUGIN: Lazy<
+    std::sync::Mutex<Option<(String, Arc<dyn crate::plugins::DataSink + Send + Sync>)>>,
+> = Lazy::new(|| std::sync::Mutex::new(None));
+static PRIMARY_DATA_PLUGIN_INIT: Lazy<tokio::sync::Mutex<()>> =
+    Lazy::new(|| tokio::sync::Mutex::new(()));
+
+#[derive(Debug, Deserialize, Serialize, Clone, Default, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Manifold {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mfd_s3_bucket: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mfd_el_storage_mode: Option<ElStorageMode>,
+    /// Dedicated S3 bucket for WAL segments (falls back to mfd_s3_bucket).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wal_s3_bucket: Option<String>,
+    /// Live Manifold Store block. Lock: `docs/docs/maintainers/manifold-store-kv.md`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store: Option<ManifoldStore>,
+    /// Time COPY ingest and compact hot paths and emit `copy_profile` PERF_EVENT lines. Default false (`SKIPPR_PERF_PROFILE`). Also on with `--log perf`.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_flag",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub perf_profile: Option<bool>,
+    /// Anonymous usage cube. Default on (`SKIPPR_TELEMETRY`). YAML wins. CI still posts as origin=ci.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_flag",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub telemetry: Option<bool>,
+}
+
+/// The one boolean-flag grammar for YAML and env: true/t/yes/1 and false/f/no/0,
+/// case-insensitive. Anything else is not a flag.
+pub fn parse_flag(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" | "t" | "yes" | "1" => Some(true),
+        "false" | "f" | "no" | "0" => Some(false),
+        _ => None,
+    }
+}
+
+fn deserialize_flag<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum RawFlag {
+        Bool(bool),
+        Int(i64),
+        Text(String),
+    }
+    match Option::<RawFlag>::deserialize(deserializer)? {
+        None => Ok(None),
+        Some(RawFlag::Bool(value)) => Ok(Some(value)),
+        Some(RawFlag::Int(1)) => Ok(Some(true)),
+        Some(RawFlag::Int(0)) => Ok(Some(false)),
+        Some(RawFlag::Int(other)) => Err(serde::de::Error::custom(format!(
+            "invalid flag {other}; expected true/false, yes/no, or 1/0"
+        ))),
+        Some(RawFlag::Text(text)) => parse_flag(&text).map(Some).ok_or_else(|| {
+            serde::de::Error::custom(format!(
+                "invalid flag '{text}'; expected true/false, yes/no, or 1/0"
+            ))
+        }),
+    }
+}
+
+/// A whole-config check result. `Undecodable` entries are not yet complete
+/// enough to compare, so only `Conflict` blocks a write.
+enum ConfigFinding {
+    Conflict(String),
+    Undecodable(String),
+}
+
+impl ConfigFinding {
+    fn message(self) -> String {
+        match self {
+            Self::Conflict(message) | Self::Undecodable(message) => message,
+        }
+    }
+}
+
+/// Time partition granularity for `transform.batch_time_unit`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase", try_from = "String")]
+pub enum BatchTimeUnit {
+    Year,
+    Month,
+    Day,
+    Hour,
+    Minute,
+}
+
+impl BatchTimeUnit {
+    pub const ALL: [BatchTimeUnit; 5] = [
+        BatchTimeUnit::Year,
+        BatchTimeUnit::Month,
+        BatchTimeUnit::Day,
+        BatchTimeUnit::Hour,
+        BatchTimeUnit::Minute,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Year => "year",
+            Self::Month => "month",
+            Self::Day => "day",
+            Self::Hour => "hour",
+            Self::Minute => "minute",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        let raw = raw.trim();
+        Self::ALL
+            .into_iter()
+            .find(|unit| unit.as_str().eq_ignore_ascii_case(raw))
+    }
+}
+
+impl TryFrom<String> for BatchTimeUnit {
+    type Error = String;
+
+    fn try_from(raw: String) -> Result<Self, String> {
+        Self::parse(&raw).ok_or_else(|| {
+            format!(
+                "unknown batch_time_unit '{raw}'; expected one of {:?}",
+                Self::ALL.map(Self::as_str)
+            )
+        })
+    }
+}
+
+/// A top-level plugin registry. Pipelines and data sinks reference entries as
+/// `<registry>.<name>`; this enum is the only spelling of those prefixes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Registry {
+    DataSources,
+    DataSinks,
+    DeadletterSinks,
+}
+
+impl Registry {
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::DataSources => "data_sources",
+            Self::DataSinks => "data_sinks",
+            Self::DeadletterSinks => "deadletter_sinks",
+        }
+    }
+
+    pub fn reference(self, name: &str) -> String {
+        format!("{}.{}", self.key(), name)
+    }
+}
+
+/// When a whole-config check runs. A write may leave an entry that does not
+/// decode yet, because `mfd connect` writes an entry a field at a time; a
+/// run refuses it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WholeConfigCheck {
+    Write,
+    Run,
+}
+
+/// How source records are namespaced, partitioned, flattened, and ordered before the sink.
+#[derive(Debug, Deserialize, Serialize, Clone, Default, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Transform {
+    /// Event-time column (FieldId after bind). YAML alias `batch_time_fields`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "batch_time_fields"
+    )]
+    pub event_time: Option<String>,
+    /// Watermark delay parsed at the edge to Duration (`5 minutes`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watermark_delay: Option<String>,
+    /// Declared compute. SQL/SDL items are `{name, type, value}`. `type: py` is `{name, path, handler}`. Journaled as `ComputeKind`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compute: Option<Vec<ComputeItem>>,
+    /// Time-partition granularity: `year`, `month`, `day`, `hour`, or `minute`. Requires `batch_time_fields`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_time_unit: Option<BatchTimeUnit>,
+    /// Iceberg: materialize UTC `year`/`month`/`day` (and `hour`) int columns and identity-partition them. Default false (`TRANSFORM_IDENTITY_DATE_COLUMNS`): hidden time transform.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_flag",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub identity_date_columns: Option<bool>,
+    /// Flatten nested objects into underscore-separated columns (`contact_name`). Default false (`TRANSFORM_FLATTEN_EVENTS`).
+    #[serde(
+        default,
+        deserialize_with = "deserialize_flag",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub flatten_events: Option<bool>,
+    /// JSON pointer/path to the array of records inside each source object. Unset means the object is the record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record_field_path: Option<String>,
+    /// Hive-style partition columns. Comma-separated; nested paths use dots (`country,product.category`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_partition_fields: Option<String>,
+    /// Allowed values for partition columns. Records outside this set are dropped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partition_allowed_values: Option<String>,
+    /// Fields that split records into schemas/tables. Each unique combination is one namespace. Comma-separated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace_fields: Option<String>,
+    /// Prefix for time-partition folder names (`p_` → `p_2026-10-08`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_partition_prefix: Option<String>,
+    /// Accept JSON that uses single quotes around strings.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_flag",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub enable_single_quote_parsing: Option<bool>,
+    /// Accept JSON with unescaped Unicode.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_flag",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub enable_unicode_parsing: Option<bool>,
+    /// Sort columns inside each Parquet file for predicate pruning. Comma-separated output names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_order_fields: Option<String>,
+    /// Static field names and JSON values merged onto each source record before ingest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inject_fields: Option<BTreeMap<String, Value>>,
+}
+
+/// One `transform.compute` list item. `type` is the authoring lane (`sql`, `sdl`, or `py`).
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ComputeItem {
+    /// SQL lane. YAML `{name, type: sql, value}`.
+    Sql { name: String, value: String },
+    /// SDL lane. YAML `{name, type: sdl, value}`.
+    Sdl { name: String, value: SdlDoc },
+    /// Python lane. YAML `{name, type: py, path, handler}`. Inline `value` is an unknown field.
+    Py {
+        name: String,
+        path: String,
+        handler: String,
+    },
+}
+
+impl ComputeItem {
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Sql { name, .. } | Self::Sdl { name, .. } | Self::Py { name, .. } => name,
+        }
+    }
+
+    pub fn is_py(&self) -> bool {
+        matches!(self, Self::Py { .. })
+    }
+}
+
+/// Skipper Definition Language document. `type` is the `ComputeKind` discriminant.
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SdlDoc {
+    Stateless {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        target: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        filter: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        derive: Option<Vec<SdlDerive>>,
+    },
+    View {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        input: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        filter: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        derive: Option<Vec<SdlDerive>>,
+    },
+    Latest {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        input: String,
+        keys: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        order: Option<Vec<String>>,
+    },
+    KeyedTable {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        input: String,
+        keys: Vec<String>,
+        measures: Vec<SdlMeasure>,
+    },
+    WindowedTable {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        input: String,
+        keys: Vec<String>,
+        window: String,
+        event_time: String,
+        measures: Vec<SdlMeasure>,
+    },
+    StreamTableJoin {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        stream: String,
+        table: String,
+        on: Vec<String>,
+    },
+}
+
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SdlDerive {
+    pub name: String,
+    pub expr: String,
+}
+
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SdlMeasure {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sum: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub count: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<String>,
+}
+
+/// Namespace cardinality and histogram collection during ingest.
+#[derive(Debug, Deserialize, Serialize, Clone, Default, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Stats {
+    /// Collect HyperLogLog / histogram stats for this pipeline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    /// HyperLogLog precision (4–18). Higher is more accurate and uses more memory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hll_precision: Option<u8>,
+    /// Also collect value histograms.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub histogram_enabled: Option<bool>,
+    /// Seconds between stats flushes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flush_seconds: Option<u64>,
+}
+
+/// LLM semantic-layer generation for this pipeline.
+#[derive(Debug, Deserialize, Serialize, Clone, Default, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct SemanticLayerSettings {
+    /// Ask an LLM to propose semantic-layer YAML from discovered schemas.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub llm_enabled: Option<bool>,
+    /// Wait this many milliseconds after the last schema change before generating.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub llm_debounce_ms: Option<u64>,
+}
+
+/// Product CLI dbt naming. Ignored by the engine runtime.
+#[derive(Debug, Deserialize, Serialize, Clone, Default, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ProductDbtConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_schema: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub silver_suffix: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gold_suffix: Option<String>,
+}
+
+/// The one environment variable name grammar, as error messages print it.
+pub const ENV_NAME_GRAMMAR: &str = "[A-Za-z_][A-Za-z0-9_]*";
+
+/// Whether `name` matches [`ENV_NAME_GRAMMAR`].
+pub fn is_env_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// `${NAME}` with a valid name, and nothing else.
+pub fn is_env_ref(raw: &str) -> bool {
+    raw.strip_prefix("${")
+        .and_then(|rest| rest.strip_suffix('}'))
+        .is_some_and(is_env_name)
+}
+
+pub type DataSourcePluginConfig = PluginConfigEntry;
+
+pub type DataSinkPluginConfig = PluginConfigEntry;
+
+/// One mfd pipeline: a source, optional sinks, and how sync runs.
+///
+/// Register it with `Config.pipeline(name, Pipeline(...))`, then pass the
+/// returned `PipelineRef` to `Session`.
+#[derive(Debug, Deserialize, Serialize, Clone, Default, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Pipeline {
+    /// Pipeline mode. Omitted is ingest. YAML `cdc:` is CDC settings, not the mode.
+    #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
+    pub r#type: Option<crate::pipeline_type::PipelineType>,
+    /// Approve schema changes without prompting. Default true (`SCHEMA_AUTO_APPROVE`).
+    #[serde(
+        default,
+        deserialize_with = "deserialize_flag",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub auto_approve: Option<bool>,
+    /// Environment label for logs and metadata. Default `prod` (`SKIPPR_ENV`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env: Option<String>,
+    /// Flush the ingest buffer at this many bytes. Default 10 MiB (`BUFFER_THRESHOLD_BYTES`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub buffer_threshold_bytes: Option<u64>,
+    /// Flush the ingest buffer after this many seconds. Default 60 (`BUFFER_THRESHOLD_SECONDS`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub buffer_threshold_seconds: Option<u64>,
+    /// Kill the process mid-run with SIGKILL to test exactly-once recovery. Default false (`SKIPPR_CHAOS_MODE`).
+    #[serde(
+        default,
+        deserialize_with = "deserialize_flag",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub chaos_mode: Option<bool>,
+    /// Seconds between sync loops. Default 900 (`SYNC_FREQUENCY`). `Session.sync(once=True)` still runs once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_frequency_seconds: Option<u64>,
+    /// Local directory for WAL and offsets. Default `./data` (`DATA_DIR`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_dir: Option<String>,
+    /// How records are namespaced, partitioned, flattened, and ordered before the sink.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transform: Option<Transform>,
+    /// Source this pipeline reads. Required. A `DataSourceRef` from this config.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_source: Option<String>,
+    /// Destination for successful records. Optional: without it the WAL is the dataset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_sink: Option<String>,
+    /// Destination for records that fail transform or sink writes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadletter_sink: Option<String>,
+    /// Namespace cardinality and histogram collection during ingest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stats: Option<Stats>,
+    /// LLM semantic-layer generation for this pipeline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub semantic_layer: Option<SemanticLayerSettings>,
+    /// CDC settings (contracts / business keys). Mode is `type: cdc`, not the
+    /// presence of this block.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cdc: Option<CdcPipelineConfig>,
+}
+
+#[derive(Debug, Deserialize, Serialize, Clone, Default, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct CdcPipelineConfig {
+    /// Default CDC contract used for dynamically discovered namespaces.
+    #[serde(default)]
+    pub default: CdcNamespaceConfig,
+    /// Namespace/table-specific CDC contracts. Keys are Manifold namespaces.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub namespaces: BTreeMap<String, CdcNamespaceConfig>,
+}
+
+#[derive(Debug, Deserialize, Serialize, Clone, Default, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct CdcNamespaceConfig {
+    /// Business key columns used for upsert/delete identity in the target.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub business_key_columns: Vec<String>,
+    /// How exact-final-state sinks should handle rows with null business keys.
+    /// The default is to reject them for sinks that require deterministic keys.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub null_key_policy: Option<String>,
+}
+
+impl CdcPipelineConfig {
+    /// YAML default plus named namespace key lists. The only YAML adapter
+    /// into [`crate::plugins::cdc::resolve_business_keys`].
+    pub fn yaml_business_keys(&self) -> (Vec<String>, BTreeMap<String, Vec<String>>) {
+        (
+            self.default.business_key_columns.clone(),
+            self.namespaces
+                .iter()
+                .map(|(namespace, cfg)| (namespace.clone(), cfg.business_key_columns.clone()))
+                .collect(),
+        )
+    }
+
+    pub fn resolve_contracts(
+        &self,
+        source_key_columns: &HashMap<String, Vec<String>>,
+    ) -> crate::plugins::cdc::CdcContracts {
+        let (default_keys, named) = self.yaml_business_keys();
+        crate::plugins::cdc::resolve_business_keys(&default_keys, &named, source_key_columns)
+    }
+}
+
+/// Query Iceberg∪WAL CDC keys. Ingest-only / copy pipelines never merge CDC
+/// even if a stray `cdc:` block is present. Missing source metadata is an
+/// empty map; YAML keys still apply.
+pub fn query_namespace_business_keys(
+    pipeline_type: crate::pipeline_type::PipelineType,
+    cdc: Option<&CdcPipelineConfig>,
+    source_key_columns: &HashMap<String, Vec<String>>,
+    namespace: &str,
+) -> Vec<String> {
+    if pipeline_type != crate::pipeline_type::PipelineType::Cdc {
+        return Vec::new();
+    }
+    cdc.map(|cfg| cfg.resolve_contracts(source_key_columns))
+        .unwrap_or_default()
+        .for_namespace(namespace)
+        .map(|contract| contract.business_key_columns)
+        .filter(|keys| !keys.is_empty())
+        .unwrap_or_default()
+}
+
+#[derive(Debug, Deserialize, Serialize, Clone, Default, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mfd: Option<Manifold>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pipelines: BTreeMap<String, Pipeline>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_sources: Option<BTreeMap<String, DataSourcePluginConfig>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_sinks: Option<BTreeMap<String, DataSinkEntry>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadletter_sinks: Option<BTreeMap<String, DataSinkEntry>>,
+    /// Product CLI dbt naming. Ignored by the engine runtime.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dbt: Option<ProductDbtConfig>,
+    /// Product CLI vector source settings. Ignored by the engine runtime.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vector_sources: Option<BTreeMap<String, Value>>,
+    /// Bound pipeline for this session. Not YAML. Set by Session / CLI loop.
+    #[serde(skip)]
+    pub active_pipeline: Option<String>,
+    /// Directory of `mfd.yml`. Python compute `path` is relative to this. Not YAML.
+    #[serde(skip)]
+    pub config_dir: Option<PathBuf>,
+}
+
+/// Empty in-memory config for runtime plugin children. Does not load mfd.yml.
+pub fn runtime_child_config() -> Config {
+    Config::new()
+}
+
+#[allow(dead_code)]
+impl Config {
+    // Reserved pipeline/table names that cannot be used
+    pub fn reserved_pipeline_names() -> &'static [&'static str] {
+        &["deadletters", "wal", "_mfd", "mfd", "metadata"]
+    }
+
+    pub fn bind_pipeline(&self, name: &str) -> Config {
+        let mut bound = self.clone();
+        bound.active_pipeline = Some(name.to_string());
+        bound
+    }
+
+    pub fn pipeline_key(&self) -> &str {
+        self.active_pipeline.as_deref().unwrap_or("")
+    }
+
+    fn check_pipeline_not_reserved(&self, name: &str) -> Result<(), String> {
+        let cleaned = Helpers::clean_field_name(self, name.to_string());
+        let reserved = Self::reserved_pipeline_names();
+        if reserved
+            .iter()
+            .any(|r| name.eq_ignore_ascii_case(r) || cleaned.eq_ignore_ascii_case(r))
+        {
+            return Err(format!(
+                "Invalid pipeline name '{name}': reserved. Choose a different name. Reserved: {reserved:?}"
+            ));
+        }
+        Ok(())
+    }
+
+    /// The one pipeline admission check: name not reserved, pipeline defined,
+    /// and every registry reference resolves.
+    pub fn validate_pipeline(&self, name: &str) -> Result<(), String> {
+        self.check_pipeline_not_reserved(name)?;
+        let pipeline = self
+            .pipelines
+            .get(name)
+            .ok_or_else(|| format!("Invalid configuration: pipeline '{name}' is not defined."))?;
+        Self::validate_pipeline_registry_refs_for(self, name, pipeline)
+    }
+
+    /// What a pipeline must satisfy before it runs: its references resolve
+    /// and the whole config passes, including entries that must decode.
+    pub fn validate_pipeline_for_run(&self, name: &str) -> Result<(), String> {
+        if !self.pipelines.contains_key(name) {
+            return Err(format!(
+                "Invalid configuration: pipeline '{name}' is not defined."
+            ));
+        }
+        let bound = self.bind_pipeline(name);
+        let mut violations = bound.pipeline_dependency_violations();
+        violations.extend(bound.whole_config_violations());
+        if violations.is_empty() {
+            Ok(())
+        } else {
+            Err(violations.join("\n"))
+        }
+    }
+
+    /// This config narrowed to pipeline `name` and the registry entries it
+    /// references (its source and sinks). A Session runs
+    /// and resolves `${ENV}` for this scope only; `dbt` and `vector_sources`
+    /// are product settings the engine does not read.
+    pub fn scoped_to(&self, name: &str) -> Result<Config, String> {
+        fn pick<T: Clone>(
+            entries: Option<&BTreeMap<String, T>>,
+            names: &[String],
+        ) -> Option<BTreeMap<String, T>> {
+            let picked: BTreeMap<String, T> = entries
+                .into_iter()
+                .flatten()
+                .filter(|(entry, _)| names.contains(entry))
+                .map(|(entry, value)| (entry.clone(), value.clone()))
+                .collect();
+            (!picked.is_empty()).then_some(picked)
+        }
+        self.validate_pipeline_for_run(name)?;
+        let pipeline = self.pipelines[name].clone();
+        let entry = |reference: Option<&String>, registry| {
+            reference
+                .map(|reference| Self::parse_registry_ref(reference, registry))
+                .transpose()
+        };
+        let source = entry(pipeline.data_source.as_ref(), Registry::DataSources)?;
+        let sink = entry(pipeline.data_sink.as_ref(), Registry::DataSinks)?;
+        let deadletter = entry(pipeline.deadletter_sink.as_ref(), Registry::DeadletterSinks)?;
+        let data_sinks = pick(self.data_sinks.as_ref(), sink.as_slice());
+        let deadletter_sinks = pick(self.deadletter_sinks.as_ref(), deadletter.as_slice());
+        Ok(Config {
+            mfd: self.mfd.clone(),
+            pipelines: BTreeMap::from([(name.to_string(), pipeline)]),
+            data_sources: pick(self.data_sources.as_ref(), source.as_slice()),
+            data_sinks,
+            deadletter_sinks,
+            dbt: None,
+            vector_sources: None,
+            active_pipeline: Some(name.to_string()),
+            config_dir: self.config_dir.clone(),
+        })
+    }
+
+    // LLM configuration accessors
+    pub fn llm_provider() -> String {
+        // env > default("OPENAI")
+        let v = Self::getenv("LLM_PROVIDER", "OPENAI");
+        v
+    }
+
+    pub fn llm_chat_model() -> Option<String> {
+        // let v = Self::getenv("LLM_CHAT_MODEL", "gpt-4o-mini"); if v.is_empty() { None } else { Some(v) }
+        // let v = Self::getenv("LLM_CHAT_MODEL", "gpt-4.1"); if v.is_empty() { None } else { Some(v) }
+        let v = Self::getenv("LLM_CHAT_MODEL", "gpt-5.1");
+        if v.is_empty() {
+            None
+        } else {
+            Some(v)
+        }
+    }
+
+    pub fn llm_embed_model() -> Option<String> {
+        let v = Self::getenv("LLM_EMBED_MODEL", "text-embedding-3-small");
+        if v.is_empty() {
+            None
+        } else {
+            Some(v)
+        }
+    }
+
+    pub fn llm_base_url() -> Option<String> {
+        let v = Self::getenv("LLM_BASE_URL", "https://api.openai.com");
+        if v.is_empty() {
+            None
+        } else {
+            Some(v)
+        }
+    }
+
+    pub fn llm_api_key() -> Option<String> {
+        let v = Self::getenv("LLM_API_KEY", "");
+        if v.is_empty() {
+            None
+        } else {
+            Some(v)
+        }
+    }
+
+    pub fn llm_gpu_layers() -> Option<usize> {
+        let v = Self::getenv("LLM_GPU_LAYERS", "");
+        v.parse::<usize>().ok()
+    }
+
+    pub fn llm_context_length() -> usize {
+        // Default optimized for latency
+        let v = Self::getenv("LLM_CONTEXT_LENGTH", "4096");
+        v.parse::<usize>().unwrap_or(4096)
+    }
+    pub fn llm_context_length_opt() -> Option<usize> {
+        let v = Self::getenv("LLM_CONTEXT_LENGTH", "");
+        if v.is_empty() {
+            None
+        } else {
+            v.parse::<usize>().ok()
+        }
+    }
+    pub fn catalog_llm_batch_size() -> usize {
+        let v = Self::getenv("CATALOG_LLM_BATCH_SIZE", "4");
+        v.parse::<usize>().unwrap_or(4)
+    }
+    pub fn catalog_llm_timeout_secs() -> u64 {
+        let v = Self::getenv("CATALOG_LLM_TIMEOUT_SECS", "0");
+        v.parse::<u64>().unwrap_or(0)
+    }
+    pub fn log_wal_enabled() -> bool {
+        // Unified flag overrides
+        if Self::truth_value(&Self::getenv("LOG_WAL", "")) {
+            return true;
+        }
+        // Backward-compatible behavior
+        Self::truth_value(&Self::getenv("LOG_WAL_DEBUG", "false"))
+            || Self::truth_value(&Self::getenv("LOG_WAL_UPLOADS", "false"))
+    }
+
+    pub fn new() -> Config {
+        Config::default()
+    }
+
+    pub fn find_config_file() -> String {
+        let config_file = Config::getenv("SKIPPR_CONFIG_FILE", "");
+
+        if config_file != "" {
+            if Path::new(&config_file).exists() {
+                return config_file.to_string();
+            }
+        }
+
+        let valid_locations = vec![
+            "./mfd.yml",
+            "./mfd.yaml",
+            "./mfd.yml",
+            "./mfd.yaml",
+            "./mfd.toml",
+            "./mfd.json",
+        ];
+
+        let mut file_path = String::new();
+
+        if file_path.is_empty() {
+            for location in valid_locations {
+                if Path::new(location).exists() {
+                    file_path = location.to_string();
+                    break;
+                }
+            }
+        }
+
+        file_path
+    }
+
+    pub fn build_config() -> Config {
+        match Self::try_build_config() {
+            Ok(config) => config,
+            Err(err) => {
+                eprintln!("[mfd] config failed: {}", err);
+                std::process::exit(1);
+            }
+        }
+    }
+
+    pub fn try_build_config() -> Result<Config, String> {
+        let file_path = Config::find_config_file();
+        if file_path.is_empty() {
+            return Ok(Config::new());
+        }
+        let config = Self::load_path(std::path::Path::new(&file_path))?;
+        Ok(config)
+    }
+
+    /// Load a config file for running: the authored parse, then [`Config::resolved`].
+    /// The unresolved file must parse, so `${ENV}` only fills string fields.
+    pub fn load_path(path: &std::path::Path) -> Result<Config, String> {
+        Self::parse_unresolved(path)?
+            .resolved(Some(path))
+            .map_err(|err| format!("{}: {err}", path.display()))
+    }
+
+    /// Parse a config file for authoring. `${ENV}` references stay literal.
+    pub fn parse_unresolved(path: &std::path::Path) -> Result<Config, String> {
+        let file_path = path.to_string_lossy().to_string();
+        Self::parse_value(Self::read_config_value(path)?, &file_path)
+    }
+
+    fn parse_value(value: Value, file_path: &str) -> Result<Config, String> {
+        serde_json::from_value(value)
+            .map_err(|err| format!("Invalid Manifold configuration in '{}': {}", file_path, err))
+    }
+
+    /// The runnable form of an authored config: `${ENV}` references resolved.
+    /// `origin` is the file the config was loaded from, for its `.env`.
+    pub fn resolved(&self, origin: Option<&std::path::Path>) -> Result<Config, String> {
+        if let Some(path) = origin {
+            crate::helpers::dotenv::load_dotenv_for_config_yaml_path(path);
+        }
+        let mut value = serde_json::to_value(self)
+            .map_err(|err| format!("Failed to normalize config: {err}"))?;
+        Config::resolve_env_refs_in_json_value(&mut value)
+            .map_err(|err| format!("Invalid environment reference in config: {err}"))?;
+        let mut resolved: Config = serde_json::from_value(value)
+            .map_err(|err| format!("Invalid Manifold configuration: {err}"))?;
+        resolved.active_pipeline = self.active_pipeline.clone();
+        resolved.config_dir = origin
+            .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+            .or_else(|| self.config_dir.clone());
+        Ok(resolved)
+    }
+
+    /// Deterministic YAML for this config (registries are ordered maps).
+    pub fn to_yaml_string(&self) -> Result<String, String> {
+        serde_yaml::to_string(self).map_err(|err| format!("Failed to render config YAML: {err}"))
+    }
+
+    fn read_config_value(path: &std::path::Path) -> Result<Value, String> {
+        let file_path = path.to_string_lossy().to_string();
+        let mut file = File::open(path)
+            .map_err(|err| format!("Config file '{}' could not be opened: {err}", file_path))?;
+        let mut contents = String::new();
+        file.read_to_string(&mut contents)
+            .map_err(|err| format!("Failed to read config file '{}': {}", file_path, err))?;
+
+        let config: serde_value::Value = if file_path.ends_with(".json") {
+            serde_json::from_str(&contents)
+                .map_err(|err| format!("Failed to parse JSON config '{}': {}", file_path, err))?
+        } else if file_path.ends_with(".yml") || file_path.ends_with(".yaml") {
+            serde_yaml::from_str(&contents)
+                .map_err(|err| format!("Failed to parse YAML config '{}': {}", file_path, err))?
+        } else if file_path.ends_with(".toml") {
+            toml::from_str(&contents)
+                .map_err(|err| format!("Failed to parse TOML config '{}': {}", file_path, err))?
+        } else {
+            return Err(format!(
+                "Unsupported config file format '{}'. Supported formats: .json, .yml, .yaml, .toml.",
+                file_path
+            ));
+        };
+
+        let string_val = serde_json::to_string(&config)
+            .map_err(|err| format!("Failed to normalize config '{}': {}", file_path, err))?;
+        serde_json::from_str(&string_val)
+            .map_err(|err| format!("Failed to normalize config '{}': {}", file_path, err))
+    }
+
+    fn merge_env_vars(val: &mut Value, prefix: String) {
+        match val {
+            Value::Object(map) => {
+                for (k, v) in map.iter_mut() {
+                    let env_key = format!("{}_{}", prefix, k).to_uppercase();
+                    Config::merge_env_vars(v, env_key);
+                }
+            }
+            Value::Array(arr) => {
+                for (i, v) in arr.iter_mut().enumerate() {
+                    let env_key = format!("{}_{}", prefix, i).to_uppercase();
+                    Config::merge_env_vars(v, env_key);
+                }
+            }
+            _ => {
+                if let Ok(env_val) = std::env::var(&prefix) {
+                    *val = Value::String(env_val);
+                }
+            }
+        }
+    }
+
+    pub fn merge_config_with_env(mut config: Value) -> Value {
+        Config::merge_env_vars(&mut config, "SKIPPR".to_string());
+        config
+    }
+
+    fn resolve_env_ref(value: &str, path: &str) -> Result<Option<String>, String> {
+        let trimmed = value.trim();
+        if !(trimmed.starts_with("${") && trimmed.ends_with('}')) {
+            return Ok(None);
+        }
+        if trimmed != value {
+            return Err(format!(
+                "environment reference '{}' at {} must be the entire scalar value",
+                value, path
+            ));
+        }
+        if !is_env_ref(trimmed) {
+            return Err(format!(
+                "invalid environment reference '{value}' at {path}; names are {ENV_NAME_GRAMMAR}"
+            ));
+        }
+        let var_name = &trimmed[2..trimmed.len() - 1];
+        let env_value = std::env::var(var_name).map_err(|_| {
+            format!(
+                "mfd.yml references ${{{}}} at {}, but that environment variable is not set",
+                var_name, path
+            )
+        })?;
+        if env_value.trim().is_empty() {
+            return Err(format!(
+                "mfd.yml references ${{{}}} at {}, but that environment variable is empty",
+                var_name, path
+            ));
+        }
+        Ok(Some(env_value))
+    }
+
+    pub fn resolve_env_refs_in_json_value(value: &mut Value) -> Result<(), String> {
+        fn walk(value: &mut Value, path: String) -> Result<(), String> {
+            match value {
+                Value::String(raw) => {
+                    if let Some(resolved) = Config::resolve_env_ref(raw, &path)? {
+                        *raw = resolved;
+                    }
+                }
+                Value::Object(map) => {
+                    for (key, child) in map.iter_mut() {
+                        let child_path = if path.is_empty() {
+                            key.clone()
+                        } else {
+                            format!("{}.{}", path, key)
+                        };
+                        walk(child, child_path)?;
+                    }
+                }
+                Value::Array(items) => {
+                    for (idx, child) in items.iter_mut().enumerate() {
+                        walk(child, format!("{}[{}]", path, idx))?;
+                    }
+                }
+                Value::Null | Value::Bool(_) | Value::Number(_) => {}
+            }
+            Ok(())
+        }
+
+        walk(value, String::new())
+    }
+
+    pub fn parse_registry_ref(reference: &str, registry: Registry) -> Result<String, String> {
+        match reference
+            .strip_prefix(registry.key())
+            .and_then(|rest| rest.strip_prefix('.'))
+        {
+            Some(name) if !name.is_empty() && !name.contains('.') => Ok(name.to_string()),
+            _ => Err(format!(
+                "Invalid registry reference '{}'. Expected '{}.<name>'.",
+                reference,
+                registry.key()
+            )),
+        }
+    }
+
+    fn validate_registry_ref_exists<T>(
+        entries: Option<&BTreeMap<String, T>>,
+        reference: &str,
+        registry: Registry,
+        pipeline_name: &str,
+        field_name: &str,
+    ) -> Result<String, String> {
+        let entry_name = Self::parse_registry_ref(reference, registry).map_err(|err| {
+            format!(
+                "Invalid configuration for pipeline '{}': {} must be a {} reference. {}",
+                pipeline_name,
+                field_name,
+                registry.key(),
+                err
+            )
+        })?;
+
+        if entries.is_some_and(|entries| entries.contains_key(&entry_name)) {
+            Ok(entry_name)
+        } else {
+            Err(format!(
+                "Invalid configuration for pipeline '{}': {} references '{}', but '{}' is not defined.",
+                pipeline_name, field_name, reference, entry_name
+            ))
+        }
+    }
+
+    pub fn validate_pipeline_registry_refs_for(
+        config: &Config,
+        pipeline_name: &str,
+        pipeline: &Pipeline,
+    ) -> Result<(), String> {
+        let data_source_ref = pipeline.data_source.as_ref().ok_or_else(|| {
+            format!(
+                "Invalid configuration for pipeline '{}': data_source is required.",
+                pipeline_name
+            )
+        })?;
+        Self::validate_registry_ref_exists(
+            config.data_sources.as_ref(),
+            data_source_ref,
+            Registry::DataSources,
+            pipeline_name,
+            "data_source",
+        )?;
+
+        if let Some(data_sink_ref) = pipeline.data_sink.as_ref() {
+            Self::validate_registry_ref_exists(
+                config.data_sinks.as_ref(),
+                data_sink_ref,
+                Registry::DataSinks,
+                pipeline_name,
+                "data_sink",
+            )?;
+        }
+
+        if let Some(deadletter_ref) = pipeline.deadletter_sink.as_ref() {
+            Self::validate_registry_ref_exists(
+                config.deadletter_sinks.as_ref(),
+                deadletter_ref,
+                Registry::DeadletterSinks,
+                pipeline_name,
+                "deadletter_sink",
+            )?;
+        }
+
+        Ok(())
+    }
+
+    pub fn get_pipeline_input_plugin_name(&self) -> String {
+        let Some(pipeline) = self.pipelines.get(self.pipeline_key()) else {
+            return Config::getenv("DATA_SOURCE_PLUGIN_NAME", "");
+        };
+        let Some(data_source_ref) = pipeline.data_source.as_ref() else {
+            return Config::getenv("DATA_SOURCE_PLUGIN_NAME", "");
+        };
+        let Ok(entry_name) = Self::parse_registry_ref(data_source_ref, Registry::DataSources)
+        else {
+            return Config::getenv("DATA_SOURCE_PLUGIN_NAME", "");
+        };
+        self.data_sources
+            .as_ref()
+            .and_then(|sources| sources.get(&entry_name))
+            .and_then(|plugin| plugin.plugin_name())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| Config::getenv("DATA_SOURCE_PLUGIN_NAME", ""))
+    }
+
+    pub fn get_pipeline_output_plugin_name(&self) -> String {
+        let Some(pipeline) = self.pipelines.get(self.pipeline_key()) else {
+            return Config::getenv("DATA_OUTPUT_PLUGIN_NAME", "");
+        };
+        let Some(data_sink_ref) = pipeline.data_sink.as_ref() else {
+            return Config::getenv("DATA_OUTPUT_PLUGIN_NAME", "");
+        };
+        let Ok(entry_name) = Self::parse_registry_ref(data_sink_ref, Registry::DataSinks) else {
+            return Config::getenv("DATA_OUTPUT_PLUGIN_NAME", "");
+        };
+        self.data_sinks
+            .as_ref()
+            .and_then(|sinks| sinks.get(&entry_name))
+            .and_then(|entry| entry.config.plugin_name())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| Config::getenv("DATA_OUTPUT_PLUGIN_NAME", ""))
+    }
+
+    pub fn get_pipeline_deadletters_ref(&self) -> Option<String> {
+        let pipeline = self.get_pipeline_config();
+        pipeline.deadletter_sink.clone()
+    }
+
+    fn resolve_deadletter_plugin_config_for(
+        config: &Config,
+        pipeline: &Pipeline,
+    ) -> Result<Option<DataSinkPluginConfig>, String> {
+        let reference = match pipeline.deadletter_sink.as_ref() {
+            Some(reference) => reference,
+            None => return Ok(None),
+        };
+        let deadletter_name = Self::parse_registry_ref(reference, Registry::DeadletterSinks)?;
+
+        match config
+            .deadletter_sinks
+            .as_ref()
+            .and_then(|registry| registry.get(&deadletter_name))
+        {
+            Some(entry) => Self::pinned_output_plugin_config(entry.config.clone()).map(Some),
+            None => Err(format!(
+                "Deadletter sink '{}' was configured but not found in deadletter_sinks.",
+                reference
+            )),
+        }
+    }
+
+    fn deadletter_config_violations_for(config: &Config, pipeline: &Pipeline) -> Vec<String> {
+        let mut violations = Vec::new();
+        if let Some(deadletters_ref) = pipeline.deadletter_sink.as_ref() {
+            if let Err(err) = Self::resolve_deadletter_plugin_config_for(config, pipeline) {
+                violations.push(err);
+            }
+
+            if pipeline.data_sink.as_ref() == Some(deadletters_ref) {
+                violations.push(
+                    "Deadletter sink must not reference the same registry entry as the primary output."
+                        .to_string(),
+                );
+            }
+        }
+        violations
+    }
+
+    pub fn get_pipeline_output_sink_ref(&self) -> String {
+        let pipeline = self.get_pipeline_config();
+        pipeline
+            .data_sink
+            .clone()
+            .unwrap_or_else(|| Registry::DataSinks.reference("__default__"))
+    }
+
+    pub fn get_pipeline_deadletter_plugin_name(&self) -> Result<Option<String>, String> {
+        let config = self.clone();
+        let pipeline = self.get_pipeline_config();
+        match Self::resolve_deadletter_plugin_config_for(&config, &pipeline)? {
+            Some(plugin_config) => Ok(plugin_config.plugin_name()),
+            None => Ok(None),
+        }
+    }
+
+    pub fn get_pipeline_input_plugin_version(&self) -> Result<Option<String>, String> {
+        Ok(self.get_pipeline_input_plugin_config()?.version())
+    }
+
+    pub fn get_pipeline_output_plugin_version(&self) -> Result<Option<String>, String> {
+        Ok(self.get_pipeline_output_plugin_config()?.version())
+    }
+
+    pub fn get_pipeline_deadletter_plugin_version(&self) -> Result<Option<String>, String> {
+        Ok(self
+            .get_pipeline_deadletter_plugin_config()?
+            .and_then(|config| config.version()))
+    }
+
+    pub fn get_mfd_s3_bucket(&self) -> String {
+        self.mfd
+            .as_ref()
+            .and_then(|mfd| mfd.mfd_s3_bucket.as_ref())
+            .filter(|bucket| !bucket.is_empty())
+            .cloned()
+            .unwrap_or_else(|| Config::getenv("SKIPPR_S3_BUCKET", ""))
+    }
+
+    /// Controls where mfd extract/load metadata and stats are persisted.
+    pub fn get_storage_mode(&self) -> ElStorageMode {
+        match self.try_storage_mode() {
+            Ok(mode) => mode,
+            Err(err) => {
+                eprintln!("[mfd] config failed: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    pub fn try_storage_mode(&self) -> Result<ElStorageMode, String> {
+        if let Some(mode) = self.mfd.as_ref().and_then(|s| s.mfd_el_storage_mode) {
+            return Ok(mode);
+        }
+        let v = Config::getenv("MFD_EL_STORAGE_MODE", "s3");
+        if v.is_empty() || v == DEFAULT_CONFIG {
+            return Ok(ElStorageMode::S3);
+        }
+        v.parse::<ElStorageMode>().map_err(|err| err.to_string())
+    }
+
+    /// Raw `WAL_STORAGE` string before parse. Empty means unset (default disk).
+    pub fn wal_storage_raw() -> String {
+        if Config::get_envcache("WAL_STORAGE") != "" {
+            return Config::get_envcache("WAL_STORAGE");
+        }
+        let val = Config::getenv("WAL_STORAGE", "disk");
+        Config::set_evncache("WAL_STORAGE", &val);
+        val
+    }
+
+    pub fn parse_wal_storage(
+    ) -> Result<crate::helpers::wal_storage::WalStorage, crate::helpers::wal_storage::ConfigError>
+    {
+        Config::wal_storage_raw().parse()
+    }
+
+    /// Parsed WAL backend. Unknown values exit at startup.
+    pub fn get_wal_storage(&self) -> crate::helpers::wal_storage::WalStorage {
+        match Self::parse_wal_storage() {
+            Ok(storage) => storage,
+            Err(err) => {
+                eprintln!("[mfd] config failed: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    pub fn set_wal_storage(value: &str) {
+        Config::setenv("WAL_STORAGE", value);
+        Config::set_evncache("WAL_STORAGE", value);
+    }
+
+    /// `Some` when `mfd.store.type` or `SKIPPR_STORE_TYPE` is set.
+    pub fn configured_mfd_store(
+        &self,
+    ) -> Result<Option<ManifoldStoreKind>, crate::helpers::wal_storage::ConfigError> {
+        if let Some(store) = self
+            .mfd
+            .as_ref()
+            .and_then(|mfd| mfd.store.as_ref())
+        {
+            return Ok(Some(store.kind));
+        }
+        let from_env = std::env::var("SKIPPR_STORE_TYPE").unwrap_or_default();
+        if !from_env.is_empty() {
+            return from_env.parse().map(Some);
+        }
+        Ok(None)
+    }
+
+    /// S3 bucket for WAL segments. Prefer mfd.wal_s3_bucket, then env, then datalake bucket.
+    pub fn get_wal_s3_bucket(&self) -> String {
+        if let Some(bucket) = self
+            .mfd
+            .as_ref()
+            .and_then(|mfd| mfd.wal_s3_bucket.as_ref())
+            .filter(|bucket| !bucket.is_empty())
+        {
+            return bucket.clone();
+        }
+        let from_env = Config::getenv("SKIPPR_WAL_S3_BUCKET", "");
+        if !from_env.is_empty() {
+            return from_env;
+        }
+        self.get_mfd_s3_bucket()
+    }
+
+    pub fn set_wal_s3_bucket(value: &str) {
+        Config::setenv("SKIPPR_WAL_S3_BUCKET", value);
+        Config::set_evncache("SKIPPR_WAL_S3_BUCKET", value);
+    }
+
+    pub fn set_mfd_store_type(value: &str) {
+        Config::setenv("SKIPPR_STORE_TYPE", value);
+        Config::set_evncache("SKIPPR_STORE_TYPE", value);
+    }
+
+    // WAL prefix (default derived: {tenant}/{workspace}/{pipeline}/segments)
+    pub fn get_wal_s3_prefix(&self) -> String {
+        let default_prefix = format!(
+            "{}/{}/{}/segments",
+            self.get_tenant(),
+            self.get_workspace_name(),
+            self.get_pipeline_name()
+        );
+        default_prefix
+    }
+
+    fn default_wal_bytes_per_file(&self) -> u64 {
+        const MIN_WAL_BYTES_PER_FILE: u64 = 4 * 1024 * 1024;
+        const MAX_WAL_BYTES_PER_FILE: u64 = 64 * 1024 * 1024;
+        self.get_pipeline_buffer_threshold_bytes()
+            .clamp(MIN_WAL_BYTES_PER_FILE, MAX_WAL_BYTES_PER_FILE)
+    }
+
+    // Coalescing controls for WAL. By default the WAL segment target follows the
+    // pipeline buffer target so source batch, WAL, and compaction sizes do not drift.
+    pub fn get_wal_bytes_per_file(&self) -> u64 {
+        let default = Self::default_wal_bytes_per_file(self);
+        let val = Config::getenv("WAL_BYTES_PER_FILE", "");
+        if val.is_empty() {
+            return default;
+        }
+        val.parse::<u64>().unwrap_or_else(|_| {
+            warn!(
+                "Invalid 'WAL_BYTES_PER_FILE' value '{}'. Falling back to default {}.",
+                val, default
+            );
+            default
+        })
+    }
+
+    pub fn get_wal_max_delay_seconds(&self) -> u64 {
+        if Config::get_envcache("WAL_MAX_DELAY_SECONDS") != "" {
+            return Self::parse_cached_u64(self, "WAL_MAX_DELAY_SECONDS", 60);
+        } else {
+            let val = Config::getenv("WAL_MAX_DELAY_SECONDS", "60");
+            Config::set_evncache("WAL_MAX_DELAY_SECONDS", &val);
+            val.parse::<u64>().unwrap_or_else(|_| {
+                warn!(
+                    "Invalid 'WAL_MAX_DELAY_SECONDS' value '{}'. Falling back to default 60.",
+                    val
+                );
+                60
+            })
+        }
+    }
+
+    pub fn wal_rotation_thresholds(&self) -> (u64, u64) {
+        (
+            self.get_wal_bytes_per_file(),
+            self.get_wal_max_delay_seconds(),
+        )
+    }
+
+    pub fn get_pipelines(&self) -> Vec<String> {
+        let config = self.clone();
+
+        let mut pipelines = vec![];
+
+        for (key, _value) in config.pipelines.iter() {
+            pipelines.push(key.clone());
+        }
+
+        pipelines
+    }
+
+    pub fn get_pipeline_config(&self) -> Pipeline {
+        self.pipelines
+            .get(self.pipeline_key())
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn get_transform_config(&self) -> Transform {
+        self.get_pipeline_config().transform.unwrap_or_default()
+    }
+
+    pub fn get_transform_inject_fields(&self) -> BTreeMap<String, Value> {
+        self.get_transform_config()
+            .inject_fields
+            .unwrap_or_default()
+    }
+
+    pub fn pipeline_type(&self) -> Result<crate::pipeline_type::PipelineType, String> {
+        let pipeline = self.get_pipeline_config();
+        crate::pipeline_type::resolve_pipeline_type(pipeline.r#type, pipeline.cdc.is_some())
+    }
+
+    /// Log/metrics label for `pipelines.*.type`. Never reads `PIPELINE_TYPE`.
+    pub fn pipeline_type_log_label(&self) -> &'static str {
+        self.pipeline_type()
+            .map(crate::pipeline_type::PipelineType::as_str)
+            .unwrap_or("")
+    }
+
+    fn copy_pipeline_violations(pipeline: &Pipeline) -> Option<String> {
+        let Some(transform) = pipeline.transform.as_ref() else {
+            return None;
+        };
+        if transform.flatten_events == Some(true) {
+            return Some("type: copy cannot set transform.flatten_events".into());
+        }
+        if transform
+            .inject_fields
+            .as_ref()
+            .is_some_and(|fields| !fields.is_empty())
+        {
+            return Some("type: copy cannot set transform.inject_fields".into());
+        }
+        if transform
+            .batch_order_fields
+            .as_ref()
+            .is_some_and(|fields| !fields.trim().is_empty())
+        {
+            return Some("type: copy cannot set transform.batch_order_fields".into());
+        }
+        if transform
+            .compute
+            .as_ref()
+            .is_some_and(|items| items.iter().any(|item| !item.is_py()))
+        {
+            return Some(
+                "type: copy cannot set transform.compute sql or sdl; only type: py (path + handler) is allowed"
+                    .into(),
+            );
+        }
+        None
+    }
+
+    fn pipeline_output_plugin_name_for(config: &Config, pipeline: &Pipeline) -> Option<String> {
+        let data_sink_ref = pipeline.data_sink.as_ref()?;
+        let entry_name = Self::parse_registry_ref(data_sink_ref, Registry::DataSinks).ok()?;
+        config
+            .data_sinks
+            .as_ref()?
+            .get(&entry_name)?
+            .config
+            .plugin_name()
+            .filter(|name| !name.is_empty())
+    }
+
+    fn table_ops_violations(
+        config: &Config,
+        pipeline_name: &str,
+        pipeline: &Pipeline,
+    ) -> Vec<String> {
+        let Some(plugin) = Self::pipeline_output_plugin_name_for(config, pipeline) else {
+            return Vec::new();
+        };
+        let Some(kind) = crate::connect::DataSink::parse(&plugin) else {
+            return Vec::new();
+        };
+        if !kind.is_table() {
+            return Vec::new();
+        }
+        let _ = (config, pipeline, pipeline_name);
+        Vec::new()
+    }
+
+    fn transform_shape_violations(pipeline_name: &str, transform: &Transform) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Some(delay) = transform.watermark_delay.as_deref() {
+            if let Err(err) = crate::compute::parse_watermark_delay(delay) {
+                out.push(format!("pipeline '{pipeline_name}' {err}"));
+            }
+        }
+        out
+    }
+
+    pub fn get_stats_config(&self) -> Stats {
+        self.get_pipeline_config().stats.unwrap_or_default()
+    }
+
+    pub fn get_transform_batch_partition_fields(&self) -> String {
+        Self::yaml_or_env(
+            self.get_transform_config().batch_partition_fields.as_ref(),
+            "TRANSFORM_BATCH_PARTITION_FIELDS",
+            DEFAULT_CONFIG,
+        )
+    }
+
+    pub fn get_transform_batch_order_fields(&self) -> String {
+        Self::yaml_or_env(
+            self.get_transform_config().batch_order_fields.as_ref(),
+            "TRANSFORM_BATCH_ORDER_FIELDS",
+            DEFAULT_CONFIG,
+        )
+    }
+
+    pub fn get_partition_allowed_values(&self) -> String {
+        Self::yaml_or_env(
+            self.get_transform_config()
+                .partition_allowed_values
+                .as_ref(),
+            "TRANSFORM_PARTITION_ALLOWED_VALUES",
+            DEFAULT_CONFIG,
+        )
+    }
+
+    pub fn get_transform_namespace_fields(&self) -> String {
+        Self::yaml_or_env(
+            self.get_transform_config().namespace_fields.as_ref(),
+            "TRANSFORM_NAMESPACE_FIELDS",
+            DEFAULT_CONFIG,
+        )
+    }
+
+    pub fn get_transform_flatten_events(&self) -> bool {
+        Self::yaml_bool_or_env(
+            self.get_transform_config().flatten_events,
+            "TRANSFORM_FLATTEN_EVENTS",
+            "false",
+        )
+    }
+
+    pub fn get_transform_identity_date_columns(&self) -> bool {
+        Self::yaml_bool_or_env(
+            self.get_transform_config().identity_date_columns,
+            "TRANSFORM_IDENTITY_DATE_COLUMNS",
+            "false",
+        )
+    }
+
+    pub fn get_transform_record_field_path(&self) -> String {
+        Self::yaml_or_env(
+            self.get_transform_config().record_field_path.as_ref(),
+            "TRANSFORM_RECORD_FIELD_PATH",
+            DEFAULT_CONFIG,
+        )
+    }
+
+    pub fn get_transform_batch_time_fields(&self) -> String {
+        self.get_transform_event_time()
+    }
+
+    pub fn get_transform_event_time(&self) -> String {
+        Self::yaml_or_env(
+            self.get_transform_config().event_time.as_ref(),
+            "TRANSFORM_BATCH_TIME_FIELDS",
+            DEFAULT_CONFIG,
+        )
+    }
+
+    pub fn get_transform_compute(&self) -> Vec<ComputeItem> {
+        self.get_transform_config().compute.unwrap_or_default()
+    }
+
+    pub fn transform_compute_configured(&self) -> bool {
+        !self.get_transform_compute().is_empty()
+    }
+
+    /// Lowercase granularity name, or empty when unset. YAML is typed; the
+    /// `TRANSFORM_BATCH_TIME_UNIT` fallback is validated in dependency checks.
+    pub fn get_transform_batch_time_unit(&self) -> String {
+        match self.get_transform_config().batch_time_unit {
+            Some(unit) => unit.as_str().to_string(),
+            None => {
+                let raw = Self::yaml_or_env(None, "TRANSFORM_BATCH_TIME_UNIT", DEFAULT_CONFIG);
+                BatchTimeUnit::parse(&raw).map_or(raw, |unit| unit.as_str().to_string())
+            }
+        }
+    }
+
+    fn normalize_optional_config_value(value: String) -> String {
+        let trimmed = value.trim();
+        if trimmed.is_empty() || trimmed == DEFAULT_CONFIG {
+            String::new()
+        } else {
+            trimmed.to_string()
+        }
+    }
+
+    fn validate_env_u64(&self, name: &str, violations: &mut Vec<String>) {
+        let value = Config::getenv(name, "");
+        if value.trim().is_empty() {
+            return;
+        }
+        if value.parse::<u64>().is_err() {
+            violations.push(format!(
+                "Invalid '{}' value '{}'. Expected an unsigned integer.",
+                name, value
+            ));
+        }
+    }
+
+    fn validate_env_u8(&self, name: &str, violations: &mut Vec<String>) {
+        let value = Config::getenv(name, "");
+        if value.trim().is_empty() {
+            return;
+        }
+        if value.parse::<u8>().is_err() {
+            violations.push(format!(
+                "Invalid '{}' value '{}'. Expected an integer between 0 and 255.",
+                name, value
+            ));
+        }
+    }
+
+    fn parse_cached_u64(&self, name: &str, default: u64) -> u64 {
+        let cached = Config::get_envcache(name);
+        if cached == DEFAULT_CONFIG {
+            return default;
+        }
+        cached.parse::<u64>().unwrap_or_else(|_| {
+            warn!(
+                "Invalid '{}' value '{}'. Falling back to default {}.",
+                name, cached, default
+            );
+            default
+        })
+    }
+
+    fn mfd_lake_from_entry(
+        entry: &crate::helpers::plugin_config::PluginConfigEntry,
+    ) -> Result<Option<mfd_iceberg_catalog::ManifoldLakeConfig>, String> {
+        if crate::connect::DataSink::parse(&entry.plugin_name)
+            != Some(crate::connect::DataSink::ManifoldLake)
+        {
+            return Ok(None);
+        }
+        entry.deserialize().map(Some)
+    }
+
+    /// Checks that span every sink, not one pipeline: no two sinks share a
+    /// ManifoldLake or Duckdb namespace.
+    fn whole_config_findings(&self) -> Vec<ConfigFinding> {
+        let mut findings = self.mfd_lake_namespace_findings();
+        findings.extend(self.duckdb_namespace_findings());
+        findings
+    }
+
+    pub fn whole_config_violations(&self) -> Vec<String> {
+        self.whole_config_findings()
+            .into_iter()
+            .map(ConfigFinding::message)
+            .collect()
+    }
+
+    pub fn check_whole_config(&self, check: WholeConfigCheck) -> Result<(), String> {
+        let refused: Vec<String> = self
+            .whole_config_findings()
+            .into_iter()
+            .filter_map(|finding| match (check, finding) {
+                (_, ConfigFinding::Conflict(message))
+                | (WholeConfigCheck::Run, ConfigFinding::Undecodable(message)) => Some(message),
+                (WholeConfigCheck::Write, ConfigFinding::Undecodable(_)) => None,
+            })
+            .collect();
+        if refused.is_empty() {
+            Ok(())
+        } else {
+            Err(refused.join("\n"))
+        }
+    }
+
+    fn mfd_lake_namespace_findings(&self) -> Vec<ConfigFinding> {
+        use std::collections::HashMap;
+        let mut seen: HashMap<(String, String), String> = HashMap::new();
+        let mut out = Vec::new();
+        let mut consider =
+            |kind: &str, name: &str, entry: &crate::helpers::plugin_config::PluginConfigEntry| {
+                match Self::mfd_lake_from_entry(entry) {
+                    Ok(Some(cfg)) => {
+                        let key = (cfg.catalog_table.clone(), cfg.table_namespace.clone());
+                        if let Some(first) = seen.get(&key) {
+                            out.push(ConfigFinding::Conflict(format!(
+                        "ManifoldLake {kind} '{name}' reuses catalog_table '{}' table_namespace '{}' already used by {first}",
+                        cfg.catalog_table, cfg.table_namespace
+                    )));
+                        } else {
+                            seen.insert(key, format!("{kind} '{name}'"));
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(err) => out.push(ConfigFinding::Undecodable(format!(
+                        "ManifoldLake {kind} '{name}': {err}"
+                    ))),
+                }
+            };
+        if let Some(sinks) = &self.data_sinks {
+            for (name, entry) in sinks {
+                consider("data_sink", name, &entry.config);
+            }
+        }
+        if let Some(sinks) = &self.deadletter_sinks {
+            for (name, entry) in sinks {
+                consider("deadletter_sink", name, &entry.config);
+            }
+        }
+        out
+    }
+
+    fn duckdb_from_entry(
+        entry: &crate::helpers::plugin_config::PluginConfigEntry,
+    ) -> Result<Option<DuckdbPairing>, String> {
+        if crate::connect::DataSink::parse(&entry.plugin_name)
+            != Some(crate::connect::DataSink::Duckdb)
+        {
+            return Ok(None);
+        }
+        let cfg: DuckdbPairing = entry.deserialize()?;
+        cfg.validate()?;
+        Ok(Some(cfg))
+    }
+
+    fn duckdb_namespace_findings(&self) -> Vec<ConfigFinding> {
+        use std::collections::HashMap;
+        let mut seen: HashMap<(String, String), String> = HashMap::new();
+        let mut out = Vec::new();
+        let mut consider =
+            |kind: &str, name: &str, entry: &crate::helpers::plugin_config::PluginConfigEntry| {
+                match Self::duckdb_from_entry(entry) {
+                    Ok(Some(cfg)) => {
+                        let key = (cfg.warehouse_key(), cfg.table_namespace.clone());
+                        if let Some(first) = seen.get(&key) {
+                            out.push(ConfigFinding::Conflict(format!(
+                        "Duckdb {kind} '{name}' reuses warehouse '{}' table_namespace '{}' already used by {first}",
+                        cfg.warehouse_key(), cfg.table_namespace
+                    )));
+                        } else {
+                            seen.insert(key, format!("{kind} '{name}'"));
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(err) => out.push(ConfigFinding::Undecodable(format!(
+                        "Duckdb {kind} '{name}': {err}"
+                    ))),
+                }
+            };
+        if let Some(sinks) = &self.data_sinks {
+            for (name, entry) in sinks {
+                consider("data_sink", name, &entry.config);
+            }
+        }
+        if let Some(sinks) = &self.deadletter_sinks {
+            for (name, entry) in sinks {
+                consider("deadletter_sink", name, &entry.config);
+            }
+        }
+        out
+    }
+
+    pub fn get_config_dependency_violations(&self) -> Vec<String> {
+        let mut violations = self.pipeline_dependency_violations();
+        violations.extend(self.whole_config_violations());
+        violations
+    }
+
+    pub(crate) fn pipeline_dependency_violations(&self) -> Vec<String> {
+        let mut violations: Vec<String> = Vec::new();
+
+        let batch_time_unit =
+            Self::normalize_optional_config_value(self.get_transform_batch_time_unit());
+        let batch_time_fields =
+            Self::normalize_optional_config_value(self.get_transform_batch_time_fields());
+        let batch_partition_fields =
+            Self::normalize_optional_config_value(self.get_transform_batch_partition_fields());
+        let partition_allowed_values =
+            Self::normalize_optional_config_value(self.get_partition_allowed_values());
+
+        if !batch_time_unit.is_empty() {
+            if let Err(err) = BatchTimeUnit::try_from(batch_time_unit.clone()) {
+                violations.push(format!("TRANSFORM_BATCH_TIME_UNIT: {err}"));
+            }
+
+            if batch_time_fields.is_empty() {
+                violations.push(
+                    "Config dependency missing: 'TRANSFORM_BATCH_TIME_FIELDS' is required when 'TRANSFORM_BATCH_TIME_UNIT' is set."
+                        .to_string(),
+                );
+            }
+        }
+
+        if self.get_transform_identity_date_columns() {
+            if batch_time_unit.is_empty() {
+                violations.push(
+                    "Config dependency missing: 'TRANSFORM_BATCH_TIME_UNIT' is required when 'TRANSFORM_IDENTITY_DATE_COLUMNS' is set."
+                        .to_string(),
+                );
+            }
+            if batch_time_fields.is_empty() {
+                violations.push(
+                    "Config dependency missing: 'TRANSFORM_BATCH_TIME_FIELDS' is required when 'TRANSFORM_IDENTITY_DATE_COLUMNS' is set."
+                        .to_string(),
+                );
+            }
+        }
+
+        if let Err(err) = self.try_storage_mode() {
+            violations.push(err);
+        }
+        if let Err(err) = Self::parse_wal_storage() {
+            violations.push(err.to_string());
+        }
+        if let Err(err) = self.configured_mfd_store() {
+            violations.push(err.to_string());
+        }
+        if let Err(err) = self.check_pipeline_not_reserved(&self.get_pipeline_name()) {
+            violations.push(err.to_string());
+        }
+
+        for removed in ["SKIPPR_OFFSET_STORE", "SKIPPR_OFFSET_DYNAMODB_TABLE"] {
+            if !std::env::var(removed).unwrap_or_default().is_empty() {
+                violations.push(format!(
+                    "{removed} was removed; set SKIPPR_STORE_TYPE (or mfd.store) instead."
+                ));
+            }
+        }
+
+        if !partition_allowed_values.is_empty() && batch_partition_fields.is_empty() {
+            violations.push(
+                "Config dependency missing: 'TRANSFORM_BATCH_PARTITION_FIELDS' is required when 'TRANSFORM_PARTITION_ALLOWED_VALUES' is set."
+                    .to_string(),
+            );
+        }
+
+        let config = self.clone();
+        let pipeline = self.get_pipeline_config();
+        violations.extend(Self::deadletter_config_violations_for(&config, &pipeline));
+        let pipeline_name = self.get_pipeline_name();
+        if config.pipelines.contains_key(&pipeline_name) {
+            if let Err(err) =
+                Self::validate_pipeline_registry_refs_for(&config, &pipeline_name, &pipeline)
+            {
+                violations.push(err);
+            }
+        }
+
+        if let Some(active) = self.active_pipeline.as_ref() {
+            if let Some((name, named_pipeline)) = self.pipelines.get_key_value(active) {
+                if let Some(transform) = named_pipeline.transform.as_ref() {
+                    violations.extend(Self::transform_shape_violations(name, transform));
+                }
+                violations.extend(Self::table_ops_violations(self, name, named_pipeline));
+                if let Ok(crate::pipeline_type::PipelineType::Copy) =
+                    crate::pipeline_type::resolve_pipeline_type(
+                        named_pipeline.r#type,
+                        named_pipeline.cdc.is_some(),
+                    )
+                {
+                    if let Some(err) = Self::copy_pipeline_violations(named_pipeline) {
+                        violations.push(format!("pipeline '{name}' {err}"));
+                    }
+                }
+            }
+        }
+        if config.pipelines.contains_key(&pipeline_name) {
+            match self.pipeline_type() {
+                Ok(pipeline_type) => {
+                    let source_format = match self.get_pipeline_input_plugin_config() {
+                        Ok(entry) => Some(entry.input_format()),
+                        Err(err) => {
+                            violations.push(err);
+                            None
+                        }
+                    };
+                    if self.get_pipeline_config().data_sink.is_some() {
+                        match self.get_pipeline_output_plugin_config() {
+                            Ok(entry) => {
+                                if let Err(err) =
+                                    entry.resolved_output_format(pipeline_type, source_format)
+                                {
+                                    violations.push(err);
+                                }
+                            }
+                            Err(err) => violations.push(err),
+                        }
+                    }
+                    if let Ok(Some(entry)) = self.get_pipeline_deadletter_plugin_config() {
+                        if let Err(err) = entry.resolved_output_format(
+                            crate::pipeline_type::PipelineType::deadletter_format_mode(),
+                            source_format,
+                        ) {
+                            violations.push(err);
+                        }
+                    }
+                }
+                Err(err) => violations.push(err),
+            }
+        }
+
+        Self::validate_env_u64(self, "SYNC_FREQUENCY", &mut violations);
+        Self::validate_env_u64(self, "BUFFER_THRESHOLD_BYTES", &mut violations);
+        Self::validate_env_u64(self, "BUFFER_THRESHOLD_SECONDS", &mut violations);
+        Self::validate_env_u64(self, "WAL_BYTES_PER_FILE", &mut violations);
+        Self::validate_env_u64(self, "WAL_MAX_DELAY_SECONDS", &mut violations);
+        Self::validate_env_u64(self, "STATS_FLUSH_SECONDS", &mut violations);
+        Self::validate_env_u8(self, "STATS_HLL_PRECISION", &mut violations);
+
+        if self.get_transform_compute().iter().any(ComputeItem::is_py) {
+            if let Err(err) = crate::compute::py_loads(self) {
+                violations.push(err);
+            }
+        }
+
+        violations
+    }
+
+    pub fn config_dependencies_valid(&self) -> bool {
+        self.get_config_dependency_violations().is_empty()
+    }
+
+    pub fn assert_config_dependencies_valid(&self) {
+        let violations = self.get_config_dependency_violations();
+        if violations.is_empty() {
+            return;
+        }
+
+        for violation in violations {
+            error!("{}", violation);
+        }
+        std::process::exit(1);
+    }
+
+    pub fn get_time_partition_prefix(&self) -> Option<String> {
+        let v = Self::yaml_or_env(
+            self.get_transform_config().time_partition_prefix.as_ref(),
+            "TRANSFORM_TIME_PARTITION_PREFIX",
+            DEFAULT_CONFIG,
+        );
+        if v.is_empty() {
+            None
+        } else {
+            Some(v)
+        }
+    }
+
+    pub fn get_sync_frequency(&self) -> u64 {
+        Self::yaml_u64_or_env(
+            self.get_pipeline_config().sync_frequency_seconds.as_ref(),
+            "SYNC_FREQUENCY",
+            900,
+        )
+    }
+
+    pub fn get_pipeline_chaos_mode(&self) -> bool {
+        Self::yaml_bool_or_env(
+            self.get_pipeline_config().chaos_mode,
+            "SKIPPR_CHAOS_MODE",
+            "no",
+        )
+    }
+
+    pub fn perf_profile_enabled(&self) -> bool {
+        if crate::helpers::logging::cli_log_is_perf() {
+            return true;
+        }
+        Self::yaml_bool_or_env(
+            self.mfd.as_ref().and_then(|mfd| mfd.perf_profile),
+            "SKIPPR_PERF_PROFILE",
+            "no",
+        )
+    }
+
+    pub fn telemetry_enabled(&self) -> bool {
+        Self::yaml_bool_or_env(
+            self.mfd.as_ref().and_then(|mfd| mfd.telemetry),
+            "SKIPPR_TELEMETRY",
+            "yes",
+        )
+    }
+
+    pub fn get_pipeline_data_dir(&self) -> String {
+        if let Some(pipeline) = self.pipelines.get(self.pipeline_key()) {
+            if let Some(dir) = pipeline.data_dir.as_ref().filter(|d| !d.is_empty()) {
+                return dir.clone();
+            }
+        }
+        Config::getenv("DATA_DIR", "./data")
+    }
+
+    pub fn get_pipeline_env(&self) -> String {
+        let v = Self::yaml_or_env(
+            self.get_pipeline_config().env.as_ref(),
+            "SKIPPR_ENV",
+            "prod",
+        );
+        if v.is_empty() {
+            "prod".to_string()
+        } else {
+            v
+        }
+    }
+
+    pub fn get_auto_approve(&self) -> bool {
+        Self::yaml_bool_or_env(
+            self.get_pipeline_config().auto_approve,
+            "SCHEMA_AUTO_APPROVE",
+            "true",
+        )
+    }
+
+    pub fn get_envcache(name: &str) -> String {
+        match ENV_CACHE.read().get(name) {
+            Some(val) => val.clone(),
+            None => {
+                // println!("Missed cache: {}", name);
+                "".to_string()
+            }
+        }
+    }
+
+    pub fn set_evncache(name: &str, value: &str) {
+        let cache = ENV_CACHE.write();
+        cache.insert(name.to_string(), value.to_string());
+    }
+
+    pub fn reset_envcache() {
+        let cache = ENV_CACHE.write();
+        cache.clear();
+    }
+
+    pub fn get_pipeline_buffer_threshold_bytes(&self) -> u64 {
+        Self::yaml_u64_or_env(
+            self.get_pipeline_config().buffer_threshold_bytes.as_ref(),
+            "BUFFER_THRESHOLD_BYTES",
+            10_485_760,
+        )
+    }
+
+    pub fn get_pipeline_buffer_threshold_seconds(&self) -> u64 {
+        Self::yaml_u64_or_env(
+            self.get_pipeline_config().buffer_threshold_seconds.as_ref(),
+            "BUFFER_THRESHOLD_SECONDS",
+            60,
+        )
+    }
+
+    pub fn get_pipeline_input_plugin_config(&self) -> Result<DataSourcePluginConfig, String> {
+        if let Ok(raw_config_json) = std::env::var("SKIPPR_RUNTIME_INPUT_CONFIG_JSON") {
+            let plugin_name = std::env::var("SKIPPR_RUNTIME_INPUT_PLUGIN_NAME")
+                .unwrap_or_else(|_| self.get_pipeline_input_plugin_name());
+            let config = serde_json::from_str(&raw_config_json).map_err(|err| {
+                format!("Invalid SKIPPR_RUNTIME_INPUT_CONFIG_JSON override: {}", err)
+            })?;
+            return Self::pinned_input_plugin_config(PluginConfigEntry {
+                plugin_name,
+                config,
+            });
+        }
+
+        let pipeline_config = self.get_pipeline_config();
+        let config = self.clone();
+        let pipeline_name = self.get_pipeline_name();
+        let input_name = match pipeline_config.data_source.as_ref() {
+            Some(input) => Self::parse_registry_ref(input, Registry::DataSources).map_err(|err| {
+                format!(
+                    "Invalid configuration for pipeline '{}': data_source must reference data_sources.<name>. {}",
+                    pipeline_name, err
+                )
+            })?,
+            None => {
+                return Err(format!(
+                    "Invalid configuration for pipeline '{}': data_source is required.",
+                    pipeline_name
+                ));
+            }
+        };
+
+        let entry = config
+            .data_sources
+            .as_ref()
+            .and_then(|registry| registry.get(&input_name))
+            .cloned()
+            .ok_or_else(|| {
+                format!(
+                    "Invalid configuration for pipeline '{}': data_source references 'data_sources.{}', but '{}' is not defined in data_sources.",
+                    pipeline_name, input_name, input_name
+                )
+            })?;
+        Self::pinned_input_plugin_config(entry)
+    }
+
+    fn pinned_input_plugin_config(
+        entry: DataSourcePluginConfig,
+    ) -> Result<DataSourcePluginConfig, String> {
+        crate::serdes::input_format::InputFormat::reject_unpinned_yaml(
+            &entry.plugin_name,
+            &entry.config,
+        )?;
+        crate::serdes::stream_mode::StreamConsumerMode::reject_unpinned_yaml(
+            &entry.plugin_name,
+            &entry.config,
+        )?;
+        Ok(entry)
+    }
+
+    pub fn get_pipeline_output_plugin_config(&self) -> Result<DataSinkPluginConfig, String> {
+        let pipeline_config = self.get_pipeline_config();
+        let config = self.clone();
+        let pipeline_name = self.get_pipeline_name();
+        let output_name = match pipeline_config.data_sink.as_ref() {
+            Some(output) => Self::parse_registry_ref(output, Registry::DataSinks).map_err(|err| {
+                format!(
+                    "Invalid configuration for pipeline '{}': data_sink must reference data_sinks.<name>. {}",
+                    pipeline_name, err
+                )
+            })?,
+            None => {
+                return Err(format!(
+                    "Invalid configuration for pipeline '{}': data_sink is required.",
+                    pipeline_name
+                ));
+            }
+        };
+
+        let entry = config
+            .data_sinks
+            .as_ref()
+            .and_then(|registry| registry.get(&output_name))
+            .ok_or_else(|| {
+                format!(
+                    "Invalid configuration for pipeline '{}': data_sink references 'data_sinks.{}', but '{}' is not defined in data_sinks.",
+                    pipeline_name, output_name, output_name
+                )
+            })?;
+
+        Self::pinned_output_plugin_config(entry.config.clone())
+    }
+
+    fn pinned_output_plugin_config(
+        entry: DataSinkPluginConfig,
+    ) -> Result<DataSinkPluginConfig, String> {
+        crate::serdes::kafka_format::KafkaSinkFormat::reject_unpinned_yaml(
+            &entry.plugin_name,
+            &entry.config,
+        )?;
+        Ok(entry)
+    }
+
+    pub fn get_pipeline_deadletter_plugin_config(
+        &self,
+    ) -> Result<Option<DataSinkPluginConfig>, String> {
+        let config = self.clone();
+        let pipeline = self.get_pipeline_config();
+        Self::resolve_deadletter_plugin_config_for(&config, &pipeline)
+    }
+
+    pub fn deserialize_pipeline_input_plugin_config<T: DeserializeOwned>(
+        &self,
+    ) -> Result<T, String> {
+        self.get_pipeline_input_plugin_config()?.deserialize()
+    }
+
+    pub fn deserialize_pipeline_output_plugin_config<T: DeserializeOwned>(
+        &self,
+    ) -> Result<T, String> {
+        self.get_pipeline_output_plugin_config()?.deserialize()
+    }
+
+    pub fn deserialize_pipeline_deadletter_plugin_config<T: DeserializeOwned>(
+        &self,
+    ) -> Result<Option<T>, String> {
+        self.get_pipeline_deadletter_plugin_config()?
+            .map(|config| config.deserialize())
+            .transpose()
+    }
+
+    pub fn setenv(name: &str, value: &str) {
+        std::env::set_var(name, value);
+        let cache = ENV_CACHE.write();
+        cache.insert(name.to_string(), value.to_string());
+    }
+
+    pub fn ingest_threads_or(default: usize) -> usize {
+        Self::getenv("INGEST_THREADS", "")
+            .parse::<usize>()
+            .ok()
+            .filter(|value| *value > 0)
+            .unwrap_or(default)
+    }
+
+    pub fn getenv(name: &str, default: &str) -> String {
+        match std::env::var(name.to_uppercase()) {
+            Ok(val) if !val.is_empty() => {
+                let cache = ENV_CACHE.write();
+                cache.insert(name.to_string(), val.clone());
+                val
+            }
+            _ => {
+                let cached = Self::get_envcache(name);
+                if !cached.is_empty() {
+                    cached
+                } else {
+                    default.to_string()
+                }
+            }
+        }
+    }
+
+    fn yaml_or_env(yaml: Option<&String>, env: &str, default: &str) -> String {
+        if let Some(v) = yaml
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty() && *s != DEFAULT_CONFIG)
+        {
+            return v.to_string();
+        }
+        let v = Config::getenv(env, default);
+        if v == DEFAULT_CONFIG {
+            String::new()
+        } else {
+            v
+        }
+    }
+
+    fn yaml_u64_or_env(yaml: Option<&u64>, env: &str, default: u64) -> u64 {
+        if let Some(v) = yaml {
+            return *v;
+        }
+        Config::getenv(env, &default.to_string())
+            .parse::<u64>()
+            .unwrap_or(default)
+    }
+
+    fn yaml_bool_or_env(yaml: Option<bool>, env: &str, default: &str) -> bool {
+        match yaml {
+            Some(value) => value,
+            None => Config::truth_value(&Self::yaml_or_env(None, env, default)),
+        }
+    }
+
+    pub fn list_dir_contents<P: AsRef<Path>>(path: P) -> std::io::Result<()> {
+        if path.as_ref().is_dir() {
+            for entry_result in fs::read_dir(path)? {
+                let entry = entry_result?;
+                let path = entry.path();
+                if path.is_dir() {
+                    debug!("Directory: {}", path.display());
+                    if let Err(err) = Config::list_dir_contents(path.clone()) {
+                        warn!("Couldn't list dir {}: {}", path.display(), err);
+                    }
+                } else {
+                    debug!("File: {}", path.display());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn get_data_dir(&self) -> String {
+        match self.try_data_dir() {
+            Ok(data_dir) => data_dir,
+            Err(err) => {
+                eprintln!("[mfd] config failed: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    pub fn mfd_store_dir(&self) -> String {
+        format!("{}/manifold-store", self.get_data_dir())
+    }
+
+    /// The pipeline's data directory, created if missing.
+    pub fn try_data_dir(&self) -> Result<String, String> {
+        let mut data_dir = self.get_pipeline_data_dir();
+        if data_dir.ends_with('/') {
+            data_dir.pop();
+        }
+
+        if !Config::truth_value(&Config::getenv("SKIPPR_PIPELINE_DATA_ROOT", "false")) {
+            let pipeline_name = self.get_full_namespace_name();
+            data_dir = format!("{}/{}", data_dir, pipeline_name);
+        }
+        fs::create_dir_all(&data_dir)
+            .map_err(|err| format!("failed to create data directory '{data_dir}': {err}"))?;
+        Ok(data_dir)
+    }
+
+    /// Env-var flag value via [`parse_flag`]; anything that is not a flag is false.
+    pub fn truth_value(condition: &str) -> bool {
+        parse_flag(condition).unwrap_or(false)
+    }
+
+    pub fn get_pipeline_name(&self) -> String {
+        self.pipeline_key().to_string()
+    }
+
+    pub fn get_workspace_name(&self) -> String {
+        self.mfd
+            .as_ref()
+            .and_then(|mfd| mfd.workspace.as_ref())
+            .filter(|name| !name.is_empty())
+            .cloned()
+            .unwrap_or_else(|| Config::getenv("WORKSPACE_NAME", "default"))
+    }
+
+    pub fn get_tenant(&self) -> String {
+        self.mfd
+            .as_ref()
+            .and_then(|mfd| mfd.tenant.as_ref())
+            .filter(|name| !name.is_empty())
+            .cloned()
+            .unwrap_or_else(|| Config::getenv("TENANT", "default"))
+    }
+
+    pub fn get_full_namespace_name(&self) -> String {
+        // let mut helpers = Helpers { CLEAN_FIELD_CACHE: Default::default() };
+
+        let workspace = self.get_workspace_name();
+        let pipeline = self.get_pipeline_name();
+
+        format!("{}_{}", workspace, pipeline)
+    }
+
+    fn load_file(&self) {
+        let mut file = File::open("config/connections.yml").expect("Unable to open file");
+        let mut contents = String::new();
+
+        file.read_to_string(&mut contents)
+            .expect("Unable to read file");
+
+        let docs = YamlLoader::load_from_str(&contents).unwrap();
+
+        // println!("{:?}", docs);
+        let _doc = &docs[0];
+        // println!("{:?}", doc["sources"]["S3"]);
+
+        // return doc;
+    }
+
+    fn inject_flatten_flag(&self, metadata: &mut PipelineMetadata) {
+        metadata.flattened = self.get_transform_flatten_events();
+    }
+
+    pub async fn get_metadata(&self) -> Result<PipelineMetadata, bool> {
+        let tenant = self.get_tenant();
+        let workspace = self.get_workspace_name();
+        let pipeline = self.get_pipeline_name();
+        info!("get_metadata: pipeline='{pipeline}' schema=manifold-store:schema/{pipeline}");
+        let leftover_json = self.pipeline_metadata_object_path(&tenant, &workspace, &pipeline);
+
+        let store_dir = self.mfd_store_dir();
+        let loaded = if let Some((store, _)) = crate::helpers::offsets::live_kv_for(&store_dir) {
+            crate::helpers::schema_store::load_pipeline_schema(store.as_ref(), &pipeline)
+        } else {
+            match mfd_wal_catalog::FjallReadStore::open(&store_dir) {
+                Ok(reader) => {
+                    crate::helpers::schema_store::load_pipeline_schema(&reader, &pipeline)
+                }
+                Err(e) => {
+                    error!("Failed to open Manifold Store for schema: {e}");
+                    std::process::exit(1);
+                }
+            }
+        };
+        match loaded {
+            Ok(Some(mut pipeline_metadata)) => {
+                self.inject_flatten_flag(&mut pipeline_metadata);
+                if crate::helpers::offsets::live_kv_for(&store_dir).is_some()
+                    && pipeline_metadata.migrate_persisted_metadata()
+                {
+                    info!(
+                        "Migrated persisted metadata to version {}",
+                        pipeline_metadata.metadata_version
+                    );
+                    if let Err(err) = self.set_metadata(&pipeline_metadata, false).await {
+                        error!("Failed to persist migrated schema: {err}");
+                        std::process::exit(1);
+                    }
+                }
+                return Ok(pipeline_metadata);
+            }
+            Ok(None) => {}
+            Err(e) => {
+                error!("Failed to load schema family: {e}");
+                std::process::exit(1);
+            }
+        }
+
+        let (store, fence) = match crate::helpers::offsets::store_for_config(self) {
+            Ok(pair) => pair,
+            Err(e) => {
+                error!("Failed to open Manifold Store for schema: {e}");
+                std::process::exit(1);
+            }
+        };
+
+        let local = crate::adapters::storage::LocalDiskStorageAdapter::new(&self.get_data_dir());
+        let local_bytes = match local.get_bytes_opt(&leftover_json).await {
+            Ok(v) => v,
+            Err(e) => {
+                error!("Failed to fetch local metadata.json: {e}");
+                std::process::exit(1);
+            }
+        };
+        let remote_bytes = if self.get_mfd_s3_bucket().trim().is_empty() {
+            None
+        } else {
+            let s3 = crate::adapters::storage::S3StorageAdapter::new(self.get_mfd_s3_bucket());
+            match s3.get_bytes_opt(&leftover_json).await {
+                Ok(v) => v,
+                Err(e) => {
+                    error!("Failed to fetch S3 metadata.json: {e}");
+                    std::process::exit(1);
+                }
+            }
+        };
+        match crate::helpers::schema_store::import_metadata_json_if_needed(
+            store.as_ref(),
+            fence,
+            &pipeline,
+            local_bytes.as_deref(),
+            remote_bytes.as_deref(),
+        ) {
+            Ok(Some(mut pipeline_metadata)) => {
+                self.inject_flatten_flag(&mut pipeline_metadata);
+                Ok(pipeline_metadata)
+            }
+            Ok(None) => Err(false),
+            Err(e) => {
+                error!("Failed to import metadata.json: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    fn pipeline_metadata_object_path(
+        &self,
+        tenant: &str,
+        workspace: &str,
+        pipeline: &str,
+    ) -> String {
+        format!("{tenant}/{workspace}/{pipeline}/metadata/metadata.json")
+    }
+
+    pub async fn delete_metadata(&self) {
+        let tenant = self.get_tenant();
+        let workspace = self.get_workspace_name();
+        let pipeline = self.get_pipeline_name();
+        let key = self.pipeline_metadata_object_path(&tenant, &workspace, &pipeline);
+        let storage = crate::adapters::storage::get_storage(self);
+        match storage.delete_object(&key).await {
+            Ok(_) => info!("Deleted pipeline metadata: {}", key),
+            Err(e) => error!("Failed to delete metadata: {}", e),
+        }
+    }
+
+    pub async fn set_metadata(
+        &self,
+        pipeline_metadata: &PipelineMetadata,
+        evolved: bool,
+    ) -> Result<(), String> {
+        // NOTE: callers are responsible for updating in-memory METADATA via
+        // METADATA.store() *before* calling this function.
+        let _ = evolved;
+        self.persist_pipeline_metadata(pipeline_metadata).await?;
+        Ok(())
+    }
+
+    /// Persist pipeline metadata (source schemas plus the ALTER output log)
+    /// or return the storage error.
+    pub async fn persist_pipeline_metadata(
+        &self,
+        pipeline_metadata: &PipelineMetadata,
+    ) -> Result<(), String> {
+        let (store, fence) = crate::helpers::offsets::store_for_config(self)?;
+        crate::helpers::schema_store::persist_pipeline_schema(
+            store.as_ref(),
+            fence,
+            pipeline_metadata,
+        )?;
+        info!(
+            pipeline = %pipeline_metadata.name,
+            "Updated pipeline schema family"
+        );
+        Ok(())
+    }
+
+    // Stats configuration toggles (env-based defaults)
+    pub fn stats_enabled(&self) -> bool {
+        self.get_stats_config()
+            .enabled
+            .unwrap_or_else(|| Config::truth_value(&Config::getenv("STATS_ENABLED", "true")))
+    }
+
+    pub fn stats_hll_precision(&self) -> u8 {
+        self.get_stats_config().hll_precision.unwrap_or_else(|| {
+            Config::getenv("STATS_HLL_PRECISION", "12")
+                .parse::<u8>()
+                .unwrap_or(12)
+        })
+    }
+
+    pub fn stats_histogram_enabled(&self) -> bool {
+        self.get_stats_config()
+            .histogram_enabled
+            .unwrap_or_else(|| {
+                Config::truth_value(&Config::getenv("STATS_HISTOGRAM_ENABLED", "true"))
+            })
+    }
+
+    pub async fn write_namespace_stats_async(
+        &self,
+        namespace: &str,
+        stats: &crate::discover::stats::NamespaceStats,
+    ) {
+        let json_value = match serde_json::to_value(stats) {
+            Ok(v) => v,
+            Err(e) => {
+                error!("Failed to serialize stats: {}", e);
+                return;
+            }
+        };
+
+        let tenant = self.get_tenant();
+        let workspace = self.get_workspace_name();
+        let pipeline = self.get_pipeline_name();
+
+        let key = format!(
+            "{}/{}/{}/stats/{}.json",
+            tenant, workspace, pipeline, namespace
+        );
+
+        let storage = crate::adapters::storage::get_storage(self);
+        match storage.put_json(&key, &json_value).await {
+            Ok(_) => {
+                let fields = json_value
+                    .get("fields")
+                    .and_then(|v| v.as_object())
+                    .map(|m| m.keys().cloned().collect::<Vec<_>>())
+                    .unwrap_or_default();
+                debug!(
+                    "META: wrote stats ns='{}' key='{}' fields={} sample=[{}]",
+                    namespace,
+                    key,
+                    fields.len(),
+                    fields.iter().take(8).cloned().collect::<Vec<_>>().join(",")
+                );
+            }
+            Err(e) => error!("Failed to persist stats: {}", e),
+        }
+
+        let _ = crate::sqlrt::registry::ensure_ns_entry(self, &pipeline, namespace, |current| {
+            let mut e = current.unwrap_or(crate::sqlrt::registry::NamespaceEntry {
+                semantic_key: String::new(),
+                catalog_key: String::new(),
+                stats_key: String::new(),
+                last_updated_epoch: 0,
+            });
+            e.stats_key = key.clone();
+            e
+        })
+        .await;
+    }
+
+    pub fn write_namespace_stats_sync(
+        &self,
+        namespace: &str,
+        stats: &crate::discover::stats::NamespaceStats,
+    ) {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            // Already in a runtime: spawn fire-and-forget to avoid blocking
+            let ns = namespace.to_string();
+            let snapshot = stats.clone();
+            let this = self.clone();
+            handle.spawn(async move {
+                this.write_namespace_stats_async(&ns, &snapshot).await;
+            });
+        } else {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(self.write_namespace_stats_async(namespace, stats));
+        }
+    }
+
+    pub async fn read_namespace_stats_async(&self, namespace: &str) -> Option<serde_json::Value> {
+        let tenant = self.get_tenant();
+        let workspace = self.get_workspace_name();
+        let pipeline = self.get_pipeline_name();
+        let key = format!(
+            "{}/{}/{}/stats/{}.json",
+            tenant, workspace, pipeline, namespace
+        );
+
+        let storage = crate::adapters::storage::get_storage(self);
+        match storage.get_json_opt(&key).await {
+            Ok(v) => v,
+            Err(e) => {
+                debug!("read_namespace_stats_async: {}", e);
+                None
+            }
+        }
+    }
+
+    pub fn stats_flush_seconds(&self) -> u64 {
+        self.get_stats_config().flush_seconds.unwrap_or_else(|| {
+            Config::getenv("STATS_FLUSH_SECONDS", "5")
+                .parse::<u64>()
+                .unwrap_or(5)
+        })
+    }
+
+    // Deprecated local cache helpers removed (S3 is canonical)
+
+    pub fn catalog_llm_enabled(&self) -> bool {
+        Self::truth_value(&Self::getenv("CATALOG_LLM_ENABLED", "true"))
+    }
+
+    pub(crate) fn primary_data_scope(&self) -> String {
+        format!(
+            "{}:{}:{}:{}:{}",
+            self.get_pipeline_data_dir(),
+            self.get_workspace_name(),
+            self.get_pipeline_name(),
+            self.get_pipeline_output_sink_ref(),
+            self.get_pipeline_output_plugin_name()
+        )
+    }
+
+    pub(crate) fn cached_primary_data_sink(
+        &self,
+    ) -> Option<Arc<dyn crate::plugins::DataSink + Send + Sync>> {
+        let scope = self.primary_data_scope();
+        BLOCKING_PRIMARY_DATA_PLUGIN
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|(cached_scope, _)| cached_scope == &scope)
+            .map(|(_, plugin)| Arc::clone(plugin))
+    }
+
+    pub(crate) async fn ensure_primary_data_sink(
+        &self,
+        process_budget: Arc<crate::runtime_plugins::host::RuntimeSinkProcessBudget>,
+    ) -> Result<Arc<dyn crate::plugins::DataSink + Send + Sync>, String> {
+        if let Some(plugin) = self.cached_primary_data_sink() {
+            return Ok(plugin);
+        }
+        let _init_guard = PRIMARY_DATA_PLUGIN_INIT.lock().await;
+        if let Some(plugin) = self.cached_primary_data_sink() {
+            return Ok(plugin);
+        }
+
+        let plugin_name = self.get_pipeline_output_plugin_name();
+        if plugin_name.is_empty() {
+            return Err("data sink is not configured".into());
+        }
+        let runtime_version = self
+            .get_pipeline_output_plugin_version()
+            .map_err(|err| format!("failed to resolve runtime data plugin version: {err}"))?;
+        let runtime_config = self.get_pipeline_output_plugin_config().and_then(|cfg| {
+            crate::runtime_plugins::protocol::RuntimeSinkConfig::try_from(cfg)
+                .map_err(|err| format!("failed to derive runtime sink config: {err}"))
+        })?;
+        let resolved = crate::runtime_plugins::discovery::resolve_runtime_plugin(
+            crate::runtime_plugins::protocol::RuntimePluginKind::DataSink,
+            &plugin_name,
+            runtime_version.as_deref(),
+        )
+        .await
+        .map_err(|err| format!("failed to resolve runtime data manifest: {err}"))?;
+
+        let plugin = crate::runtime_plugins::host::RuntimeDataSinkPlugin::new_with_process_budget(
+            self,
+            resolved,
+            self.get_pipeline_name(),
+            crate::runtime_plugins::protocol::RuntimeBinding::Primary,
+            runtime_config,
+            process_budget,
+        )
+        .await
+        .map_err(|err| format!("failed to initialize runtime data plugin: {err}"))?;
+
+        let plugin: Arc<dyn crate::plugins::DataSink + Send + Sync> = Arc::new(plugin);
+        *BLOCKING_PRIMARY_DATA_PLUGIN.lock().unwrap() =
+            Some((self.primary_data_scope(), Arc::clone(&plugin)));
+        Ok(plugin)
+    }
+
+    pub async fn init(&self) {
+        // Enforce config dependency rules before pipeline runtime starts.
+        self.assert_config_dependencies_valid();
+
+        if crate::helpers::configuration::DATA_DIR_INIT_ONCE
+            .get()
+            .is_none()
+        {
+            info!("Initializing data directories...");
+        }
+
+        let data_dir = self.get_data_dir();
+        let segment_dir = &format!("{}/segment_buffer", data_dir);
+        match fs::create_dir_all(segment_dir) {
+            Ok(_g) => {}
+            Err(_err) => {}
+        }
+
+        if crate::helpers::configuration::DATA_DIR_INIT_ONCE
+            .get()
+            .is_none()
+        {
+            info!("Initialized data directories at: {}", data_dir);
+            let _ = crate::helpers::configuration::DATA_DIR_INIT_ONCE.set(());
+        }
+    }
+
+    /// Env `SKIPPR_ENABLE_SINGLE_QUOTE_PARSING` forces on; otherwise the transform flag.
+    pub fn get_enable_single_quote_parsing(&self) -> bool {
+        Config::truth_value(&Config::getenv(
+            "SKIPPR_ENABLE_SINGLE_QUOTE_PARSING",
+            "false",
+        )) || self
+            .get_transform_config()
+            .enable_single_quote_parsing
+            .unwrap_or(false)
+    }
+
+    /// Env `SKIPPR_ENABLE_UNICODE_PARSING` forces on; otherwise the transform flag.
+    pub fn get_enable_unicode_parsing(&self) -> bool {
+        Config::truth_value(&Config::getenv("SKIPPR_ENABLE_UNICODE_PARSING", "false"))
+            || self
+                .get_transform_config()
+                .enable_unicode_parsing
+                .unwrap_or(false)
+    }
+
+    pub fn debug_enabled() -> bool {
+        // Consolidated switch to enable detailed ingest/schema/WAL logs
+        Self::truth_value(&Self::getenv("SKIPPR_DEBUG_LOGS", "false"))
+    }
+
+    // Compute a stable md5 for a namespace's Metadata by canonicalizing JSON key order
+    pub fn compute_namespace_md5(&self, meta: &Metadata) -> String {
+        // Build a canonical, schema-only view of metadata, ignoring counters and transient fields
+        fn build_schema_view(meta: &Metadata) -> Value {
+            // Only include fields that influence Arrow schema
+            let mut obj = serde_json::Map::new();
+            obj.insert("enabled".to_string(), Value::Bool(meta.enabled));
+            obj.insert(
+                "out_field_name".to_string(),
+                Value::String(meta.out_field_name.clone()),
+            );
+            obj.insert(
+                "determined_type".to_string(),
+                Value::String(meta.determined_type.to_string()),
+            );
+            obj.insert(
+                "determined_type_values".to_string(),
+                Value::String(
+                    meta.determined_type_values
+                        .as_ref()
+                        .map(|v| v.to_string())
+                        .unwrap_or_default(),
+                ),
+            );
+            obj.insert(
+                "repetition_count".to_string(),
+                Value::Number(serde_json::Number::from(meta.repetition_count)),
+            );
+
+            // Recurse into child fields deterministically
+            if !meta.fields.is_empty() {
+                let mut fields_vec: Vec<(String, Value)> = meta
+                    .fields
+                    .iter()
+                    .map(|(k, v)| (k.clone(), build_schema_view(v)))
+                    .collect();
+                fields_vec.sort_by(|a, b| a.0.cmp(&b.0));
+                let mut fields_obj = serde_json::Map::with_capacity(fields_vec.len());
+                for (k, v) in fields_vec {
+                    fields_obj.insert(k, v);
+                }
+                obj.insert("fields".to_string(), Value::Object(fields_obj));
+            }
+
+            Value::Object(obj)
+        }
+
+        let v = build_schema_view(meta);
+        let s = serde_json::to_string(&v).unwrap_or_default();
+        format!("{:?}", md5::compute(s))
+    }
+
+    pub fn pipeline_llm_enabled(&self) -> bool {
+        // env override
+        if Self::getenv("LLM_ENABLED", "").len() > 0 {
+            return Self::truth_value(&Self::getenv("LLM_ENABLED", "true"));
+        }
+        // pipeline setting
+        let cfg = self.clone();
+        let pn = self.get_pipeline_name();
+        if let Some(p) = cfg.pipelines.get(pn.as_str()) {
+            if let Some(sl) = &p.semantic_layer {
+                return sl.llm_enabled.unwrap_or(true);
+            }
+        }
+        true
+    }
+
+    pub fn pipeline_llm_debounce_ms(&self) -> u64 {
+        if let Ok(v) = Self::getenv("LLM_DEBOUNCE_MS", "").parse::<u64>() {
+            return v;
+        }
+        let cfg = self.clone();
+        let pn = self.get_pipeline_name();
+        if let Some(p) = cfg.pipelines.get(pn.as_str()) {
+            if let Some(sl) = &p.semantic_layer {
+                return sl.llm_debounce_ms.unwrap_or(1500);
+            }
+        }
+        1500
+    }
+
+    pub fn get_pipeline_cache_dir(&self) -> String {
+        // get_data_dir() is already the per-pipeline root (no extra suffix).
+        let path = self.get_data_dir();
+        let _ = std::fs::create_dir_all(&path);
+        path
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+    use serial_test::serial;
+
+    use super::*;
+
+    const AUTHORED_YAML: &str = r#"
+mfd:
+  workspace: ws
+  tenant: acme
+  mfd_el_storage_mode: s3
+  mfd_s3_bucket: lake-bucket
+  store:
+    type: fjall
+data_sources:
+  firehose:
+    S3:
+      s3_bucket: raw
+      s3_prefix: events/
+      format: jsonl
+data_sinks:
+  iceberg:
+    AthenaIceberg:
+      warehouse: s3://lake/
+      glue_database_name: lake
+      athena_workgroup_name: primary
+      athena_results_s3_bucket: results
+pipelines:
+  events:
+    data_source: data_sources.firehose
+    data_sink: data_sinks.iceberg
+    transform:
+      flatten_events: yes
+      batch_time_fields: time
+      batch_time_unit: day
+      enable_single_quote_parsing: "true"
+    chaos_mode: 0
+"#;
+
+    #[test]
+    fn transform_ops_and_aggregates_are_unknown_fields() {
+        for key in ["ops: []", "aggregates: []"] {
+            let err = serde_yaml::from_str::<Transform>(key)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("unknown field"), "{key}: {err}");
+        }
+    }
+
+    #[test]
+    fn transform_compute_parses_sql_and_sdl() {
+        let transform: Transform = serde_yaml::from_str(
+            r#"
+event_time: created_at
+watermark_delay: 5 minutes
+compute:
+  - name: invoices.customer_totals
+    type: sql
+    value: |
+      CREATE TABLE invoices.customer_totals AS
+      SELECT customer_id, SUM(amount) AS invoice_total, COUNT(*) AS invoice_count
+      FROM invoices.orders
+      GROUP BY customer_id
+  - name: positive_orders
+    type: sdl
+    value:
+      type: stateless
+      target: invoices.orders
+      filter: amount > 0
+"#,
+        )
+        .unwrap();
+        assert_eq!(transform.event_time.as_deref(), Some("created_at"));
+        assert_eq!(transform.watermark_delay.as_deref(), Some("5 minutes"));
+        let items = transform.compute.as_ref().unwrap();
+        assert_eq!(items[0].name(), "invoices.customer_totals");
+        match &items[1] {
+            ComputeItem::Sdl { value, .. } => {
+                assert!(matches!(value, SdlDoc::Stateless { .. }));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn transform_sql_is_unknown_field() {
+        let err = serde_yaml::from_str::<Transform>("sql: [SELECT 1]")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("unknown field"), "{err}");
+    }
+
+    #[test]
+    fn compute_item_and_sdl_deny_unknown_fields() {
+        let item = serde_yaml::from_str::<ComputeItem>(
+            "type: sql\nname: invoices.customer_totals\nvalue: SELECT 1\nkind: view\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(item.contains("unknown field"), "{item}");
+        let sdl = serde_yaml::from_str::<SdlDoc>(
+            "type: stateless\ntarget: invoices.orders\nkind: view\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(sdl.contains("unknown field"), "{sdl}");
+    }
+
+    #[test]
+    fn copy_pipeline_rejects_sql_compute() {
+        let mut sql_config = Config::new();
+        let mut sql_pipeline = Pipeline::default();
+        sql_pipeline.r#type = Some(crate::pipeline_type::PipelineType::Copy);
+        sql_pipeline.transform = Some(Transform {
+            compute: Some(vec![ComputeItem::Sql {
+                name: "p.t".into(),
+                value: "CREATE TABLE p.t AS SELECT customer_id, SUM(amount) AS n FROM p.o GROUP BY customer_id".into(),
+            }]),
+            ..Default::default()
+        });
+        sql_config.pipelines.insert("p".to_string(), sql_pipeline);
+        let sql_violations = sql_config
+            .bind_pipeline("p")
+            .get_config_dependency_violations();
+        assert!(
+            sql_violations
+                .iter()
+                .any(|v| v.contains("type: copy cannot set transform.compute sql or sdl")),
+            "{sql_violations:?}"
+        );
+    }
+
+    #[test]
+    fn unbound_config_does_not_fan_out_copy_violations() {
+        let mut config = Config::new();
+        let mut good = Pipeline::default();
+        good.r#type = Some(crate::pipeline_type::PipelineType::Copy);
+        config.pipelines.insert("good".to_string(), good);
+        let mut bad = Pipeline::default();
+        bad.r#type = Some(crate::pipeline_type::PipelineType::Copy);
+        bad.transform = Some(Transform {
+            compute: Some(vec![ComputeItem::Sql {
+                name: "p.t".into(),
+                value: "CREATE TABLE p.t AS SELECT 1".into(),
+            }]),
+            ..Default::default()
+        });
+        config.pipelines.insert("bad".to_string(), bad);
+
+        let unbound = config.get_config_dependency_violations();
+        assert!(
+            unbound
+                .iter()
+                .all(|v| !v.contains("type: copy cannot set transform.compute")),
+            "unbound must not fan out copy checks: {unbound:?}"
+        );
+
+        let bound_bad = config
+            .bind_pipeline("bad")
+            .get_config_dependency_violations();
+        assert!(
+            bound_bad
+                .iter()
+                .any(|v| v.contains("type: copy cannot set transform.compute sql or sdl")),
+            "{bound_bad:?}"
+        );
+
+        let doctor = crate::doctor::run(&config, None);
+        assert!(
+            doctor.checks.iter().any(|c| !c.ok
+                && c.message
+                    .contains("type: copy cannot set transform.compute")),
+            "{:?}",
+            doctor.checks
+        );
+
+        let body = include_str!("configuration.rs")
+            .split("pub(crate) fn pipeline_dependency_violations")
+            .nth(1)
+            .expect("pipeline_dependency_violations")
+            .split("pub fn config_dependencies_valid")
+            .next()
+            .expect("config_dependencies_valid");
+        assert!(
+            !body.contains("None => self.pipelines.iter().collect()"),
+            "unbound must not iterate every pipeline"
+        );
+    }
+
+    #[test]
+    fn unbound_config_does_not_require_empty_pipeline_data_source() {
+        let config: Config = serde_yaml::from_str(
+            "data_sources:\n  f:\n    File:\n      path: /tmp\n      format: json\ndata_sinks:\n  d:\n    Duckdb:\n      warehouse: file:///tmp/w\npipelines:\n  perf_cell:\n    data_source: data_sources.f\n    data_sink: data_sinks.d\n",
+        )
+        .unwrap();
+        let unbound = config.get_config_dependency_violations();
+        assert!(
+            unbound
+                .iter()
+                .all(|v| !v.contains("pipeline '': data_source is required")),
+            "mfd query loads config unbound: {unbound:?}"
+        );
+        let bound = config
+            .bind_pipeline("perf_cell")
+            .get_config_dependency_violations();
+        assert!(
+            bound.iter().all(|v| !v.contains("data_source is required")),
+            "{bound:?}"
+        );
+    }
+
+    #[test]
+    fn copy_pipeline_allows_py_compute() {
+        let dir = crate::compute::write_py_dir(&[(
+            "enrich.py",
+            "def transform(record):\n    return record\n",
+        )]);
+        let mut config = Config::new();
+        config.config_dir = Some(dir.path().to_path_buf());
+        let mut pipeline = Pipeline::default();
+        pipeline.r#type = Some(crate::pipeline_type::PipelineType::Copy);
+        pipeline.transform = Some(Transform {
+            compute: Some(vec![ComputeItem::Py {
+                name: "p.enrich".into(),
+                path: "enrich.py".into(),
+                handler: "transform".into(),
+            }]),
+            ..Default::default()
+        });
+        config.pipelines.insert("p".to_string(), pipeline);
+        let violations = config.bind_pipeline("p").get_config_dependency_violations();
+        assert!(
+            violations
+                .iter()
+                .all(|v| !v.contains("transform.compute") && !v.contains("python compute")),
+            "{violations:?}"
+        );
+    }
+
+    #[test]
+    fn py_compute_without_mfd_yml_dir_is_a_violation() {
+        let mut config = Config::new();
+        let mut pipeline = Pipeline::default();
+        pipeline.transform = Some(Transform {
+            compute: Some(vec![ComputeItem::Py {
+                name: "p.enrich".into(),
+                path: "enrich.py".into(),
+                handler: "transform".into(),
+            }]),
+            ..Default::default()
+        });
+        config.pipelines.insert("p".to_string(), pipeline);
+        let violations = config.bind_pipeline("p").get_config_dependency_violations();
+        assert!(
+            violations
+                .iter()
+                .any(|v| v.contains("python compute path requires mfd.yml")),
+            "{violations:?}"
+        );
+    }
+
+    #[test]
+    fn transform_compute_parses_py() {
+        let transform: Transform = serde_yaml::from_str(
+            r#"
+compute:
+  - name: enrich
+    type: py
+    path: transforms/enrich.py
+    handler: transform
+"#,
+        )
+        .unwrap();
+        match &transform.compute.as_ref().unwrap()[0] {
+            ComputeItem::Py {
+                name,
+                path,
+                handler,
+            } => {
+                assert_eq!(name, "enrich");
+                assert_eq!(path, "transforms/enrich.py");
+                assert_eq!(handler, "transform");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn transform_compute_py_value_is_unknown_field() {
+        let err = serde_yaml::from_str::<ComputeItem>(
+            "type: py\nname: enrich\nvalue: \"def transform(record): return record\"\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("unknown field"), "{err}");
+    }
+
+    #[test]
+    fn pipeline_type_parses_lowercase_and_legacy_ingest() {
+        let copy: Pipeline = serde_yaml::from_str("type: copy\n").unwrap();
+        assert_eq!(copy.r#type, Some(crate::pipeline_type::PipelineType::Copy));
+        let ingest: Pipeline = serde_yaml::from_str("type: INGEST\n").unwrap();
+        assert_eq!(
+            ingest.r#type,
+            Some(crate::pipeline_type::PipelineType::Ingest)
+        );
+        let err = serde_yaml::from_str::<Pipeline>("type: passthrough\n")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("unknown pipeline type"));
+    }
+
+    #[test]
+    fn pipeline_type_env_does_not_override_yaml() {
+        let original = std::env::var("PIPELINE_TYPE").ok();
+        std::env::set_var("PIPELINE_TYPE", "copy");
+        let mut config = Config::new();
+        config
+            .pipelines
+            .insert("p".to_string(), Pipeline::default());
+        let bound = config.bind_pipeline("p");
+        assert_eq!(
+            bound.pipeline_type().unwrap(),
+            crate::pipeline_type::PipelineType::Ingest
+        );
+        assert_eq!(bound.pipeline_type_log_label(), "ingest");
+        match original {
+            Some(value) => std::env::set_var("PIPELINE_TYPE", value),
+            None => std::env::remove_var("PIPELINE_TYPE"),
+        }
+    }
+
+    #[test]
+    fn pipeline_type_log_label_follows_yaml_type() {
+        let mut config = Config::new();
+        let mut pipeline = Pipeline::default();
+        pipeline.r#type = Some(crate::pipeline_type::PipelineType::Copy);
+        config.pipelines.insert("p".to_string(), pipeline);
+        let bound = config.bind_pipeline("p");
+        assert_eq!(bound.pipeline_type_log_label(), "copy");
+    }
+
+    #[test]
+    fn unresolved_pipeline_type_does_not_format_check_as_ingest() {
+        let mut config = Config::new();
+        let mut pipeline = Pipeline::default();
+        pipeline.r#type = Some(crate::pipeline_type::PipelineType::Copy);
+        pipeline.cdc = Some(CdcPipelineConfig::default());
+        pipeline.data_sink = Some("data_sinks.out".into());
+        config.pipelines.insert("p".to_string(), pipeline);
+        config.data_sinks = Some(
+            [(
+                "out".into(),
+                DataSinkEntry {
+                    config: PluginConfigEntry {
+                        plugin_name: "File".into(),
+                        config: json!({ "format": "csv" }),
+                    },
+                },
+            )]
+            .into_iter()
+            .collect(),
+        );
+        let bound = config.bind_pipeline("p");
+        let violations = bound.get_config_dependency_violations();
+        assert!(
+            violations
+                .iter()
+                .any(|v| v.contains("type: copy cannot include a cdc: block")),
+            "{violations:?}"
+        );
+        assert!(
+            !violations.iter().any(|v| v.contains("csv")),
+            "copy+cdc must not ingest-reject csv: {violations:?}"
+        );
+    }
+
+    fn copy_file_csv_pipeline_with_deadletter(dl_format: &str) -> Config {
+        let mut config = Config::new();
+        let mut pipeline = Pipeline::default();
+        pipeline.r#type = Some(crate::pipeline_type::PipelineType::Copy);
+        pipeline.data_sink = Some("data_sinks.out".into());
+        pipeline.deadletter_sink = Some("deadletter_sinks.dl".into());
+        config.pipelines.insert("p".to_string(), pipeline);
+        config.data_sinks = Some(
+            [(
+                "out".into(),
+                DataSinkEntry {
+                    config: PluginConfigEntry {
+                        plugin_name: "File".into(),
+                        config: json!({ "format": "csv" }),
+                    },
+                },
+            )]
+            .into_iter()
+            .collect(),
+        );
+        config.deadletter_sinks = Some(
+            [(
+                "dl".into(),
+                DataSinkEntry {
+                    config: PluginConfigEntry {
+                        plugin_name: "File".into(),
+                        config: json!({ "format": dl_format }),
+                    },
+                },
+            )]
+            .into_iter()
+            .collect(),
+        );
+        config.bind_pipeline("p")
+    }
+
+    #[test]
+    fn copy_deadletter_csv_is_rejected_as_arrow_format() {
+        let bound = copy_file_csv_pipeline_with_deadletter("csv");
+        let violations = bound.get_config_dependency_violations();
+        assert!(
+            violations
+                .iter()
+                .any(|v| v.contains("csv") && !v.contains("type: copy cannot")),
+            "{violations:?}"
+        );
+    }
+
+    #[test]
+    fn copy_deadletter_jsonl_is_legal_with_csv_primary() {
+        let bound = copy_file_csv_pipeline_with_deadletter("jsonl");
+        let violations = bound.get_config_dependency_violations();
+        assert!(
+            !violations
+                .iter()
+                .any(|v| v.to_ascii_lowercase().contains("csv")),
+            "{violations:?}"
+        );
+    }
+
+    #[test]
+    fn flags_accept_the_one_grammar_and_reject_the_rest() {
+        let config: Config = serde_yaml::from_str(AUTHORED_YAML).unwrap();
+        let pipeline = &config.pipelines["events"];
+        let transform = pipeline.transform.as_ref().unwrap();
+        assert_eq!(transform.flatten_events, Some(true));
+        assert_eq!(transform.enable_single_quote_parsing, Some(true));
+        assert_eq!(pipeline.chaos_mode, Some(false));
+        for bad in ["maybe", "2", "on"] {
+            let yaml = format!("pipelines:\n  p:\n    transform:\n      flatten_events: {bad}\n");
+            assert!(
+                serde_yaml::from_str::<Config>(&yaml).is_err(),
+                "flatten_events: {bad} must be rejected"
+            );
+        }
+        assert_eq!(parse_flag(" YES "), Some(true));
+        assert_eq!(parse_flag("f"), Some(false));
+        assert!(!Config::truth_value("garbage"));
+    }
+
+    #[test]
+    fn identity_date_columns_requires_event_time_and_unit() {
+        let missing: Config = serde_yaml::from_str(
+            "pipelines:\n  p:\n    transform:\n      identity_date_columns: true\n",
+        )
+        .unwrap();
+        let violations = missing
+            .bind_pipeline("p")
+            .get_config_dependency_violations();
+        assert!(
+            violations
+                .iter()
+                .any(|v| v.contains("TRANSFORM_IDENTITY_DATE_COLUMNS")
+                    && v.contains("TRANSFORM_BATCH_TIME_UNIT")),
+            "{violations:?}"
+        );
+        assert!(
+            violations
+                .iter()
+                .any(|v| v.contains("TRANSFORM_IDENTITY_DATE_COLUMNS")
+                    && v.contains("TRANSFORM_BATCH_TIME_FIELDS")),
+            "{violations:?}"
+        );
+
+        let ok: Config = serde_yaml::from_str(
+            "pipelines:\n  p:\n    transform:\n      event_time: time\n      batch_time_unit: day\n      identity_date_columns: true\n",
+        )
+        .unwrap();
+        let bound = ok.bind_pipeline("p");
+        assert!(bound.get_transform_identity_date_columns());
+        let ok_violations: Vec<String> = bound
+            .get_config_dependency_violations()
+            .into_iter()
+            .filter(|v| v.contains("IDENTITY_DATE"))
+            .collect();
+        assert!(ok_violations.is_empty(), "{ok_violations:?}");
+        assert!(!Config::new().get_transform_identity_date_columns());
+    }
+
+    #[test]
+    fn batch_time_unit_is_typed() {
+        let config: Config = serde_yaml::from_str(AUTHORED_YAML).unwrap();
+        let bound = config.bind_pipeline("events");
+        assert_eq!(
+            bound.get_transform_config().batch_time_unit,
+            Some(BatchTimeUnit::Day)
+        );
+        assert_eq!(bound.get_transform_batch_time_unit(), "day");
+        let err = serde_yaml::from_str::<Config>(
+            "pipelines:\n  p:\n    transform:\n      batch_time_unit: week\n",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("week"), "{err}");
+        assert_eq!(BatchTimeUnit::parse("Hour"), Some(BatchTimeUnit::Hour));
+    }
+
+    #[test]
+    #[serial]
+    fn batch_time_unit_has_one_grammar_for_yaml_and_env() {
+        let config: Config = serde_yaml::from_str(
+            "pipelines:\n  p:\n    transform:\n      batch_time_unit: ' Day '\n",
+        )
+        .unwrap();
+        assert_eq!(
+            config.bind_pipeline("p").get_transform_batch_time_unit(),
+            "day"
+        );
+        std::env::set_var("TRANSFORM_BATCH_TIME_UNIT", " Hour ");
+        let unit = Config::new().get_transform_batch_time_unit();
+        std::env::remove_var("TRANSFORM_BATCH_TIME_UNIT");
+        assert_eq!(unit, "hour");
+    }
+
+    #[test]
+    fn config_yaml_round_trips_and_is_deterministic() {
+        let config: Config = serde_yaml::from_str(AUTHORED_YAML).unwrap();
+        let first = config.to_yaml_string().unwrap();
+        let reparsed: Config = serde_yaml::from_str(&first).unwrap();
+        assert_eq!(reparsed, config);
+        assert_eq!(reparsed.to_yaml_string().unwrap(), first);
+        assert!(first.contains("flatten_events: true"), "{first}");
+        assert!(!first.contains("schema_sink"), "{first}");
+        assert!(!first.contains("active_pipeline"));
+        let mut many = config.clone();
+        for name in ["zeta", "alpha", "mid"] {
+            let events = many.pipelines["events"].clone();
+            many.pipelines.insert(name.into(), events);
+        }
+        let yaml = many.to_yaml_string().unwrap();
+        let order: Vec<usize> = ["alpha:", "events:", "mid:", "zeta:"]
+            .iter()
+            .map(|key| yaml.find(&format!("\n  {key}")).unwrap())
+            .collect();
+        assert!(order.windows(2).all(|w| w[0] < w[1]), "{yaml}");
+    }
+
+    #[test]
+    #[serial]
+    fn postgres_yaml_format_json_fails_input_plugin_config() {
+        let config: Config = serde_yaml::from_str(
+            "data_sources:\n  pg:\n    Postgres:\n      format: json\npipelines:\n  p:\n    data_source: data_sources.pg\n",
+        )
+        .unwrap();
+        let bound = config.bind_pipeline("p");
+        let err = bound.get_pipeline_input_plugin_config().unwrap_err();
+        assert!(err.contains("arrow_ipc"), "{err}");
+        let violations = bound.get_config_dependency_violations();
+        assert!(
+            violations.iter().any(|v| v.contains("arrow_ipc")),
+            "{violations:?}"
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn stdin_yaml_mode_line_fails_input_plugin_config() {
+        let config: Config = serde_yaml::from_str(
+            "data_sources:\n  pipe:\n    Stdin:\n      mode: line\n      format: json\npipelines:\n  p:\n    data_source: data_sources.pipe\n",
+        )
+        .unwrap();
+        let bound = config.bind_pipeline("p");
+        let err = bound.get_pipeline_input_plugin_config().unwrap_err();
+        assert!(err.contains("stream") || err.contains("batch"), "{err}");
+        let err = bound.validate_pipeline_for_run("p").unwrap_err();
+        assert!(err.contains("stream") || err.contains("batch"), "{err}");
+    }
+
+    #[test]
+    #[serial]
+    fn kafka_sink_yaml_format_csv_fails_output_plugin_config() {
+        let config: Config = serde_yaml::from_str(
+            "data_sources:\n  pipe:\n    Stdin:\n      format: json\ndata_sinks:\n  k:\n    Kafka:\n      brokers: localhost:9092\n      topic: t\n      format: csv\npipelines:\n  p:\n    data_source: data_sources.pipe\n    data_sink: data_sinks.k\n",
+        )
+        .unwrap();
+        let bound = config.bind_pipeline("p");
+        let err = bound.get_pipeline_output_plugin_config().unwrap_err();
+        assert!(err.contains("Kafka sink format"), "{err}");
+        let err = bound.validate_pipeline_for_run("p").unwrap_err();
+        assert!(err.contains("Kafka sink format"), "{err}");
+        let run_fn = include_str!("configuration.rs")
+            .split("fn validate_pipeline_for_run")
+            .nth(1)
+            .expect("validate_pipeline_for_run")
+            .split("/// This config narrowed")
+            .next()
+            .expect("scoped_to");
+        assert!(run_fn.contains("pipeline_dependency_violations"));
+        assert!(run_fn.contains("whole_config_violations"));
+        assert!(!run_fn.contains("self.validate_pipeline(name)"));
+    }
+
+    #[test]
+    fn parse_unresolved_keeps_env_refs_and_resolved_expands_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mfd.yml");
+        std::fs::write(
+            &path,
+            "data_sources:\n  pg:\n    Postgres:\n      password: ${SKIPPR_TEST_ROUNDTRIP_PW}\npipelines:\n  p:\n    data_source: data_sources.pg\n",
+        )
+        .unwrap();
+        std::env::set_var("SKIPPR_TEST_ROUNDTRIP_PW", "s3cret");
+        let authored = Config::parse_unresolved(&path).unwrap();
+        let password = |config: &Config| {
+            config.data_sources.as_ref().unwrap()["pg"].config["password"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        assert_eq!(password(&authored), "${SKIPPR_TEST_ROUNDTRIP_PW}");
+        let runnable = authored.bind_pipeline("p").resolved(Some(&path)).unwrap();
+        assert_eq!(password(&runnable), "s3cret");
+        assert_eq!(runnable.pipeline_key(), "p");
+        assert_eq!(password(&Config::load_path(&path).unwrap()), "s3cret");
+        std::env::remove_var("SKIPPR_TEST_ROUNDTRIP_PW");
+        let err = authored.resolved(None).unwrap_err();
+        assert!(err.contains("SKIPPR_TEST_ROUNDTRIP_PW"), "{err}");
+    }
+
+    #[test]
+    fn registry_references_have_one_spelling() {
+        for registry in [
+            Registry::DataSources,
+            Registry::DataSinks,
+            Registry::DeadletterSinks,
+        ] {
+            let reference = registry.reference("x");
+            assert_eq!(
+                Config::parse_registry_ref(&reference, registry).unwrap(),
+                "x"
+            );
+        }
+        assert!(Config::parse_registry_ref("data_sinks.x", Registry::DataSources).is_err());
+        assert!(Config::parse_registry_ref("data_sinks.", Registry::DataSinks).is_err());
+        assert!(Config::parse_registry_ref("data_sinks.a.b", Registry::DataSinks).is_err());
+    }
+
+    #[test]
+    #[serial]
+    fn env_refs_in_typed_fields_are_rejected_at_runtime_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mfd.yml");
+        std::fs::write(
+            &path,
+            "pipelines:\n  p:\n    sync_frequency_seconds: ${SKIPPR_TEST_SYNC}\n",
+        )
+        .unwrap();
+        std::env::set_var("SKIPPR_TEST_SYNC", "60");
+        let runtime = Config::load_path(&path);
+        std::env::remove_var("SKIPPR_TEST_SYNC");
+        assert!(runtime.is_err(), "runtime accepted a typed env ref");
+        assert!(Config::parse_unresolved(&path).is_err());
+    }
+
+    #[test]
+    #[serial]
+    fn env_ref_names_use_the_one_grammar() {
+        std::env::set_var("A-B", "x");
+        let mut value = json!({ "k": "${A-B}" });
+        let err = Config::resolve_env_refs_in_json_value(&mut value);
+        std::env::remove_var("A-B");
+        assert!(err.is_err());
+    }
+
+    #[test]
+    fn scoped_to_keeps_only_the_pipelines_entries() {
+        let config: Config = serde_yaml::from_str(
+            r#"
+pipelines:
+  mine:
+    data_source: data_sources.src
+    data_sink: data_sinks.lake
+  other:
+    data_source: data_sources.src
+    data_sink: data_sinks.pg
+data_sources:
+  src:
+    File:
+      path: /tmp/in
+  unused:
+    File:
+      path: /tmp/unused
+data_sinks:
+  lake:
+    Duckdb:
+      warehouse: file:///tmp/lake
+      table_namespace: main
+  pg:
+    Postgres:
+      user: u
+      database: d
+      password: ${UNRELATED_SECRET}
+dbt:
+  target_schema: ${UNRELATED_DBT}
+vector_sources:
+  docs:
+    path: ${UNRELATED_DOCS}
+"#,
+        )
+        .unwrap();
+        let scoped = config.scoped_to("mine").unwrap();
+        assert_eq!(scoped.pipelines.keys().collect::<Vec<_>>(), ["mine"]);
+        assert_eq!(
+            scoped.data_sources.unwrap().keys().collect::<Vec<_>>(),
+            ["src"]
+        );
+        assert_eq!(
+            scoped.data_sinks.unwrap().keys().collect::<Vec<_>>(),
+            ["lake"]
+        );
+        assert!(scoped.deadletter_sinks.is_none());
+        assert_eq!(scoped.active_pipeline.as_deref(), Some("mine"));
+        assert!(scoped.dbt.is_none() && scoped.vector_sources.is_none());
+        assert!(config.scoped_to("missing").is_err());
+    }
+
+    #[test]
+    #[serial]
+    fn removed_store_env_is_a_dependency_violation() {
+        std::env::set_var("SKIPPR_OFFSET_STORE", "dynamodb");
+        let violations = Config::new().get_config_dependency_violations();
+        std::env::remove_var("SKIPPR_OFFSET_STORE");
+        assert!(
+            violations.iter().any(|v| v.contains("SKIPPR_STORE_TYPE")),
+            "{violations:?}"
+        );
+    }
+
+    #[test]
+    fn validate_pipeline_returns_errors_instead_of_exiting() {
+        let config: Config = serde_yaml::from_str(AUTHORED_YAML).unwrap();
+        config.validate_pipeline("events").unwrap();
+        let err = config.validate_pipeline("missing").unwrap_err();
+        assert!(err.contains("'missing' is not defined"), "{err}");
+        let mut reserved = config.clone();
+        let events = reserved.pipelines["events"].clone();
+        reserved.pipelines.insert("deadletters".into(), events);
+        let err = reserved.validate_pipeline("deadletters").unwrap_err();
+        assert!(err.contains("reserved"), "{err}");
+    }
+
+    #[test]
+    fn every_checked_in_config_yaml_parses() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let mut checked = 0;
+        for entry in walkdir::WalkDir::new(&root).into_iter().filter_entry(|e| {
+            !matches!(
+                e.file_name().to_str(),
+                Some(
+                    "target"
+                        | "node_modules"
+                        | ".git"
+                        | ".venv"
+                        | ".venv-python"
+                        | "data"
+                        | "third_party"
+                )
+            )
+        }) {
+            let entry = entry.unwrap();
+            let name = entry.file_name().to_string_lossy();
+            if !(name.ends_with(".yml") || name.ends_with(".yaml")) {
+                continue;
+            }
+            let path = entry.path();
+            let Ok(text) = std::fs::read_to_string(path) else {
+                continue;
+            };
+            if !text.lines().any(|line| line.starts_with("pipelines:")) {
+                continue;
+            }
+            if let Err(err) = Config::parse_unresolved(path) {
+                panic!("{}: {err}", path.display());
+            }
+            checked += 1;
+        }
+        assert!(checked > 10, "only {checked} config YAML files found");
+    }
+
+    fn session_data_dir_config(data_dir: &str) -> Config {
+        let config: Config = serde_json::from_value(serde_json::json!({
+            "mfd": { "workspace": "quickstart" },
+            "pipelines": {
+                "orders": {
+                    "data_source": "data_sources.sample",
+                    "data_dir": data_dir
+                }
+            },
+            "data_sources": {
+                "sample": { "S3": { "s3_bucket": "b", "s3_prefix": "p" } }
+            }
+        }))
+        .unwrap();
+        config.bind_pipeline("orders")
+    }
+
+    #[test]
+    #[serial]
+    fn getenv_reads_envcache_when_process_env_is_unset() {
+        std::env::remove_var("TRANSFORM_BATCH_PARTITION_FIELDS");
+        Config::reset_envcache();
+        Config::set_evncache("TRANSFORM_BATCH_PARTITION_FIELDS", "foo");
+        assert_eq!(
+            Config::getenv("TRANSFORM_BATCH_PARTITION_FIELDS", "NULL_VALUE"),
+            "foo"
+        );
+        Config::reset_envcache();
+    }
+
+    #[test]
+    #[serial]
+    fn ingest_threads_or_is_the_one_parser() {
+        let previous = std::env::var_os("INGEST_THREADS");
+        Config::reset_envcache();
+        std::env::remove_var("INGEST_THREADS");
+        assert_eq!(Config::ingest_threads_or(7), 7);
+        std::env::set_var("INGEST_THREADS", "4");
+        Config::reset_envcache();
+        assert_eq!(Config::ingest_threads_or(7), 4);
+        std::env::set_var("INGEST_THREADS", "0");
+        Config::reset_envcache();
+        assert_eq!(Config::ingest_threads_or(7), 7);
+        match previous {
+            Some(value) => std::env::set_var("INGEST_THREADS", value),
+            None => std::env::remove_var("INGEST_THREADS"),
+        }
+        Config::reset_envcache();
+    }
+
+    fn mfd_lake_sink(
+        table: &str,
+        namespace: &str,
+    ) -> crate::helpers::plugin_config::DataSinkEntry {
+        crate::helpers::plugin_config::DataSinkEntry {
+            config: crate::helpers::plugin_config::PluginConfigEntry {
+                plugin_name: mfd_iceberg_catalog::ManifoldLakeConfig::PLUGIN_NAME.into(),
+                config: serde_json::json!({
+                    "catalog_table": table,
+                    "warehouse": "file:///tmp/warehouse",
+                    "object_store": { "type": "file" },
+                    "table_namespace": namespace
+                }),
+            },
+        }
+    }
+
+    #[test]
+    fn manifoldlake_duplicate_namespace_is_a_config_violation() {
+        let mut config = Config::new();
+        config.data_sinks = Some(
+            [
+                ("a".into(), mfd_lake_sink("cat", "bronze")),
+                ("b".into(), mfd_lake_sink("cat", "bronze")),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        let violations = config.get_config_dependency_violations();
+        assert!(
+            violations.iter().any(|v| v.contains("reuses catalog_table")
+                && v.contains("bronze")
+                && v.contains("cat")),
+            "{violations:?}"
+        );
+    }
+
+    #[test]
+    fn scoped_to_refuses_sinks_that_share_a_namespace_with_another_pipeline() {
+        let mut config: Config = serde_yaml::from_str(
+            "pipelines:\n  p1:\n    data_source: data_sources.src\n    data_sink: data_sinks.a\n  p2:\n    data_source: data_sources.src\n    data_sink: data_sinks.b\ndata_sources:\n  src:\n    S3:\n      s3_bucket: b\n      s3_prefix: p\n",
+        )
+        .unwrap();
+        config.data_sinks = Some(
+            [
+                ("a".into(), mfd_lake_sink("cat", "bronze")),
+                ("b".into(), mfd_lake_sink("cat", "bronze")),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        let err = config.scoped_to("p1").unwrap_err();
+        assert!(err.contains("reuses catalog_table"), "{err}");
+    }
+
+    #[test]
+    fn manifoldlake_pair_accepts_host_version_pins() {
+        let config: Config = serde_yaml::from_str(
+            r#"
+pipelines:
+  p:
+    data_source: data_sources.src
+    data_sink: data_sinks.lake
+data_sources:
+  src:
+    File:
+      version: "0.1.9"
+      path: /tmp/in
+data_sinks:
+  lake:
+    ManifoldLake:
+      version: "0.2.6"
+      warehouse: file:///tmp/w
+      catalog_table: cat
+      object_store:
+        type: file
+      table_namespace: bronze
+"#,
+        )
+        .unwrap();
+        config.scoped_to("p").expect("version pins are host-owned");
+    }
+
+    #[test]
+    fn manifoldlake_undecodable_config_is_a_violation() {
+        let mut config = Config::new();
+        config.data_sinks = Some(
+            [(
+                "a".into(),
+                crate::helpers::plugin_config::DataSinkEntry {
+                    config: crate::helpers::plugin_config::PluginConfigEntry {
+                        plugin_name: mfd_iceberg_catalog::ManifoldLakeConfig::PLUGIN_NAME.into(),
+                        config: serde_json::json!({ "catalog_table": "cat" }),
+                    },
+                },
+            )]
+            .into_iter()
+            .collect(),
+        );
+        let violations = config.get_config_dependency_violations();
+        assert!(
+            violations
+                .iter()
+                .any(|v| v.contains("ManifoldLake") && v.contains("Failed to decode")),
+            "{violations:?}"
+        );
+    }
+
+    #[test]
+    fn manifoldlake_distinct_namespaces_are_allowed() {
+        let mut config = Config::new();
+        config.data_sinks = Some(
+            [
+                ("a".into(), mfd_lake_sink("cat", "bronze")),
+                ("b".into(), mfd_lake_sink("cat", "silver")),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        let violations = config.get_config_dependency_violations();
+        assert!(
+            !violations
+                .iter()
+                .any(|v| v.contains("reuses catalog_table")),
+            "{violations:?}"
+        );
+    }
+
+    fn duckdb_entry(warehouse: &str, namespace: &str) -> PluginConfigEntry {
+        PluginConfigEntry {
+            plugin_name: crate::plugins::cdc::sink_capabilities::DUCKDB.name.into(),
+            config: serde_json::json!({
+                "warehouse": warehouse,
+                "table_namespace": namespace
+            }),
+        }
+    }
+
+    fn duckdb_sink(
+        warehouse: &str,
+        namespace: &str,
+    ) -> crate::helpers::plugin_config::DataSinkEntry {
+        crate::helpers::plugin_config::DataSinkEntry {
+            config: duckdb_entry(warehouse, namespace),
+        }
+    }
+
+    #[test]
+    fn duckdb_duplicate_namespace_is_a_config_violation() {
+        let mut config = Config::new();
+        config.data_sinks = Some(
+            [
+                ("a".into(), duckdb_sink("file:///tmp/lake", "bronze")),
+                ("b".into(), duckdb_sink("file:///tmp/lake", "bronze")),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        let violations = config.get_config_dependency_violations();
+        assert!(
+            violations.iter().any(|v| v.contains("reuses warehouse")
+                && v.contains("bronze")
+                && v.contains("file:///tmp/lake")),
+            "{violations:?}"
+        );
+    }
+
+    #[test]
+    fn duckdb_trailing_slash_warehouse_is_the_same_namespace() {
+        let mut config = Config::new();
+        config.data_sinks = Some(
+            [
+                ("a".into(), duckdb_sink("file:///tmp/lake", "bronze")),
+                ("b".into(), duckdb_sink("file:///tmp/lake/", "bronze")),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        let violations = config.get_config_dependency_violations();
+        assert!(
+            violations.iter().any(|v| v.contains("reuses warehouse")),
+            "{violations:?}"
+        );
+    }
+
+    #[test]
+    fn duckdb_s3_warehouse_is_a_config_violation() {
+        let mut config = Config::new();
+        config.data_sinks = Some(
+            [("a".into(), duckdb_sink("s3://bucket/wh", "bronze"))]
+                .into_iter()
+                .collect(),
+        );
+        let violations = config.get_config_dependency_violations();
+        assert!(
+            violations.iter().any(|v| v.contains("file://")),
+            "{violations:?}"
+        );
+    }
+
+    #[test]
+    fn primary_data_scope_isolates_session_data_dir() {
+        let a = session_data_dir_config("/tmp/mfd-schema-a");
+        let b = session_data_dir_config("/tmp/mfd-schema-b");
+        assert_ne!(
+            a.primary_data_scope(),
+            b.primary_data_scope(),
+            "two Sessions with different data_dirs must not share a data-plugin scope"
+        );
+        assert!(a.primary_data_scope().contains("/tmp/mfd-schema-a"));
+        assert!(b.primary_data_scope().contains("/tmp/mfd-schema-b"));
+    }
+
+    #[test]
+    #[serial]
+    fn resolves_whole_value_env_refs_recursively() {
+        std::env::set_var("SKIPPR_TEST_CONNECTION", "server=tcp:127.0.0.1");
+        std::env::set_var("SKIPPR_TEST_TABLE", "dbo.customers");
+        std::env::set_var("SKIPPR_TEST_ACCOUNT", "ACCT");
+
+        let mut value = json!({
+            "data_sources": {
+                "mssql": {
+                    "Mssql": {
+                        "connection_string": "${SKIPPR_TEST_CONNECTION}",
+                        "tables": ["${SKIPPR_TEST_TABLE}", "dbo.orders"],
+                        "literal": "prefix ${SKIPPR_TEST_TABLE}"
+                    }
+                }
+            },
+            "data_sinks": {
+                "snowflake": {
+                    "Snowflake": {
+                        "account": "${SKIPPR_TEST_ACCOUNT}"
+                    }
+                }
+            }
+        });
+
+        Config::resolve_env_refs_in_json_value(&mut value).expect("resolve env refs");
+
+        assert_eq!(
+            value["data_sources"]["mssql"]["Mssql"]["connection_string"],
+            "server=tcp:127.0.0.1"
+        );
+        assert_eq!(
+            value["data_sources"]["mssql"]["Mssql"]["tables"][0],
+            "dbo.customers"
+        );
+        assert_eq!(
+            value["data_sources"]["mssql"]["Mssql"]["literal"],
+            "prefix ${SKIPPR_TEST_TABLE}"
+        );
+        assert_eq!(
+            value["data_sinks"]["snowflake"]["Snowflake"]["account"],
+            "ACCT"
+        );
+
+        std::env::remove_var("SKIPPR_TEST_CONNECTION");
+        std::env::remove_var("SKIPPR_TEST_TABLE");
+        std::env::remove_var("SKIPPR_TEST_ACCOUNT");
+    }
+
+    #[test]
+    #[serial]
+    fn missing_env_ref_reports_config_path() {
+        std::env::remove_var("SKIPPR_TEST_MISSING");
+        let mut value = json!({
+            "data_sources": {
+                "mssql": {
+                    "Mssql": {
+                        "connection_string": "${SKIPPR_TEST_MISSING}"
+                    }
+                }
+            }
+        });
+
+        let err = Config::resolve_env_refs_in_json_value(&mut value).expect_err("missing var");
+
+        assert!(err.contains("${SKIPPR_TEST_MISSING}"));
+        assert!(err.contains("data_sources.mssql.Mssql.connection_string"));
+    }
+
+    #[test]
+    #[serial]
+    fn build_config_resolves_customer_style_plugin_env_refs() {
+        let original_config_file = std::env::var("SKIPPR_CONFIG_FILE").ok();
+        let original_connection = std::env::var("MSSQL_CONNECTION_STRING").ok();
+        let original_account = std::env::var("SNOWFLAKE_ACCOUNT").ok();
+        ENV_CACHE.write().clear();
+
+        std::env::set_var(
+            "MSSQL_CONNECTION_STRING",
+            "server=tcp:127.0.0.1,1433;database=testdb",
+        );
+        std::env::set_var("SNOWFLAKE_ACCOUNT", "ACCT");
+
+        let config_path = std::env::temp_dir().join(format!(
+            "mfd-customer-style-{}.yml",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(
+            &config_path,
+            r#"
+mfd:
+  workspace: mssql_migration
+
+pipelines:
+  mssql-migration:
+    data_source: data_sources.mssql
+    data_sink: data_sinks.snowflake
+
+data_sources:
+  mssql:
+    Mssql:
+      connection_string: ${MSSQL_CONNECTION_STRING}
+      tables: ["dbo.customers"]
+
+data_sinks:
+  snowflake:
+    Snowflake:
+      account: ${SNOWFLAKE_ACCOUNT}
+      user: test_user
+      database: ANALYTICS
+      schema: RAW
+      warehouse: COMPUTE_WH
+"#,
+        )
+        .expect("write config");
+        std::env::set_var("SKIPPR_CONFIG_FILE", &config_path);
+        let config = Config::build_config().bind_pipeline("mssql-migration");
+
+        let input = config
+            .get_pipeline_input_plugin_config()
+            .expect("input config");
+        let output = config
+            .get_pipeline_output_plugin_config()
+            .expect("output config");
+        assert_eq!(input.plugin_name, "Mssql");
+        assert_eq!(
+            input
+                .config
+                .get("connection_string")
+                .and_then(|value| value.as_str()),
+            Some("server=tcp:127.0.0.1,1433;database=testdb")
+        );
+        assert_eq!(output.plugin_name, "Snowflake");
+        assert_eq!(
+            output
+                .config
+                .get("account")
+                .and_then(|value| value.as_str()),
+            Some("ACCT")
+        );
+
+        let _ = std::fs::remove_file(&config_path);
+
+        match original_config_file {
+            Some(value) => std::env::set_var("SKIPPR_CONFIG_FILE", value),
+            None => std::env::remove_var("SKIPPR_CONFIG_FILE"),
+        }
+        match original_connection {
+            Some(value) => std::env::set_var("MSSQL_CONNECTION_STRING", value),
+            None => std::env::remove_var("MSSQL_CONNECTION_STRING"),
+        }
+        match original_account {
+            Some(value) => std::env::set_var("SNOWFLAKE_ACCOUNT", value),
+            None => std::env::remove_var("SNOWFLAKE_ACCOUNT"),
+        }
+        ENV_CACHE.write().clear();
+    }
+
+    // Tests for our new JSON parsing configuration options
+    #[test]
+    fn test_enable_single_quote_parsing() {
+        // Test environment variable override
+        std::env::set_var("SKIPPR_ENABLE_SINGLE_QUOTE_PARSING", "true");
+        assert_eq!(Config::new().get_enable_single_quote_parsing(), true);
+
+        std::env::set_var("SKIPPR_ENABLE_SINGLE_QUOTE_PARSING", "false");
+        assert_eq!(Config::new().get_enable_single_quote_parsing(), false);
+
+        // Clean up
+        std::env::remove_var("SKIPPR_ENABLE_SINGLE_QUOTE_PARSING");
+    }
+
+    #[test]
+    fn test_enable_unicode_parsing() {
+        // Test environment variable override
+        std::env::set_var("SKIPPR_ENABLE_UNICODE_PARSING", "true");
+        assert_eq!(Config::new().get_enable_unicode_parsing(), true);
+
+        std::env::set_var("SKIPPR_ENABLE_UNICODE_PARSING", "false");
+        assert_eq!(Config::new().get_enable_unicode_parsing(), false);
+
+        // Clean up
+        std::env::remove_var("SKIPPR_ENABLE_UNICODE_PARSING");
+    }
+
+    #[test]
+    fn mfd_store_yaml_type_and_name() {
+        let config: Config = serde_yaml::from_str(
+            r#"
+mfd:
+  workspace: ws
+  store:
+    type: sled
+pipelines: {}
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            config.configured_mfd_store().unwrap(),
+            Some(ManifoldStoreKind::Fjall)
+        );
+        assert!(serde_yaml::from_str::<Config>(
+            r#"
+mfd:
+  store:
+    type: dynamodb
+    name: offsets
+pipelines: {}
+"#
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn schema_sink_on_the_pipeline_is_unknown() {
+        let err = serde_yaml::from_str::<Config>(
+            r#"
+pipelines:
+  p:
+    data_source: data_sources.s
+    data_sink: data_sinks.d
+    schema_sink: schema_sinks.g
+"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("unknown field `schema_sink`"), "{err}");
+    }
+
+    #[test]
+    fn schema_sinks_is_unknown() {
+        let err = serde_yaml::from_str::<Config>(
+            "pipelines: {}
+schema_sinks:
+  g:
+    Glue:
+      glue_database_name: g
+",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("unknown field `schema_sinks`"), "{err}");
+    }
+
+    #[test]
+    fn removed_offset_store_keys_are_rejected() {
+        for key in ["offset_store: sled", "offset_dynamodb_table: old-table"] {
+            let yaml = format!("mfd:\n  workspace: ws\n  {key}\npipelines: {{}}\n");
+            let err = serde_yaml::from_str::<Config>(&yaml)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("unknown field"), "{key}: {err}");
+        }
+    }
+
+    #[test]
+    fn telemetry_yaml_flag_parses() {
+        let off: Config =
+            serde_yaml::from_str("mfd:\n  workspace: ws\n  telemetry: false\npipelines: {}\n")
+                .unwrap();
+        assert_eq!(off.mfd.as_ref().unwrap().telemetry, Some(false));
+        let on: Config =
+            serde_yaml::from_str("mfd:\n  workspace: ws\n  telemetry: true\npipelines: {}\n")
+                .unwrap();
+        assert_eq!(on.mfd.as_ref().unwrap().telemetry, Some(true));
+        assert!(!crate::telemetry::telemetry_enabled(Some(false), Some("1")));
+        assert!(crate::telemetry::telemetry_enabled(Some(true), Some("1")));
+    }
+
+    #[test]
+    fn perf_profile_yaml_flag_enables_copy_timers() {
+        let on: Config =
+            serde_yaml::from_str("mfd:\n  workspace: ws\n  perf_profile: true\npipelines: {}\n")
+                .unwrap();
+        assert_eq!(on.mfd.as_ref().unwrap().perf_profile, Some(true));
+        assert!(on.perf_profile_enabled());
+
+        let off: Config = serde_yaml::from_str(
+            "mfd:\n  workspace: ws\n  perf_profile: false\npipelines: {}\n",
+        )
+        .unwrap();
+        assert_eq!(off.mfd.as_ref().unwrap().perf_profile, Some(false));
+        assert!(!off.perf_profile_enabled());
+    }
+
+    #[test]
+    fn mfd_el_storage_mode_uses_explicit_name() {
+        let original_env = std::env::var("MFD_EL_STORAGE_MODE").ok();
+        ENV_CACHE.write().clear();
+        std::env::remove_var("MFD_EL_STORAGE_MODE");
+
+        let mut config = Config::new();
+        config.mfd = Some(Manifold {
+            mfd_el_storage_mode: Some(ElStorageMode::Local),
+            ..Manifold::default()
+        });
+
+        assert_eq!(config.get_storage_mode(), ElStorageMode::Local);
+
+        match original_env {
+            Some(value) => std::env::set_var("MFD_EL_STORAGE_MODE", value),
+            None => std::env::remove_var("MFD_EL_STORAGE_MODE"),
+        }
+        ENV_CACHE.write().clear();
+    }
+
+    #[test]
+    fn test_deadletter_config_unset_returns_none() {
+        let pipeline = Pipeline {
+            data_sink: Some("data_sinks.main".to_string()),
+            ..Pipeline::default()
+        };
+        let config = Config {
+            deadletter_sinks: Some(BTreeMap::new()),
+            ..Config::new()
+        };
+
+        assert!(
+            Config::resolve_deadletter_plugin_config_for(&config, &pipeline)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn test_deadletter_config_invalid_reference_is_rejected() {
+        let pipeline = Pipeline {
+            data_sink: Some("data_sinks.main".to_string()),
+            deadletter_sink: Some("deadletter_sinks.missing".to_string()),
+            ..Pipeline::default()
+        };
+        let config = Config {
+            deadletter_sinks: Some(BTreeMap::new()),
+            ..Config::new()
+        };
+
+        assert!(Config::resolve_deadletter_plugin_config_for(&config, &pipeline).is_err());
+        assert!(!Config::deadletter_config_violations_for(&config, &pipeline).is_empty());
+    }
+
+    #[test]
+    fn malformed_pipeline_registry_ref_returns_friendly_error() {
+        let config: Config = serde_json::from_value(json!({
+            "mfd": {
+                "workspace": "default"
+            },
+            "pipelines": {
+                "bike_hire": {
+                    "data_source": "s3_bike_hire",
+                    "data_sink": "data_sinks.snowflake"
+                }
+            },
+            "data_sources": {
+                "s3_bike_hire": {
+                    "S3": {
+                        "s3_bucket": "bucket",
+                        "s3_prefix": "prefix/"
+                    }
+                }
+            },
+            "data_sinks": {
+                "snowflake": {
+                    "Snowflake": {
+                        "account": "acct"
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        let pipeline = config.pipelines.get("bike_hire").unwrap();
+
+        let err = Config::validate_pipeline_registry_refs_for(&config, "bike_hire", pipeline)
+            .expect_err("unqualified data_source should be rejected");
+
+        assert!(err.contains("pipeline 'bike_hire'"));
+        assert!(err.contains("data_source"));
+        assert!(err.contains("Expected 'data_sources.<name>'"));
+    }
+
+    #[test]
+    fn missing_pipeline_input_config_names_missing_registry_entry() {
+        ENV_CACHE.write().clear();
+
+        let config: Config = serde_json::from_value(json!({
+            "mfd": {
+                "workspace": "default"
+            },
+            "pipelines": {
+                "bike_hire": {
+                    "data_source": "data_sources.missing",
+                    "data_sink": "data_sinks.output"
+                }
+            },
+            "data_sources": {},
+            "data_sinks": {
+                "output": {
+                    "Snowflake": {
+                        "account": "acct"
+                    }
+                }
+            }
+        }))
+        .unwrap();
+
+        let config = config.bind_pipeline("bike_hire");
+        let err = config
+            .get_pipeline_input_plugin_config()
+            .expect_err("missing input registry entry should be rejected");
+
+        assert!(err.contains("pipeline 'bike_hire'"));
+        assert!(err.contains("data_sources.missing"));
+        assert!(err.contains("not defined in data_sources"));
+
+        ENV_CACHE.write().clear();
+    }
+
+    #[test]
+    #[serial]
+    fn invalid_numeric_env_is_reported_as_config_violation() {
+        let original = std::env::var("BUFFER_THRESHOLD_BYTES").ok();
+        ENV_CACHE.write().clear();
+        std::env::set_var("BUFFER_THRESHOLD_BYTES", "lots");
+
+        let violations = Config::new().get_config_dependency_violations();
+
+        assert!(violations.iter().any(|violation| {
+            violation.contains("BUFFER_THRESHOLD_BYTES")
+                && violation.contains("Expected an unsigned integer")
+        }));
+
+        match original {
+            Some(value) => std::env::set_var("BUFFER_THRESHOLD_BYTES", value),
+            None => std::env::remove_var("BUFFER_THRESHOLD_BYTES"),
+        }
+        ENV_CACHE.write().clear();
+    }
+
+    #[test]
+    #[serial]
+    fn wal_bytes_per_file_defaults_to_pipeline_buffer_target() {
+        let original_wal_bytes = std::env::var("WAL_BYTES_PER_FILE").ok();
+        let original_buffer_bytes = std::env::var("BUFFER_THRESHOLD_BYTES").ok();
+        ENV_CACHE.write().clear();
+        std::env::remove_var("WAL_BYTES_PER_FILE");
+        std::env::remove_var("BUFFER_THRESHOLD_BYTES");
+
+        let config: Config = serde_yaml::from_str(
+            r#"
+mfd:
+  workspace: default
+pipelines:
+  small:
+    buffer_threshold_bytes: 1024
+  bike_hire:
+    buffer_threshold_bytes: 20000000
+  large:
+    buffer_threshold_bytes: 134217728
+"#,
+        )
+        .unwrap();
+
+        ENV_CACHE.write().clear();
+        assert_eq!(
+            config.bind_pipeline("small").get_wal_bytes_per_file(),
+            4 * 1024 * 1024
+        );
+
+        ENV_CACHE.write().clear();
+        assert_eq!(
+            config.bind_pipeline("bike_hire").get_wal_bytes_per_file(),
+            20_000_000
+        );
+
+        ENV_CACHE.write().clear();
+        assert_eq!(
+            config.bind_pipeline("large").get_wal_bytes_per_file(),
+            64 * 1024 * 1024
+        );
+
+        match original_wal_bytes {
+            Some(value) => std::env::set_var("WAL_BYTES_PER_FILE", value),
+            None => std::env::remove_var("WAL_BYTES_PER_FILE"),
+        }
+        match original_buffer_bytes {
+            Some(value) => std::env::set_var("BUFFER_THRESHOLD_BYTES", value),
+            None => std::env::remove_var("BUFFER_THRESHOLD_BYTES"),
+        }
+        ENV_CACHE.write().clear();
+    }
+
+    #[test]
+    #[serial]
+    fn wal_bytes_per_file_env_override_wins() {
+        let original_wal_bytes = std::env::var("WAL_BYTES_PER_FILE").ok();
+        ENV_CACHE.write().clear();
+        std::env::set_var("WAL_BYTES_PER_FILE", "8388608");
+
+        let config: Config = serde_yaml::from_str(
+            r#"
+mfd:
+  workspace: default
+pipelines:
+  bike_hire:
+    buffer_threshold_bytes: 20000000
+"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            config.bind_pipeline("bike_hire").get_wal_bytes_per_file(),
+            8 * 1024 * 1024
+        );
+
+        match original_wal_bytes {
+            Some(value) => std::env::set_var("WAL_BYTES_PER_FILE", value),
+            None => std::env::remove_var("WAL_BYTES_PER_FILE"),
+        }
+        ENV_CACHE.write().clear();
+    }
+
+    #[test]
+    #[serial]
+    fn invalid_config_file_parse_returns_friendly_error() {
+        let original_config_file = std::env::var("SKIPPR_CONFIG_FILE").ok();
+        let tempdir = tempfile::tempdir().expect("create tempdir");
+        let config_path = tempdir.path().join("mfd.yml");
+        std::fs::write(&config_path, "mfd:\n  workspace: [").expect("write config");
+        std::env::set_var("SKIPPR_CONFIG_FILE", &config_path);
+
+        let err = Config::try_build_config().expect_err("invalid yaml should be rejected");
+
+        assert!(err.contains("Failed to parse YAML config"));
+        assert!(err.contains(config_path.to_string_lossy().as_ref()));
+
+        match original_config_file {
+            Some(value) => std::env::set_var("SKIPPR_CONFIG_FILE", value),
+            None => std::env::remove_var("SKIPPR_CONFIG_FILE"),
+        }
+        ENV_CACHE.write().clear();
+    }
+
+    #[test]
+    #[serial]
+    fn plugin_versions_are_resolved_per_active_plugin_config() {
+        ENV_CACHE.write().clear();
+
+        let config: Config = serde_yaml::from_str(
+            r#"
+mfd:
+  workspace: default
+  tenant: default
+  mfd_s3_bucket: mfd-e2e-sample-data-output
+pipelines:
+  bike_hire:
+    data_source: data_sources.input
+    data_sink: data_sinks.output
+    deadletter_sink: deadletter_sinks.deadletters
+data_sources:
+  input:
+    S3:
+      version: 1.2.3
+      s3_bucket: source-bucket
+      s3_prefix: input/
+data_sinks:
+  output:
+    Athena:
+      version: 2.3.4
+      athena_workgroup_name: bikehire
+      s3_bucket: output-bucket
+      athena_results_s3_bucket: output-bucket
+      s3_prefix: bikehire
+      glue_database_name: datalake
+deadletter_sinks:
+  deadletters:
+    S3:
+      version: 4.5.6
+      s3_bucket: deadletters-bucket
+      s3_prefix: deadletters/
+"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            config
+                .bind_pipeline("bike_hire")
+                .get_pipeline_input_plugin_version()
+                .unwrap()
+                .as_deref(),
+            Some("1.2.3")
+        );
+        assert_eq!(
+            config
+                .bind_pipeline("bike_hire")
+                .get_pipeline_output_plugin_version()
+                .unwrap()
+                .as_deref(),
+            Some("2.3.4")
+        );
+        assert_eq!(
+            config
+                .bind_pipeline("bike_hire")
+                .get_pipeline_deadletter_plugin_version()
+                .unwrap()
+                .as_deref(),
+            Some("4.5.6")
+        );
+
+        ENV_CACHE.write().clear();
+    }
+
+    #[test]
+    #[serial]
+    fn wal_storage_cli_overrides_env() {
+        ENV_CACHE.write().clear();
+        let original = std::env::var("WAL_STORAGE").ok();
+        std::env::set_var("WAL_STORAGE", "disk");
+        Config::set_wal_storage("s3");
+        assert_eq!(
+            Config::parse_wal_storage().unwrap(),
+            crate::helpers::wal_storage::WalStorage::S3
+        );
+        match original {
+            Some(value) => std::env::set_var("WAL_STORAGE", value),
+            None => std::env::remove_var("WAL_STORAGE"),
+        }
+        ENV_CACHE.write().clear();
+    }
+
+    #[test]
+    #[serial]
+    fn unknown_wal_storage_is_rejected() {
+        ENV_CACHE.write().clear();
+        let original = std::env::var("WAL_STORAGE").ok();
+        std::env::set_var("WAL_STORAGE", "memory");
+        Config::set_evncache("WAL_STORAGE", "memory");
+        assert!(matches!(
+            Config::parse_wal_storage(),
+            Err(crate::helpers::wal_storage::ConfigError::InvalidWalStorage(
+                _
+            ))
+        ));
+        match original {
+            Some(value) => std::env::set_var("WAL_STORAGE", value),
+            None => std::env::remove_var("WAL_STORAGE"),
+        }
+        ENV_CACHE.write().clear();
+    }
+
+    fn parse_mfd_yml_like_mfd(yaml: &str) -> Result<Config, String> {
+        let config: serde_value::Value = serde_yaml::from_str(yaml)
+            .map_err(|err| format!("Failed to parse YAML config: {err}"))?;
+        let string_val = serde_json::to_string(&config)
+            .map_err(|err| format!("Failed to normalize config: {err}"))?;
+        serde_json::from_str(&string_val)
+            .map_err(|err| format!("Invalid Manifold configuration: {err}"))
+    }
+
+    #[test]
+    fn rust_line_continuation_stripped_yaml_is_rejected() {
+        // Live WAL dump from gen 42 host-0: Rust `"\n\"` stripped every YAML indent.
+        let yaml = "mfd:\nworkspace: platform\ntenant: system\n\npipelines:\notel-traces:\ndata_source: data_sources.otlp_traces\ndata_sink: data_sinks.lake\n";
+        let err = parse_mfd_yml_like_mfd(yaml).expect_err("stripped YAML must not parse");
+        assert!(
+            err.contains("unknown field `data_sink`"),
+            "expected unknown-field Config error, got {err}"
+        );
+    }
+
+    #[test]
+    fn platform_otel_cookbook_yaml_parses() {
+        let yaml = include_str!("../../examples/otel/mfd.yml");
+        let config = parse_mfd_yml_like_mfd(yaml).expect("cookbook mfd.yml must parse");
+        let lake = config
+            .data_sinks
+            .as_ref()
+            .and_then(|sinks| sinks.get("lake"))
+            .expect("data_sinks.lake");
+        assert_eq!(lake.config.plugin_name, "ManifoldLake");
+    }
+
+    #[test]
+    fn query_namespace_business_keys_requires_cdc_pipeline_type() {
+        use crate::pipeline_type::PipelineType;
+        let cdc = CdcPipelineConfig {
+            default: CdcNamespaceConfig {
+                business_key_columns: vec!["id".into()],
+                null_key_policy: None,
+            },
+            namespaces: BTreeMap::new(),
+        };
+        let empty = HashMap::new();
+        assert!(
+            query_namespace_business_keys(PipelineType::Ingest, Some(&cdc), &empty, "orders",)
+                .is_empty()
+        );
+        assert!(
+            query_namespace_business_keys(PipelineType::Copy, Some(&cdc), &empty, "orders",)
+                .is_empty()
+        );
+        assert_eq!(
+            query_namespace_business_keys(PipelineType::Cdc, Some(&cdc), &empty, "orders",),
+            vec!["id".to_string()]
+        );
+        assert!(
+            query_namespace_business_keys(PipelineType::Cdc, None, &empty, "orders",).is_empty()
+        );
+    }
+
+    #[test]
+    fn cdc_pipeline_config_resolve_contracts_uses_source_then_default() {
+        let cdc = CdcPipelineConfig {
+            default: CdcNamespaceConfig {
+                business_key_columns: vec!["def_id".into()],
+                null_key_policy: None,
+            },
+            namespaces: BTreeMap::from([(
+                "orders".into(),
+                CdcNamespaceConfig {
+                    business_key_columns: Vec::new(),
+                    null_key_policy: None,
+                },
+            )]),
+        };
+        let source = HashMap::from([("orders".into(), vec!["src_id".into()])]);
+        assert_eq!(
+            cdc.resolve_contracts(&source)
+                .for_namespace("orders")
+                .unwrap()
+                .business_key_columns,
+            vec!["src_id".to_string()]
+        );
+        assert_eq!(
+            cdc.resolve_contracts(&HashMap::new())
+                .for_namespace("orders")
+                .unwrap()
+                .business_key_columns,
+            vec!["def_id".to_string()]
+        );
+        assert_eq!(
+            cdc.resolve_contracts(&HashMap::new())
+                .for_namespace("discovered")
+                .unwrap()
+                .business_key_columns,
+            vec!["def_id".to_string()]
+        );
+    }
+
+    #[test]
+    fn pipeline_without_data_sink_validates() {
+        let config: Config = serde_json::from_value(json!({
+            "mfd": { "workspace": "quickstart", "mfd_el_storage_mode": "local" },
+            "pipelines": {
+                "bikehire": { "data_source": "data_sources.sample" }
+            },
+            "data_sources": {
+                "sample": { "S3": { "s3_bucket": "mfd-public-sample-data", "s3_prefix": "bike-hire" } }
+            }
+        }))
+        .unwrap();
+        let pipeline = config.pipelines.get("bikehire").unwrap();
+        Config::validate_pipeline_registry_refs_for(&config, "bikehire", pipeline)
+            .expect("data_sink is optional");
+    }
+
+    #[test]
+    fn pipeline_without_data_source_still_fails() {
+        let config: Config = serde_json::from_value(json!({
+            "mfd": { "workspace": "quickstart" },
+            "pipelines": {
+                "bikehire": { "data_sink": "data_sinks.warehouse" }
+            },
+            "data_sinks": {
+                "warehouse": { "Snowflake": { "account": "acct" } }
+            }
+        }))
+        .unwrap();
+        let pipeline = config.pipelines.get("bikehire").unwrap();
+        let err = Config::validate_pipeline_registry_refs_for(&config, "bikehire", pipeline)
+            .expect_err("data_source remains required");
+        assert!(err.contains("data_source is required"));
+    }
+}

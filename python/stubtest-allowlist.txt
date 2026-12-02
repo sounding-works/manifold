@@ -1,0 +1,4 @@
+# maturin's generated `mfd/__init__.py` re-exports the native `mfd.mfd`
+# module and copies its PyO3 `__all__`. The stub describes the package surface.
+mfd.__all__
+mfd.mfd

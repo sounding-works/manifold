@@ -1,0 +1,39 @@
+[package]
+name = "mfd-plugin-data-sink-manifoldlake"
+version = "0.2.17"
+edition = "2021"
+
+[[bin]]
+name = "mfd-plugin-data-sink-manifoldlake"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+tokio.workspace = true
+mfd-runtime-sdk.workspace = true
+mfd-iceberg-writer = { path = "../../../crates/mfd-iceberg-writer" }
+mfd-iceberg-catalog = { path = "../../../crates/mfd-iceberg-catalog" }
+mfd-iceberg-catalog-dynamodb = { path = "../../../crates/mfd-iceberg-catalog-dynamodb" }
+iceberg = "0.9.1"
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[package.metadata.mfd-plugin]
+kind = "DataSink"
+plugin_name = "ManifoldLake"
+
+[package.metadata.mfd-plugin.sink_capability]
+name = "ManifoldLake"
+max_sessions_per_child = 8
+guarantee_tier = "ExactOnceCdcEligible"
+can_manage_mfd_columns = true
+can_maintain_tombstone_tables = true
+can_compare_order_tokens = true
+supports_transactions = true
+retry_semantics = "TransactionalIdempotent"
+grouping_support = "FinalStateBatches"
+supports_merge_by_key = true
+supports_replace_partition = true
+supports_replace_table = true
+supports_primary_key_metadata = false

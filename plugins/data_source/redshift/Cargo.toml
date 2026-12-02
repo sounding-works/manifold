@@ -1,0 +1,37 @@
+[package]
+name = "mfd-plugin-data-source-redshift"
+version = "0.1.20"
+edition = "2021"
+
+[[bin]]
+name = "mfd-plugin-data-source-redshift"
+path = "src/main.rs"
+
+[dependencies]
+async-trait.workspace = true
+datafusion.workspace = true
+clap.workspace = true
+tokio.workspace = true
+mfd-runtime-sdk.workspace = true
+arrow.workspace = true
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+
+aws-config = "1.5.1"
+aws-sdk-redshiftdata = { version = "1" }
+hex = "0.4.3"
+serde.workspace = true
+serde_derive = "1.0.105"
+serde_json = "1.0.85"
+tracing = "0.1"
+[package.metadata.mfd-plugin]
+kind = "DataSource"
+plugin_name = "Redshift"
+
+[package.metadata.mfd-plugin.source_capability]
+name = "Redshift"
+guarantee_tier = "IncrementalOnly"
+checkpoint_style = "CursorBased"
+bootstrap_style = "FullScan"
+order_model = "UnsupportedForFinalState"
+supports_deletes = false
+event_id_semantics = "None"

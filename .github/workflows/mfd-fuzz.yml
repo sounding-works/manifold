@@ -1,0 +1,78 @@
+name: mfd-fuzz
+
+on:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_BUILD_JOBS: "2"
+
+jobs:
+  linux_contracts:
+    name: fuzz workflow contracts
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python3 .github/scripts/test_release_sha_batteries.py
+
+  linux_fuzz:
+    name: cargo fuzz (linux x86)
+    needs: linux_contracts
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+    defaults:
+      run:
+        working-directory: mfd
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: mfd/cloud
+          path: cloud
+          token: ${{ secrets.SKIPPR_CLOUD_CHECKOUT_TOKEN }}
+      - uses: actions/checkout@v4
+        with:
+          path: mfd
+          submodules: true
+      - name: Install Linux x86 build deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y protobuf-compiler cmake libcurl4-openssl-dev libssl-dev pkg-config clang
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: llvm-tools-preview, rust-src
+      - name: R2 sccache
+        if: env.R2_ACCESS_KEY_ID != ''
+        uses: ./mfd/.github/actions/configure-r2-sccache
+        with:
+          account_id: ${{ secrets.R2_ACCOUNT_ID }}
+          access_key_id: ${{ secrets.R2_ACCESS_KEY_ID }}
+          secret_access_key: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+      - name: Seed world_schedule corpus from named DST scripts
+        run: cargo test -p mfd --lib -- fuzz_corpus_has_every_named_script
+      - name: Timeboxed fuzz (timeout fails)
+        run: |
+          set -euo pipefail
+          cargo +nightly fuzz run world_schedule --fuzz-dir fuzz -- -max_total_time=120
+          cargo +nightly fuzz run copy_frames --fuzz-dir fuzz -- -max_total_time=60
+          cargo +nightly fuzz run failpoint_names --fuzz-dir fuzz -- -max_total_time=30
+          cargo +nightly fuzz run alter_sql --fuzz-dir fuzz -- -max_total_time=60
+          cargo +nightly fuzz run wal_slices --fuzz-dir fuzz -- -max_total_time=30
+          cargo +nightly fuzz run catalog_row --fuzz-dir fuzz -- -max_total_time=30
+          cargo +nightly fuzz run iceberg_metadata --fuzz-dir fuzz -- -max_total_time=30
+          cargo +nightly fuzz run iceberg_partition_spec --fuzz-dir fuzz -- -max_total_time=30
+          cargo +nightly fuzz run discover_json --fuzz-dir fuzz -- -max_total_time=30
+          cargo +nightly fuzz run migrate_journal --fuzz-dir fuzz -- -max_total_time=30
+          cargo +nightly fuzz run pipeline_yaml --fuzz-dir fuzz -- -max_total_time=30
+          cargo +nightly fuzz run checkpoint_envelope --fuzz-dir fuzz -- -max_total_time=30
+          cargo +nightly fuzz run order_tokens --fuzz-dir fuzz -- -max_total_time=30

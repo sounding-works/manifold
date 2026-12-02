@@ -1,0 +1,1763 @@
+//! Connect persist: read → parse → merge → write unresolved `mfd.yml`.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+
+use serde::Serialize;
+
+use crate::helpers::configuration::{is_env_ref, Config, Registry, Manifold, WholeConfigCheck};
+use crate::helpers::plugin_config::DataSinkEntry;
+use crate::helpers::wal_storage::{ElStorageMode, ManifoldStore, ManifoldStoreKind};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ConnectRole {
+    DataSource,
+    DataSink,
+}
+
+impl ConnectRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::DataSource => "data_source",
+            Self::DataSink => "data_sink",
+        }
+    }
+
+    fn registry(self) -> Registry {
+        match self {
+            Self::DataSource => Registry::DataSources,
+            Self::DataSink => Registry::DataSinks,
+        }
+    }
+}
+
+pub fn discover_config_path() -> PathBuf {
+    let found = Config::find_config_file();
+    if !found.is_empty() {
+        return PathBuf::from(found);
+    }
+    PathBuf::from("./mfd.yml")
+}
+
+/// Connect and `save` write YAML; a `.json` / `.toml` config is read-only to them.
+fn require_yaml_path(path: &Path) -> Result<(), String> {
+    match path.extension().and_then(|ext| ext.to_str()) {
+        Some("yml" | "yaml") => Ok(()),
+        _ => Err(format!(
+            "{} is not a YAML (.yml / .yaml) file; connect and save write YAML only",
+            path.display()
+        )),
+    }
+}
+
+/// Registry entry names are referenced as `<registry>.<name>`.
+pub fn check_entry_name(name: &str) -> Result<(), String> {
+    if name.trim().is_empty() || name.contains('.') {
+        return Err(format!(
+            "entry name {name:?} must be non-empty and contain no '.'"
+        ));
+    }
+    Ok(())
+}
+
+pub fn load_document(path: &Path) -> Result<serde_yaml::Value, String> {
+    require_yaml_path(path)?;
+    if !path.exists() {
+        return Ok(serde_yaml::Value::Mapping(serde_yaml::Mapping::new()));
+    }
+    let raw = fs::read_to_string(path)
+        .map_err(|err| format!("failed to read {}: {err}", path.display()))?;
+    serde_yaml::from_str(&raw).map_err(|err| format!("failed to parse {}: {err}", path.display()))
+}
+
+fn mapping<'a>(
+    value: &'a mut serde_yaml::Value,
+    key: &str,
+) -> Result<&'a mut serde_yaml::Mapping, String> {
+    if value.is_null() {
+        *value = serde_yaml::Value::Mapping(serde_yaml::Mapping::new());
+    }
+    let map = value
+        .as_mapping_mut()
+        .ok_or_else(|| format!("expected mapping at {key}"))?;
+    Ok(map)
+}
+
+fn child_mapping<'a>(
+    parent: &'a mut serde_yaml::Mapping,
+    key: &str,
+) -> Result<&'a mut serde_yaml::Mapping, String> {
+    let k = serde_yaml::Value::String(key.to_string());
+    if !parent.contains_key(&k) || parent.get(&k).map(|v| v.is_null()).unwrap_or(false) {
+        parent.insert(
+            k.clone(),
+            serde_yaml::Value::Mapping(serde_yaml::Mapping::new()),
+        );
+    }
+    parent
+        .get_mut(&k)
+        .and_then(|v| v.as_mapping_mut())
+        .ok_or_else(|| format!("expected mapping for {key}"))
+}
+
+/// Plugin or root fields keyed by top-level YAML key.
+type YamlFields = BTreeMap<String, serde_yaml::Value>;
+
+/// The one field merge: each top-level key replaces that key wholesale (a nested
+/// `object_store` or `auth` is one value); keys the caller does not name are kept.
+fn merge_fields(map: &mut serde_yaml::Mapping, fields: YamlFields) {
+    for (key, value) in fields {
+        map.insert(key.into(), value);
+    }
+}
+
+/// Fold dotted CLI paths (`auth.password`) into top-level nested values.
+fn nest_fields(fields: YamlFields) -> Result<YamlFields, String> {
+    let mut nested = serde_yaml::Mapping::new();
+    for (path, value) in fields {
+        insert_path(&mut nested, &path, value)?;
+    }
+    Ok(nested
+        .into_iter()
+        .filter_map(|(key, value)| key.as_str().map(|key| (key.to_string(), value)))
+        .collect())
+}
+
+fn top_level_fields<T: Serialize>(value: &T, what: &str) -> Result<YamlFields, String> {
+    match serde_yaml::to_value(value).map_err(|err| format!("failed to serialize {what}: {err}"))? {
+        serde_yaml::Value::Mapping(map) => map
+            .into_iter()
+            .map(|(key, value)| {
+                key.as_str()
+                    .map(|key| (key.to_string(), value))
+                    .ok_or_else(|| format!("{what} has a non-string key"))
+            })
+            .collect(),
+        serde_yaml::Value::Null => Ok(YamlFields::new()),
+        _ => Err(format!("{what} must serialize to a mapping")),
+    }
+}
+
+/// Secret fields hold `${ENV}` references only; plaintext never reaches mfd.yml.
+fn validate_secret_refs(plugin: ConnectPlugin, fields: &YamlFields) -> Result<(), String> {
+    for key in plugin.secret_fields() {
+        let Some(value) = yaml_get_path(fields, key) else {
+            continue;
+        };
+        if value.is_null() || value.as_str().is_some_and(is_env_ref) {
+            continue;
+        }
+        return Err(format!(
+            "secret field '{key}' must be an unresolved ${{ENV}} reference like ${{NAME}}"
+        ));
+    }
+    Ok(())
+}
+
+/// A registry entry's plugin kind is fixed once written. Kinds match
+/// case-insensitively, like the engine's plugin lookup.
+fn check_same_plugin(name: &str, existing: &str, plugin_name: &str) -> Result<(), String> {
+    if existing.eq_ignore_ascii_case(plugin_name) {
+        return Ok(());
+    }
+    Err(format!(
+        "plugin name '{name}' already uses {existing}, not {plugin_name}"
+    ))
+}
+
+/// Merge one plugin entry into `<registry>.<name>`. The entry's plugin kind is
+/// fixed once written; a different kind under the same name is an error.
+fn merge_registry_entry(
+    root: &mut serde_yaml::Mapping,
+    registry: Registry,
+    name: &str,
+    plugin: ConnectPlugin,
+    fields: YamlFields,
+) -> Result<(), String> {
+    let plugin_name = plugin.plugin_name();
+    let entry = child_mapping(child_mapping(root, registry.key())?, name)?;
+    if let Some(existing_kind) = plugin_key(entry).map(str::to_string) {
+        check_same_plugin(name, &existing_kind, plugin_name)?;
+        if let Some(body) = entry.remove(existing_kind.as_str()) {
+            entry.insert(plugin_name.into(), body);
+        }
+    }
+    merge_fields(child_mapping(entry, plugin_name)?, fields);
+    Ok(())
+}
+
+fn connect_plugin_for(
+    registry: Registry,
+    entry: &crate::helpers::plugin_config::PluginConfigEntry,
+) -> Result<ConnectPlugin, String> {
+    let name = entry.plugin_name.as_str();
+    let plugin = match registry {
+        Registry::DataSources => DataSource::parse(name).map(DataSource::plugin),
+        Registry::DataSinks | Registry::DeadletterSinks => {
+            DataSink::parse(name).map(DataSink::plugin)
+        }
+    };
+    plugin.ok_or_else(|| format!("{name} is not a {} plugin", registry.key()))
+}
+
+/// The one config merge, shared by `mfd connect`, `Config.save`, and
+/// in-memory `Config` registration. Every top-level key `update` sets replaces
+/// that key; keys and entries it does not set are kept. `store` is replaced
+/// whole, local storage drops `mfd_s3_bucket`, a named entry keeps its
+/// plugin kind, and secret fields must be `${ENV}` references.
+pub fn merge_config(root: &mut serde_yaml::Mapping, update: &Config) -> Result<(), String> {
+    if let Some(mfd) = &update.mfd {
+        let fields = top_level_fields(mfd, "mfd")?;
+        let mfd_map = child_mapping(root, "mfd")?;
+        merge_fields(mfd_map, fields);
+        let local_without_bucket = mfd.mfd_el_storage_mode == Some(ElStorageMode::Local)
+            && mfd.mfd_s3_bucket.is_none();
+        if local_without_bucket {
+            mfd_map.remove("mfd_s3_bucket");
+        }
+        if mfd_map.is_empty() {
+            root.remove("mfd");
+        }
+    }
+    let plugin_registries = [(Registry::DataSources, update.data_sources.as_ref())];
+    for (registry, entries) in plugin_registries {
+        for (name, entry) in entries.into_iter().flatten() {
+            let plugin = connect_plugin_for(registry, entry)?;
+            let fields = top_level_fields(&entry.config, entry.plugin_name.as_str())?;
+            merge_registry_entry(root, registry, name, plugin, fields)?;
+        }
+    }
+    let sink_registries = [
+        (Registry::DataSinks, update.data_sinks.as_ref()),
+        (Registry::DeadletterSinks, update.deadletter_sinks.as_ref()),
+    ];
+    for (registry, entries) in sink_registries {
+        for (name, entry) in entries.into_iter().flatten() {
+            let plugin = connect_plugin_for(registry, &entry.config)?;
+            let fields = top_level_fields(&entry.config.config, &entry.config.plugin_name)?;
+            merge_registry_entry(root, registry, name, plugin, fields)?;
+        }
+    }
+    if !update.pipelines.is_empty() {
+        let pipelines = child_mapping(root, "pipelines")?;
+        for (name, pipeline) in &update.pipelines {
+            merge_fields(
+                child_mapping(pipelines, name)?,
+                top_level_fields(pipeline, name)?,
+            );
+        }
+    }
+    if let Some(dbt) = &update.dbt {
+        merge_fields(child_mapping(root, "dbt")?, top_level_fields(dbt, "dbt")?);
+    }
+    if let Some(vector_sources) = &update.vector_sources {
+        merge_fields(
+            child_mapping(root, "vector_sources")?,
+            top_level_fields(vector_sources, "vector_sources")?,
+        );
+    }
+    Ok(())
+}
+
+/// What every written or merged config must satisfy: it parses, every entry
+/// is a known plugin for its registry, secret fields are `${ENV}` refs, and
+/// every pipeline that has a `data_source` validates. A pipeline is built one
+/// entry at a time, so one without a source yet is not checked.
+fn parse_document(doc: serde_yaml::Value, what: &str) -> Result<Config, String> {
+    let config: Config = serde_yaml::from_value(doc)
+        .map_err(|err| format!("merged {what} is not a valid config: {err}"))?;
+    let plugin_entries = [(Registry::DataSources, config.data_sources.as_ref())]
+        .into_iter()
+        .flat_map(|(registry, entries)| {
+            entries
+                .into_iter()
+                .flatten()
+                .map(move |(n, e)| (registry, n, e))
+        });
+    let sink_entries = [
+        (Registry::DataSinks, config.data_sinks.as_ref()),
+        (Registry::DeadletterSinks, config.deadletter_sinks.as_ref()),
+    ]
+    .into_iter()
+    .flat_map(|(registry, entries)| {
+        entries
+            .into_iter()
+            .flatten()
+            .map(move |(n, e)| (registry, n, &e.config))
+    });
+    for (registry, name, entry) in plugin_entries.chain(sink_entries) {
+        let plugin = connect_plugin_for(registry, entry)?;
+        let fields = top_level_fields(&entry.config, &entry.plugin_name)?;
+        validate_secret_refs(plugin, &fields)
+            .map_err(|err| format!("{}.{name}: {err}", registry.key()))?;
+    }
+    for (name, _) in config
+        .pipelines
+        .iter()
+        .filter(|(_, p)| p.data_source.is_some())
+    {
+        config.validate_pipeline(name)?;
+    }
+    config.check_whole_config(WholeConfigCheck::Write)?;
+    Ok(config)
+}
+
+/// `update` merged over `base` in memory: the config `save_config` would write.
+pub fn merge(base: &Config, update: &Config) -> Result<Config, String> {
+    let mut doc =
+        serde_yaml::to_value(base).map_err(|err| format!("failed to serialize config: {err}"))?;
+    merge_config(mapping(&mut doc, "config")?, update)?;
+    parse_document(doc, "config")
+}
+
+/// Merge-write `update` into the YAML at `path` (or a new file). The written
+/// document must pass `parse_document`.
+pub fn save_config(path: &Path, update: &Config) -> Result<(), String> {
+    let mut doc = load_document(path)?;
+    merge_config(mapping(&mut doc, "document")?, update)?;
+    parse_document(doc.clone(), &path.display().to_string())?;
+    write_document(path, &doc)
+}
+
+/// Root `mfd:` keys from CLI global flags; `None` when no flag is set.
+pub fn mfd_keys(
+    workspace: Option<&str>,
+    storage_mode: Option<ElStorageMode>,
+    wal_s3_bucket: Option<&str>,
+    store_type: Option<ManifoldStoreKind>,
+    mfd_s3_bucket: Option<&str>,
+    tenant: Option<&str>,
+) -> Result<Option<Manifold>, String> {
+    let store = store_type.map(|kind| ManifoldStore { kind, name: None });
+    let mfd = Manifold {
+        workspace: workspace.map(str::to_string),
+        tenant: tenant.map(str::to_string),
+        mfd_s3_bucket: mfd_s3_bucket.map(str::to_string),
+        mfd_el_storage_mode: storage_mode,
+        wal_s3_bucket: wal_s3_bucket.map(str::to_string),
+        store,
+        perf_profile: None,
+        telemetry: None,
+    };
+    Ok((mfd != Manifold::default()).then_some(mfd))
+}
+
+/// The registries a data sink plugin can be written to.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SinkRegistry {
+    Data,
+    Deadletter,
+}
+
+impl SinkRegistry {
+    pub fn registry(self) -> Registry {
+        match self {
+            Self::Data => Registry::DataSinks,
+            Self::Deadletter => Registry::DeadletterSinks,
+        }
+    }
+}
+
+/// An entry's plugin key.
+fn plugin_key(entry: &serde_yaml::Mapping) -> Option<&str> {
+    entry.keys().filter_map(serde_yaml::Value::as_str).next()
+}
+
+/// Write one registry entry.
+fn write_entry(
+    root: &mut serde_yaml::Mapping,
+    registry: Registry,
+    name: &str,
+    plugin: ConnectPlugin,
+    fields: YamlFields,
+) -> Result<(), String> {
+    validate_secret_refs(plugin, &fields)
+        .map_err(|err| format!("{}: {err}", registry.reference(name)))?;
+    merge_registry_entry(root, registry, name, plugin, fields)
+}
+
+/// Register one data or deadletter sink in memory.
+pub fn register_sink(
+    base: &Config,
+    sinks: SinkRegistry,
+    name: &str,
+    entry: &DataSinkEntry,
+) -> Result<Config, String> {
+    let mut doc =
+        serde_yaml::to_value(base).map_err(|err| format!("failed to serialize config: {err}"))?;
+    let root = mapping(&mut doc, "config")?;
+    let registry = sinks.registry();
+    let plugin = connect_plugin_for(registry, &entry.config)?;
+    let fields = top_level_fields(&entry.config.config, &entry.config.plugin_name)?;
+    write_entry(root, registry, name, plugin, fields)?;
+    parse_document(doc, "config")
+}
+
+/// One `mfd connect`: root flags and the plugin entry land in one write,
+/// or nothing is written.
+pub fn persist_plugin(
+    path: &Path,
+    mfd: Option<&Manifold>,
+    pipeline: &str,
+    plugin: ConnectPlugin,
+    name: &str,
+    fields: YamlFields,
+) -> Result<serde_yaml::Value, String> {
+    if pipeline.trim().is_empty() {
+        return Err("connect requires --pipeline".into());
+    }
+    if name.trim().is_empty() {
+        return Err("connect requires --name".into());
+    }
+    check_entry_name(name)?;
+    let role = plugin.role();
+    let registry = role.registry();
+    let fields = nest_fields(fields)?;
+    let mut doc = load_document(path)?;
+    let root = mapping(&mut doc, "document")?;
+    if let Some(mfd) = mfd {
+        merge_config(
+            root,
+            &Config {
+                mfd: Some(mfd.clone()),
+                ..Config::default()
+            },
+        )?;
+    }
+    {
+        let pipelines = child_mapping(root, "pipelines")?;
+        let pipeline_map = child_mapping(pipelines, pipeline)?;
+        pipeline_map.insert(role.as_str().into(), registry.reference(name).into());
+    }
+    write_entry(root, registry, name, plugin, fields)?;
+    parse_document(doc.clone(), &path.display().to_string())?;
+    write_document(path, &doc)?;
+    Ok(doc)
+}
+
+fn insert_path(
+    map: &mut serde_yaml::Mapping,
+    path: &str,
+    value: serde_yaml::Value,
+) -> Result<(), String> {
+    let parts: Vec<&str> = path.split('.').filter(|p| !p.is_empty()).collect();
+    if parts.is_empty() {
+        return Err("empty connect field path".into());
+    }
+    insert_parts(map, &parts, value)
+}
+
+fn insert_parts(
+    map: &mut serde_yaml::Mapping,
+    parts: &[&str],
+    value: serde_yaml::Value,
+) -> Result<(), String> {
+    let (head, rest) = parts.split_first().expect("non-empty path");
+    let key = serde_yaml::Value::String((*head).to_string());
+    if rest.is_empty() {
+        map.insert(key, value);
+        return Ok(());
+    }
+    if !map.get(&key).map(|v| v.is_mapping()).unwrap_or(false) {
+        map.insert(
+            key.clone(),
+            serde_yaml::Value::Mapping(serde_yaml::Mapping::new()),
+        );
+    }
+    let child = map
+        .get_mut(&key)
+        .and_then(|v| v.as_mapping_mut())
+        .ok_or_else(|| format!("expected mapping at {head}"))?;
+    insert_parts(child, rest, value)
+}
+
+fn durable_config_sync(file: &fs::File) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        // POSIX fsync. Do not use std File::sync_* on Apple: they request a
+        // device barrier Darwin CI VMs reject with EIO.
+        let rc = unsafe { libc::fsync(file.as_raw_fd()) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        file.sync_data()
+    }
+}
+
+pub fn write_document(path: &Path, doc: &serde_yaml::Value) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|err| format!("failed to create {}: {err}", parent.display()))?;
+        }
+    }
+    let rendered = serde_yaml::to_string(doc)
+        .map_err(|err| format!("failed to serialize mfd.yml: {err}"))?;
+    let tmp = path.with_extension("yml.tmp");
+    let mut file = fs::File::create(&tmp)
+        .map_err(|err| format!("failed to write {}: {err}", tmp.display()))?;
+    file.write_all(rendered.as_bytes())
+        .map_err(|err| format!("failed to write {}: {err}", tmp.display()))?;
+    durable_config_sync(&file).map_err(|err| format!("failed to sync {}: {err}", tmp.display()))?;
+    drop(file);
+    fs::rename(&tmp, path).map_err(|err| format!("failed to replace {}: {err}", path.display()))?;
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    crate::helpers::fsync::fsync_dir(parent)
+        .map_err(|err| format!("failed to sync {}: {err}", parent.display()))?;
+    Ok(())
+}
+
+pub fn yaml_scalar_from_string(value: String) -> serde_yaml::Value {
+    if value.starts_with("${") {
+        return serde_yaml::Value::String(value);
+    }
+    match value.as_str() {
+        "true" => serde_yaml::Value::Bool(true),
+        "false" => serde_yaml::Value::Bool(false),
+        _ => {
+            if let Ok(n) = value.parse::<i64>() {
+                serde_yaml::Value::Number(n.into())
+            } else if let Ok(n) = value.parse::<u64>() {
+                serde_yaml::Value::Number(n.into())
+            } else {
+                serde_yaml::Value::String(value)
+            }
+        }
+    }
+}
+
+fn coerce_yaml_scalars(value: serde_yaml::Value) -> serde_yaml::Value {
+    match value {
+        serde_yaml::Value::String(s) => yaml_scalar_from_string(s),
+        serde_yaml::Value::Mapping(map) => serde_yaml::Value::Mapping(
+            map.into_iter()
+                .map(|(key, nested)| (key, coerce_yaml_scalars(nested)))
+                .collect(),
+        ),
+        serde_yaml::Value::Sequence(items) => {
+            serde_yaml::Value::Sequence(items.into_iter().map(coerce_yaml_scalars).collect())
+        }
+        other => other,
+    }
+}
+
+pub fn yaml_map_from_serialize<T: Serialize>(value: &T) -> BTreeMap<String, serde_yaml::Value> {
+    let serialized = serde_yaml::to_value(value).expect("plugin config must serialize to YAML");
+    let serde_yaml::Value::Mapping(map) = serialized else {
+        panic!("plugin config must serialize to a YAML mapping");
+    };
+    map.into_iter()
+        .filter_map(|(key, nested)| {
+            let ident = key.as_str()?.to_string();
+            Some((ident, coerce_yaml_scalars(nested)))
+        })
+        .collect()
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct YamlArg(pub serde_yaml::Value);
+
+impl Serialize for YamlArg {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
+    }
+}
+
+impl FromStr for YamlArg {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        serde_yaml::from_str(s)
+            .map(YamlArg)
+            .map_err(|err| err.to_string())
+    }
+}
+
+pub fn yaml_get_path<'a>(
+    fields: &'a BTreeMap<String, serde_yaml::Value>,
+    path: &str,
+) -> Option<&'a serde_yaml::Value> {
+    if let Some(value) = fields.get(path) {
+        return Some(value);
+    }
+    let mut parts = path.split('.');
+    let first = parts.next()?;
+    let mut current = fields.get(first)?;
+    for part in parts {
+        current = current
+            .as_mapping()?
+            .get(serde_yaml::Value::String(part.to_string()))?;
+    }
+    Some(current)
+}
+
+pub fn yaml_string_map(fields: BTreeMap<String, String>) -> BTreeMap<String, serde_yaml::Value> {
+    fields
+        .into_iter()
+        .map(|(k, v)| (k, yaml_scalar_from_string(v)))
+        .collect()
+}
+
+pub fn yaml_path_fields(
+    plugin: ConnectPlugin,
+    ident_fields: &BTreeMap<String, serde_yaml::Value>,
+) -> Result<BTreeMap<String, serde_yaml::Value>, String> {
+    let mut fields = BTreeMap::new();
+    for (ident, value) in ident_fields {
+        let path = plugin
+            .yaml_path_for(ident)
+            .ok_or_else(|| format!("{ident} is not a field of {}", plugin.plugin_name()))?;
+        fields.insert(path.to_string(), value.clone());
+    }
+    Ok(fields)
+}
+
+pub fn prompt_if_tty(label: &str) -> Result<String, io::Error> {
+    use std::io::IsTerminal;
+    if !std::io::stdin().is_terminal() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("missing required {label}"),
+        ));
+    }
+    eprint!("{label}: ");
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line)?;
+    Ok(line.trim().to_string())
+}
+
+include!("connect_generated.rs");
+
+impl DataSink {
+    /// Catalog Table vs Stream. Handshake `DataSink::alter_support()` must
+    /// match `is_table()`.
+    pub fn alter_support(self) -> crate::plugins::AlterSupport {
+        use crate::plugins::alter_ddl::WarehouseDialect;
+        use crate::plugins::AlterSupport;
+        match self {
+            Self::ManifoldLake | Self::AthenaIceberg | Self::Duckdb => AlterSupport::Iceberg,
+            Self::Snowflake => AlterSupport::Warehouse(WarehouseDialect::Snowflake),
+            Self::Postgres => AlterSupport::Warehouse(WarehouseDialect::Postgres),
+            Self::Bigquery => AlterSupport::Warehouse(WarehouseDialect::BigQuery),
+            Self::Redshift => AlterSupport::Warehouse(WarehouseDialect::Redshift),
+            Self::Motherduck => AlterSupport::Warehouse(WarehouseDialect::MotherDuck),
+            Self::Amqp
+            | Self::Athena
+            | Self::AzureBlob
+            | Self::Clickhouse
+            | Self::Databricks
+            | Self::File
+            | Self::Gcs
+            | Self::Kafka
+            | Self::S3
+            | Self::Sftp
+            | Self::Stdout
+            | Self::Synapse => AlterSupport::Unsupported,
+        }
+    }
+
+    pub fn is_table(self) -> bool {
+        self.alter_support().is_table()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn data_sink_alter_support_is_the_table_vs_stream_catalog() {
+        use crate::plugins::alter_ddl::WarehouseDialect;
+        use crate::plugins::AlterSupport;
+        assert_eq!(DataSink::ManifoldLake.alter_support(), AlterSupport::Iceberg);
+        assert_eq!(
+            DataSink::AthenaIceberg.alter_support(),
+            AlterSupport::Iceberg
+        );
+        assert_eq!(DataSink::Duckdb.alter_support(), AlterSupport::Iceberg);
+        assert_eq!(
+            DataSink::Snowflake.alter_support(),
+            AlterSupport::Warehouse(WarehouseDialect::Snowflake)
+        );
+        assert_eq!(
+            DataSink::Postgres.alter_support(),
+            AlterSupport::Warehouse(WarehouseDialect::Postgres)
+        );
+        assert_eq!(
+            DataSink::Bigquery.alter_support(),
+            AlterSupport::Warehouse(WarehouseDialect::BigQuery)
+        );
+        assert_eq!(
+            DataSink::Redshift.alter_support(),
+            AlterSupport::Warehouse(WarehouseDialect::Redshift)
+        );
+        assert_eq!(
+            DataSink::Motherduck.alter_support(),
+            AlterSupport::Warehouse(WarehouseDialect::MotherDuck)
+        );
+        for kind in [
+            DataSink::ManifoldLake,
+            DataSink::AthenaIceberg,
+            DataSink::Duckdb,
+            DataSink::Snowflake,
+            DataSink::Postgres,
+            DataSink::Bigquery,
+            DataSink::Redshift,
+            DataSink::Motherduck,
+        ] {
+            assert!(kind.is_table(), "{kind:?}");
+        }
+        for kind in [
+            DataSink::Amqp,
+            DataSink::Athena,
+            DataSink::AzureBlob,
+            DataSink::Clickhouse,
+            DataSink::Databricks,
+            DataSink::File,
+            DataSink::Gcs,
+            DataSink::Kafka,
+            DataSink::S3,
+            DataSink::Sftp,
+            DataSink::Stdout,
+            DataSink::Synapse,
+        ] {
+            assert!(!kind.is_table(), "{kind:?}");
+            assert_eq!(kind.alter_support(), AlterSupport::Unsupported);
+        }
+    }
+
+    #[test]
+    fn in_tree_data_sinks_match_alter_support() {
+        use crate::plugins::alter_ddl::WarehouseDialect;
+        use crate::plugins::AlterSupport;
+
+        fn iceberg_family(kind: DataSink, src: &str) {
+            assert_eq!(kind.alter_support(), AlterSupport::Iceberg, "{kind:?}");
+            assert!(src.contains("IcebergWriter"), "{kind:?}");
+        }
+        iceberg_family(
+            DataSink::ManifoldLake,
+            include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/plugins/data_sink/manifoldlake/src/lib.rs"
+            )),
+        );
+        iceberg_family(
+            DataSink::Duckdb,
+            include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/plugins/data_sink/duckdb/src/lib.rs"
+            )),
+        );
+        iceberg_family(
+            DataSink::AthenaIceberg,
+            include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/plugins/data_sink/athena_iceberg/src/lib.rs"
+            )),
+        );
+        assert!(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/crates/mfd-iceberg-writer/src/lib.rs"
+        ))
+        .contains("AlterSupport::Iceberg"));
+
+        fn warehouse(kind: DataSink, dialect: WarehouseDialect, src: &str) {
+            assert_eq!(
+                kind.alter_support(),
+                AlterSupport::Warehouse(dialect),
+                "{kind:?}"
+            );
+            let needle = match dialect {
+                WarehouseDialect::Snowflake => "WarehouseDialect::Snowflake",
+                WarehouseDialect::Postgres => "WarehouseDialect::Postgres",
+                WarehouseDialect::BigQuery => "WarehouseDialect::BigQuery",
+                WarehouseDialect::Redshift => "WarehouseDialect::Redshift",
+                WarehouseDialect::MotherDuck => "WarehouseDialect::MotherDuck",
+            };
+            assert!(src.contains(needle), "{kind:?} missing {needle}");
+        }
+        warehouse(
+            DataSink::Snowflake,
+            WarehouseDialect::Snowflake,
+            include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/plugins/data_sink/snowflake/src/snowflake.rs"
+            )),
+        );
+        warehouse(
+            DataSink::Postgres,
+            WarehouseDialect::Postgres,
+            include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/plugins/data_sink/postgres/src/main.rs"
+            )),
+        );
+        warehouse(
+            DataSink::Bigquery,
+            WarehouseDialect::BigQuery,
+            include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/plugins/data_sink/bigquery/src/bigquery.rs"
+            )),
+        );
+        warehouse(
+            DataSink::Redshift,
+            WarehouseDialect::Redshift,
+            include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/plugins/data_sink/redshift/src/redshift.rs"
+            )),
+        );
+        warehouse(
+            DataSink::Motherduck,
+            WarehouseDialect::MotherDuck,
+            include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/plugins/data_sink/motherduck/src/motherduck.rs"
+            )),
+        );
+
+        fn stream_schema(kind: DataSink, src: &str) {
+            assert_eq!(kind.alter_support(), AlterSupport::Unsupported, "{kind:?}");
+            assert!(!src.contains("AlterSupport::Iceberg"), "{kind:?}");
+            assert!(!src.contains("AlterSupport::Warehouse"), "{kind:?}");
+        }
+        stream_schema(
+            DataSink::Clickhouse,
+            include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/plugins/data_sink/clickhouse/src/clickhouse.rs"
+            )),
+        );
+        stream_schema(
+            DataSink::Synapse,
+            include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/plugins/data_sink/synapse/src/synapse.rs"
+            )),
+        );
+        stream_schema(
+            DataSink::Athena,
+            include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/plugins/data_sink/athena/src/athena.rs"
+            )),
+        );
+        stream_schema(
+            DataSink::Kafka,
+            include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/plugins/data_sink/kafka/src/kafka.rs"
+            )),
+        );
+    }
+
+    #[test]
+    fn write_document_roundtrips_and_drops_tmp() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("mfd.yml");
+        let doc = serde_yaml::from_str::<serde_yaml::Value>("mfd:\n  workspace: w\n").unwrap();
+        write_document(&path, &doc).unwrap();
+        assert!(path.exists());
+        assert!(!path.with_extension("yml.tmp").exists());
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("workspace: w"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn write_document_succeeds_without_opening_parent_as_file() {
+        write_document_roundtrips_and_drops_tmp();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn durable_config_sync_uses_posix_fsync() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("mfd.yml.tmp");
+        let file = fs::File::create(&path).unwrap();
+        durable_config_sync(&file).unwrap();
+    }
+
+    #[test]
+    fn persist_plugin_keeps_sibling_pipeline_and_extra_fields() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("mfd.yml");
+        fs::write(
+            &path,
+            r#"
+mfd:
+  workspace: demo
+pipelines:
+  a:
+    data_source: data_sources.src_a
+  b:
+    data_source: data_sources.src_b
+data_sources:
+  src_a:
+    S3:
+      s3_bucket: keep-me
+      s3_prefix: old
+      version: "1"
+  src_b:
+    S3:
+      s3_bucket: other
+      s3_prefix: p
+"#,
+        )
+        .unwrap();
+
+        let mut fields = BTreeMap::new();
+        fields.insert("s3_prefix".into(), serde_yaml::Value::String("new".into()));
+        persist_plugin(&path, None, "a", ConnectPlugin::DataSinkSnowflake, "wh", {
+            let mut sink = BTreeMap::new();
+            sink.insert("account".into(), serde_yaml::Value::String("acme".into()));
+            sink.insert("user".into(), serde_yaml::Value::String("u".into()));
+            sink
+        })
+        .unwrap();
+        persist_plugin(
+            &path,
+            None,
+            "a",
+            ConnectPlugin::DataSourceS3,
+            "src_a",
+            fields,
+        )
+        .unwrap();
+
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("src_b"));
+        assert!(raw.contains("version:"));
+        assert!(raw.contains("s3_prefix: new") || raw.contains("s3_prefix: \"new\""));
+        assert!(raw.contains("Snowflake") || raw.contains("account:"));
+        let doc: serde_yaml::Value = serde_yaml::from_str(&raw).unwrap();
+        let b = doc["pipelines"]["b"]["data_source"].as_str().unwrap();
+        assert_eq!(b, "data_sources.src_b");
+        assert_eq!(
+            doc["data_sources"]["src_a"]["S3"]["version"]
+                .as_str()
+                .unwrap(),
+            "1"
+        );
+        assert_eq!(
+            doc["data_sources"]["src_a"]["S3"]["s3_bucket"]
+                .as_str()
+                .unwrap(),
+            "keep-me"
+        );
+    }
+
+    #[test]
+    fn persist_numeric_and_bool_fields_are_yaml_scalars() {
+        let mapped = yaml_string_map(BTreeMap::from([
+            ("batch_size_bytes".into(), "1048576".into()),
+            ("s3_prefix_ordered_depth".into(), "2".into()),
+            ("path".into(), "/tmp/input".into()),
+            ("token".into(), "${ENV}".into()),
+        ]));
+        assert_eq!(
+            mapped.get("batch_size_bytes"),
+            Some(&serde_yaml::Value::Number(1_048_576.into()))
+        );
+        assert_eq!(
+            mapped.get("s3_prefix_ordered_depth"),
+            Some(&serde_yaml::Value::Number(2.into()))
+        );
+        assert_eq!(
+            mapped.get("path"),
+            Some(&serde_yaml::Value::String("/tmp/input".into()))
+        );
+        assert_eq!(
+            mapped.get("token"),
+            Some(&serde_yaml::Value::String("${ENV}".into()))
+        );
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("mfd.yml");
+        persist_plugin(
+            &path,
+            None,
+            "p",
+            ConnectPlugin::DataSourceFile,
+            "local",
+            yaml_path_fields(
+                ConnectPlugin::DataSourceFile,
+                &yaml_string_map(BTreeMap::from([
+                    ("path".into(), "/tmp/input".into()),
+                    ("format".into(), "json".into()),
+                    ("batch_size_bytes".into(), "1048576".into()),
+                    ("batch_size_seconds".into(), "5".into()),
+                ])),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("batch_size_bytes: 1048576"));
+        assert!(!raw.contains("batch_size_bytes: '1048576'"));
+        assert!(!raw.contains("batch_size_bytes: \"1048576\""));
+    }
+
+    #[test]
+    fn persist_rejects_kind_change_on_same_name() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("mfd.yml");
+        persist_plugin(
+            &path,
+            None,
+            "p",
+            ConnectPlugin::DataSourceS3,
+            "src",
+            BTreeMap::from([("s3_bucket".into(), serde_yaml::Value::String("b".into()))]),
+        )
+        .unwrap();
+        let err = persist_plugin(
+            &path,
+            None,
+            "p",
+            ConnectPlugin::DataSourceFile,
+            "src",
+            BTreeMap::new(),
+        )
+        .unwrap_err();
+        assert!(err.contains("already uses S3"));
+    }
+
+    #[test]
+    fn persist_rejects_plaintext_secret() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("mfd.yml");
+        let err = persist_plugin(
+            &path,
+            None,
+            "p",
+            ConnectPlugin::DataSinkPostgres,
+            "db",
+            BTreeMap::from([(
+                "password".into(),
+                serde_yaml::Value::String("hunter2".into()),
+            )]),
+        )
+        .unwrap_err();
+        assert!(err.contains("${ENV}"));
+    }
+
+    #[test]
+    fn persist_mfd_workspace_and_storage_mode() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("mfd.yml");
+        save_config(
+            &path,
+            &Config {
+                mfd: mfd_keys(
+                    Some("bikehire"),
+                    Some(ElStorageMode::Local),
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap(),
+                ..Config::default()
+            },
+        )
+        .unwrap();
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("workspace: bikehire"));
+        assert!(raw.contains("mfd_el_storage_mode: local"));
+    }
+
+    #[test]
+    fn persist_mfd_store_type_and_name() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("mfd.yml");
+        save_config(
+            &path,
+            &Config {
+                mfd: mfd_keys(None, None, None, Some(ManifoldStoreKind::Fjall), None, None)
+                    .unwrap(),
+                ..Config::default()
+            },
+        )
+        .unwrap();
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("type: fjall"));
+        assert!(!raw.contains("type: dynamodb"));
+        assert!(!raw.contains("offset_store:"));
+        assert!(!raw.contains("offset_dynamodb_table:"));
+    }
+
+    #[test]
+    fn persist_nested_secret_path_under_auth() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("mfd.yml");
+        persist_plugin(
+            &path,
+            None,
+            "p",
+            ConnectPlugin::DataSourceHttpClient,
+            "http",
+            BTreeMap::from([
+                ("url".into(), serde_yaml::Value::String("https://ex".into())),
+                (
+                    "auth.password".into(),
+                    serde_yaml::Value::String("${HTTP_PASSWORD}".into()),
+                ),
+            ]),
+        )
+        .unwrap();
+        let raw = fs::read_to_string(&path).unwrap();
+        let doc: serde_yaml::Value = serde_yaml::from_str(&raw).unwrap();
+        assert_eq!(
+            doc["data_sources"]["http"]["HttpClient"]["url"]
+                .as_str()
+                .unwrap(),
+            "https://ex"
+        );
+        assert_eq!(
+            doc["data_sources"]["http"]["HttpClient"]["auth"]["password"]
+                .as_str()
+                .unwrap(),
+            "${HTTP_PASSWORD}"
+        );
+    }
+
+    #[test]
+    fn persist_manifoldlake_object_store_from_nested_yaml_and_cli_idents() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("mfd.yml");
+        let mut object_store = serde_yaml::Mapping::new();
+        object_store.insert(
+            serde_yaml::Value::String("type".into()),
+            serde_yaml::Value::String("r2".into()),
+        );
+        object_store.insert(
+            serde_yaml::Value::String("endpoint".into()),
+            serde_yaml::Value::String("${OBJECTS_S3_ENDPOINT}".into()),
+        );
+        object_store.insert(
+            serde_yaml::Value::String("secret_access_key".into()),
+            serde_yaml::Value::String("${OBJECTS_SECRET_ACCESS_KEY}".into()),
+        );
+        persist_plugin(
+            &path,
+            None,
+            "p",
+            ConnectPlugin::DataSinkManifoldLake,
+            "lake",
+            BTreeMap::from([
+                (
+                    "warehouse".into(),
+                    serde_yaml::Value::String("s3://wh/".into()),
+                ),
+                (
+                    "catalog_table".into(),
+                    serde_yaml::Value::String("cat".into()),
+                ),
+                (
+                    "object_store".into(),
+                    serde_yaml::Value::Mapping(object_store),
+                ),
+            ]),
+        )
+        .unwrap();
+        let doc: serde_yaml::Value =
+            serde_yaml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            doc["data_sinks"]["lake"]["ManifoldLake"]["object_store"]["type"]
+                .as_str()
+                .unwrap(),
+            "r2"
+        );
+        assert_eq!(
+            doc["data_sinks"]["lake"]["ManifoldLake"]["object_store"]["secret_access_key"]
+                .as_str()
+                .unwrap(),
+            "${OBJECTS_SECRET_ACCESS_KEY}"
+        );
+
+        let err = persist_plugin(
+            &path,
+            None,
+            "p",
+            ConnectPlugin::DataSinkManifoldLake,
+            "lake",
+            yaml_path_fields(
+                ConnectPlugin::DataSinkManifoldLake,
+                &yaml_string_map(BTreeMap::from([
+                    ("warehouse".into(), "s3://wh/".into()),
+                    ("catalog_table".into(), "cat".into()),
+                    ("object_store_type".into(), "r2".into()),
+                    ("object_store_secret_access_key".into(), "plaintext".into()),
+                ])),
+            )
+            .unwrap(),
+        )
+        .unwrap_err();
+        assert!(err.contains("${ENV}"), "{err}");
+    }
+
+    #[test]
+    fn persist_athena_iceberg_required_fields() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("mfd.yml");
+        persist_plugin(
+            &path,
+            None,
+            "p",
+            ConnectPlugin::DataSinkAthenaIceberg,
+            "warehouse",
+            BTreeMap::from([
+                (
+                    "warehouse".into(),
+                    serde_yaml::Value::String("s3://wh/".into()),
+                ),
+                (
+                    "glue_database_name".into(),
+                    serde_yaml::Value::String("analytics".into()),
+                ),
+                (
+                    "athena_workgroup_name".into(),
+                    serde_yaml::Value::String("primary".into()),
+                ),
+                (
+                    "athena_results_s3_bucket".into(),
+                    serde_yaml::Value::String("results".into()),
+                ),
+            ]),
+        )
+        .unwrap();
+        let doc: serde_yaml::Value =
+            serde_yaml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        let body = &doc["data_sinks"]["warehouse"]["AthenaIceberg"];
+        assert_eq!(body["warehouse"].as_str().unwrap(), "s3://wh/");
+        assert_eq!(body["glue_database_name"].as_str().unwrap(), "analytics");
+        assert_eq!(body["athena_workgroup_name"].as_str().unwrap(), "primary");
+        assert_eq!(
+            body["athena_results_s3_bucket"].as_str().unwrap(),
+            "results"
+        );
+        assert!(body.get("catalog").is_none());
+        assert!(body.get("query_engine").is_none());
+        assert!(body.get("table_prefix").is_none());
+    }
+
+    #[test]
+    fn persist_duckdb_required_fields() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("mfd.yml");
+        persist_plugin(
+            &path,
+            None,
+            "p",
+            ConnectPlugin::DataSinkDuckdb,
+            "lake",
+            BTreeMap::from([
+                (
+                    "warehouse".into(),
+                    serde_yaml::Value::String("file:///tmp/lake".into()),
+                ),
+                (
+                    "table_namespace".into(),
+                    serde_yaml::Value::String("bronze".into()),
+                ),
+            ]),
+        )
+        .unwrap();
+        let doc: serde_yaml::Value =
+            serde_yaml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        let body = &doc["data_sinks"]["lake"]["Duckdb"];
+        assert_eq!(body["warehouse"].as_str().unwrap(), "file:///tmp/lake");
+        assert_eq!(body["table_namespace"].as_str().unwrap(), "bronze");
+        assert!(body.get("catalog").is_none());
+        assert!(body.get("query_engine").is_none());
+        assert!(body.get("path").is_none());
+        assert!(body.get("schema").is_none());
+        assert!(body.get("object_store").is_none());
+    }
+
+    #[test]
+    fn persist_unresolved_secret_does_not_require_env() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("mfd.yml");
+        persist_plugin(
+            &path,
+            None,
+            "p",
+            ConnectPlugin::DataSinkPostgres,
+            "db",
+            BTreeMap::from([
+                ("user".into(), serde_yaml::Value::String("u".into())),
+                ("database".into(), serde_yaml::Value::String("d".into())),
+                (
+                    "password".into(),
+                    serde_yaml::Value::String("${POSTGRES_PASSWORD}".into()),
+                ),
+            ]),
+        )
+        .unwrap();
+        let authored = Config::parse_unresolved(&path).unwrap();
+        save_config(&path, &authored).unwrap();
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("${POSTGRES_PASSWORD}"));
+    }
+
+    fn typed_config(yaml: &str) -> Config {
+        serde_yaml::from_str(yaml).unwrap()
+    }
+
+    #[test]
+    fn save_config_writes_a_fresh_file_that_parses_back_equal() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("nested").join("mfd.yml");
+        let config = typed_config(
+            r#"
+mfd:
+  workspace: ws
+  mfd_el_storage_mode: local
+pipelines:
+  p:
+    data_source: data_sources.src
+    data_sink: data_sinks.lake
+    transform:
+      flatten_events: true
+      batch_time_unit: day
+      batch_time_fields: time
+data_sources:
+  src:
+    File:
+      path: /tmp/in
+      batch_size_bytes: 1048576
+data_sinks:
+  lake:
+    Duckdb:
+      warehouse: file:///tmp/lake
+      table_namespace: bronze
+"#,
+        );
+        save_config(&path, &config).unwrap();
+        let reparsed = Config::parse_unresolved(&path).unwrap();
+        assert_eq!(reparsed.pipelines, config.pipelines);
+        assert_eq!(reparsed.data_sources, config.data_sources);
+        assert_eq!(reparsed.data_sinks, config.data_sinks);
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("batch_size_bytes: 1048576"), "{raw}");
+        assert!(!raw.contains("schema_sink"), "{raw}");
+    }
+
+    #[test]
+    fn save_config_merges_into_existing_file() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("mfd.yml");
+        fs::write(
+            &path,
+            r#"
+mfd:
+  workspace: demo
+  mfd_s3_bucket: old-lake
+  store:
+    type: sled
+pipelines:
+  b:
+    data_source: data_sources.src_b
+data_sources:
+  src_a:
+    S3:
+      s3_bucket: keep-me
+      s3_prefix: old
+      version: "1"
+  src_b:
+    S3:
+      s3_bucket: other
+      s3_prefix: p
+data_sinks:
+  lake:
+    ManifoldLake:
+      warehouse: s3://wh/
+      catalog_table: cat
+      table_namespace: bronze
+      object_store:
+        type: r2
+        endpoint: ${OBJECTS_S3_ENDPOINT}
+"#,
+        )
+        .unwrap();
+        let config = typed_config(
+            r#"
+mfd:
+  mfd_el_storage_mode: local
+  store:
+    type: sled
+pipelines:
+  a:
+    data_source: data_sources.src_a
+data_sources:
+  src_a:
+    S3:
+      s3_bucket: keep-me
+      s3_prefix: new
+data_sinks:
+  lake:
+    ManifoldLake:
+      warehouse: s3://wh/
+      catalog_table: cat
+      table_namespace: bronze
+      object_store:
+        type: file
+"#,
+        );
+        save_config(&path, &config).unwrap();
+        let doc: serde_yaml::Value =
+            serde_yaml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(doc["mfd"]["workspace"].as_str(), Some("demo"));
+        assert!(doc["mfd"].get("mfd_s3_bucket").is_none());
+        assert_eq!(doc["mfd"]["store"]["type"].as_str(), Some("fjall"));
+        assert!(doc["mfd"]["store"].get("name").is_none());
+        assert_eq!(
+            doc["pipelines"]["b"]["data_source"].as_str(),
+            Some("data_sources.src_b")
+        );
+        assert_eq!(
+            doc["pipelines"]["a"]["data_source"].as_str(),
+            Some("data_sources.src_a")
+        );
+        let src_a = &doc["data_sources"]["src_a"]["S3"];
+        assert_eq!(src_a["s3_prefix"].as_str(), Some("new"));
+        assert_eq!(src_a["version"].as_str(), Some("1"));
+        assert_eq!(
+            doc["data_sources"]["src_b"]["S3"]["s3_bucket"].as_str(),
+            Some("other")
+        );
+        let object_store = &doc["data_sinks"]["lake"]["ManifoldLake"]["object_store"];
+        assert_eq!(object_store["type"].as_str(), Some("file"));
+        assert!(
+            object_store.get("endpoint").is_none(),
+            "a replaced nested variant must not keep the old variant's keys"
+        );
+    }
+
+    #[test]
+    fn save_config_rejects_kind_change_and_plaintext_secrets() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("mfd.yml");
+        save_config(
+            &path,
+            &typed_config("data_sources:\n  src:\n    S3:\n      s3_bucket: b\n"),
+        )
+        .unwrap();
+        let err = save_config(
+            &path,
+            &typed_config("data_sources:\n  src:\n    File:\n      path: /tmp\n"),
+        )
+        .unwrap_err();
+        assert!(err.contains("already uses S3"), "{err}");
+        let err = save_config(
+            &path,
+            &typed_config("data_sinks:\n  db:\n    Postgres:\n      password: hunter2\n"),
+        )
+        .unwrap_err();
+        assert!(err.contains("${ENV}"), "{err}");
+        let err = save_config(
+            &path,
+            &typed_config("deadletter_sinks:\n  dl:\n    Postgres:\n      password: hunter2\n"),
+        )
+        .unwrap_err();
+        assert!(err.contains("${ENV}"), "{err}");
+        assert!(!fs::read_to_string(&path).unwrap().contains("hunter2"));
+    }
+
+    #[test]
+    fn cli_root_flags_use_the_save_merge() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("mfd.yml");
+        fs::write(
+            &path,
+            "mfd:\n  mfd_s3_bucket: lake\n  store:\n    type: sled\n",
+        )
+        .unwrap();
+        save_config(
+            &path,
+            &Config {
+                mfd: mfd_keys(
+                    None,
+                    Some(ElStorageMode::Local),
+                    None,
+                    Some(ManifoldStoreKind::Fjall),
+                    None,
+                    None,
+                )
+                .unwrap(),
+                ..Config::default()
+            },
+        )
+        .unwrap();
+        let doc: serde_yaml::Value =
+            serde_yaml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(doc["mfd"].get("mfd_s3_bucket").is_none());
+        assert_eq!(doc["mfd"]["store"]["type"].as_str(), Some("fjall"));
+        assert!(doc["mfd"]["store"].get("name").is_none());
+    }
+
+    #[test]
+    fn cli_nested_flags_replace_the_nested_value_like_save() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("mfd.yml");
+        let fields = |pairs: &[(&str, &str)]| {
+            yaml_path_fields(
+                ConnectPlugin::DataSinkManifoldLake,
+                &yaml_string_map(
+                    pairs
+                        .iter()
+                        .map(|(k, v)| (k.to_string(), v.to_string()))
+                        .collect(),
+                ),
+            )
+            .unwrap()
+        };
+        persist_plugin(
+            &path,
+            None,
+            "p",
+            ConnectPlugin::DataSinkManifoldLake,
+            "lake",
+            fields(&[
+                ("warehouse", "s3://wh/"),
+                ("catalog_table", "cat"),
+                ("object_store_type", "r2"),
+                ("object_store_endpoint", "https://r2"),
+            ]),
+        )
+        .unwrap();
+        persist_plugin(
+            &path,
+            None,
+            "p",
+            ConnectPlugin::DataSinkManifoldLake,
+            "lake",
+            fields(&[("object_store_type", "file")]),
+        )
+        .unwrap();
+        let doc: serde_yaml::Value =
+            serde_yaml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        let body = &doc["data_sinks"]["lake"]["ManifoldLake"];
+        assert_eq!(body["object_store"]["type"].as_str(), Some("file"));
+        assert!(body["object_store"].get("endpoint").is_none());
+        assert_eq!(body["catalog_table"].as_str(), Some("cat"));
+    }
+
+    #[test]
+    fn env_ref_grammar_is_exact() {
+        for ok in ["${A}", "${_X1}", "${POSTGRES_PASSWORD}"] {
+            assert!(is_env_ref(ok), "{ok}");
+        }
+        for bad in [
+            "${A}hunter2}",
+            "${}",
+            "${1A}",
+            "${A-B}",
+            "hunter2",
+            "",
+            "$A",
+            "${A",
+        ] {
+            assert!(!is_env_ref(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn merge_matches_save_and_new_files_start_empty() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("mfd.yml");
+        let update = typed_config("mfd:\n  workspace: w\ndbt:\n  target_schema: ts\n");
+        save_config(&path, &update).unwrap();
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains("mfd_el_storage_mode"), "{raw}");
+        assert!(raw.contains("target_schema: ts"), "{raw}");
+        let base = Config::parse_unresolved(&path).unwrap();
+        let next = typed_config("data_sources:\n  s:\n    S3:\n      s3_bucket: b\n");
+        let merged = merge(&base, &next).unwrap();
+        save_config(&path, &next).unwrap();
+        assert_eq!(Config::parse_unresolved(&path).unwrap(), merged);
+    }
+
+    #[test]
+    fn a_refused_secret_names_the_entry_the_write_named() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("mfd.yml");
+        let base = "pipelines:\n  p:\n    data_source: data_sources.src\n    data_sink: data_sinks.lake\ndata_sources:\n  src:\n    File:\n      path: /tmp/in\ndata_sinks:\n  lake:\n    ManifoldLake:\n      table_namespace: main\n";
+        fs::write(&path, base).unwrap();
+        let err = persist_plugin(
+            &path,
+            None,
+            "p",
+            ConnectPlugin::DataSinkManifoldLake,
+            "lake",
+            plain_fields(&[("object_store.secret_access_key", "plain")]),
+        )
+        .unwrap_err();
+        assert!(err.starts_with("data_sinks.lake: secret field"), "{err}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), base);
+    }
+
+    #[test]
+    fn a_refused_connect_writes_nothing_including_root_flags() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("mfd.yml");
+        let root = mfd_keys(Some("newws"), None, None, None, None, None).unwrap();
+        let connect = |password: &str| {
+            persist_plugin(
+                &path,
+                root.as_ref(),
+                "p",
+                ConnectPlugin::DataSinkPostgres,
+                "db",
+                plain_fields(&[("user", "u"), ("database", "d"), ("password", password)]),
+            )
+        };
+        let err = connect("hunter2").unwrap_err();
+        assert!(err.contains("${ENV}"), "{err}");
+        assert!(!path.exists());
+        connect("${PG_PASSWORD}").unwrap();
+        let doc = load_document(&path).unwrap();
+        assert_eq!(doc["mfd"]["workspace"].as_str(), Some("newws"));
+        assert_eq!(
+            doc["data_sinks"]["db"]["Postgres"]["password"].as_str(),
+            Some("${PG_PASSWORD}")
+        );
+        assert_eq!(
+            mfd_keys(None, None, None, None, None, None).unwrap(),
+            None
+        );
+    }
+
+    fn plain_fields(pairs: &[(&str, &str)]) -> YamlFields {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), serde_yaml::Value::String(v.to_string())))
+            .collect()
+    }
+
+    #[test]
+    fn connect_refuses_non_yaml_config_paths() {
+        let dir = tempdir().unwrap();
+        for name in ["mfd.json", "mfd.toml"] {
+            let path = dir.path().join(name);
+            let err = persist_plugin(
+                &path,
+                None,
+                "p",
+                ConnectPlugin::DataSourceFile,
+                "src",
+                plain_fields(&[("path", "/tmp/in")]),
+            )
+            .unwrap_err();
+            assert!(err.contains("YAML"), "{err}");
+            assert!(save_config(&path, &Config::default())
+                .unwrap_err()
+                .contains("YAML"));
+            assert!(!path.exists());
+        }
+    }
+
+    #[test]
+    fn connect_and_save_reject_plaintext_secrets_already_in_the_file() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("mfd.yml");
+        let doc = "data_sinks:\n  db:\n    Postgres:\n      user: u\n      database: d\n      password: hunter2\n";
+        fs::write(&path, doc).unwrap();
+        let cli = persist_plugin(
+            &path,
+            None,
+            "p",
+            ConnectPlugin::DataSourceFile,
+            "src",
+            plain_fields(&[("path", "/tmp/in")]),
+        )
+        .unwrap_err();
+        let save = save_config(&path, &Config::default()).unwrap_err();
+        assert!(
+            cli.contains("${ENV}") && save.contains("${ENV}"),
+            "{cli} / {save}"
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), doc);
+    }
+
+    #[test]
+    fn connect_rejects_dotted_entry_names() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("mfd.yml");
+        let err = persist_plugin(
+            &path,
+            None,
+            "p",
+            ConnectPlugin::DataSourceFile,
+            "a.b",
+            plain_fields(&[("path", "/tmp/in")]),
+        )
+        .unwrap_err();
+        assert!(err.contains("'.'"), "{err}");
+    }
+
+    #[test]
+    fn save_and_merge_refuse_two_sinks_on_one_duckdb_namespace() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("mfd.yml");
+        let base = "data_sinks:\n  a:\n    Duckdb:\n      warehouse: file:///tmp/w\n      table_namespace: main\n";
+        fs::write(&path, base).unwrap();
+        let update = typed_config(
+            "data_sinks:\n  b:\n    Duckdb:\n      warehouse: file:///tmp/w\n      table_namespace: main\n",
+        );
+        let err = save_config(&path, &update).unwrap_err();
+        assert!(err.contains("reuses warehouse"), "{err}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), base);
+        let err = merge(&typed_config(base), &update).unwrap_err();
+        assert!(err.contains("reuses warehouse"), "{err}");
+    }
+
+    #[test]
+    fn lowercase_plugin_keys_merge_into_the_canonical_kind() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("mfd.yml");
+        fs::write(
+            &path,
+            "data_sources:\n  src:\n    file:\n      path: /tmp/in\n      format: json\n",
+        )
+        .unwrap();
+        persist_plugin(
+            &path,
+            None,
+            "p",
+            ConnectPlugin::DataSourceFile,
+            "src",
+            plain_fields(&[("path", "/tmp/other")]),
+        )
+        .unwrap();
+        let doc: serde_yaml::Value =
+            serde_yaml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        let entry = doc["data_sources"]["src"].as_mapping().unwrap();
+        assert_eq!(entry.len(), 1);
+        assert_eq!(
+            doc["data_sources"]["src"]["File"]["path"].as_str(),
+            Some("/tmp/other")
+        );
+        assert_eq!(
+            doc["data_sources"]["src"]["File"]["format"].as_str(),
+            Some("json")
+        );
+    }
+}

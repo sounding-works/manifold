@@ -1,0 +1,500 @@
+name: mfd-regression
+
+on:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  linux_contracts:
+    name: workflow contracts
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python3 tests/perf/test_run.py
+      - run: python3 tests/perf/test_query.py
+      - run: python3 tests/perf/test_analyze.py
+      - run: python3 .github/scripts/test_rust_ci.py
+      - run: python3 .github/scripts/test_release_sha_batteries.py
+
+  build_linux:
+    name: release host + plugins (linux x86)
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    env:
+      CARGO_BUILD_JOBS: "2"
+      R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: mfd/cloud
+          path: cloud
+          token: ${{ secrets.SKIPPR_CLOUD_CHECKOUT_TOKEN }}
+      - uses: actions/checkout@v4
+        with:
+          path: mfd
+          submodules: true
+      - name: R2 sccache
+        if: env.R2_ACCESS_KEY_ID != ''
+        uses: ./mfd/.github/actions/configure-r2-sccache
+        with:
+          account_id: ${{ secrets.R2_ACCOUNT_ID }}
+          access_key_id: ${{ secrets.R2_ACCESS_KEY_ID }}
+          secret_access_key: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+      - name: Build linux x86 release (plugin subset)
+        uses: ./mfd/.github/actions/rust-build-release
+        with:
+          rust-version: "1.94.1"
+          architecture_name: linux_x86
+          workspace-root: mfd
+          runtime_plugin_packages_json: >-
+            ["mfd-plugin-data-source-file","mfd-plugin-data-sink-file","mfd-plugin-data-sink-duckdb","mfd-plugin-data-sink-manifoldlake","mfd-plugin-data-source-postgres","mfd-plugin-data-sink-postgres","mfd-plugin-data-source-mysql","mfd-plugin-data-source-dynamodb","mfd-plugin-data-source-stdin","mfd-plugin-data-source-socket","mfd-plugin-data-source-s3","mfd-plugin-data-sink-s3","mfd-plugin-data-source-kafka","mfd-plugin-data-sink-kafka","mfd-plugin-data-sink-clickhouse"]
+
+  linux_matrix:
+    name: ${{ matrix.scenario }}
+    needs:
+      - linux_contracts
+      - build_linux
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario:
+          - ingest-a-duckdb
+          - ingest-a-manifoldlake
+          - copy-b-json-json
+          - copy-py-stamp-json-json
+          - copy-py-site-lookup
+          - ingest-py-site-duckdb
+          - ingest-py-site-stream-duckdb
+          - ingest-py-sql-compose-duckdb
+          - ingest-json-parquet
+          - ingest-csv-duckdb
+          - ingest-csv-manifoldlake
+          - ingest-avro-duckdb
+          - ingest-avro-manifoldlake
+          - duckdb-ndjson
+          - duckdb-csv
+          - duckdb-json-array
+          - duckdb-insert-values
+          - ingest-slow-flatten-duckdb
+          - ingest-sql-compose-duckdb
+          - ingest-sql-filter-duckdb
+          - ingest-sql-derive-duckdb
+          - ingest-sql-filter-stream-duckdb
+          - ingest-sql-derive-stream-duckdb
+          - ingest-sql-compose-stream-duckdb
+          - ingest-create-table-both-duckdb
+          - ingest-create-table-sum-duckdb
+          - ingest-create-table-count-duckdb
+          - ingest-create-table-both-stream-duckdb
+          - ingest-create-table-sum-stream-duckdb
+          - ingest-create-table-count-stream-duckdb
+          - ingest-migrate-rename-duckdb
+          - ingest-migrate-merge-duckdb
+          - ingest-migrate-drop-duckdb
+          - ingest-migrate-promote-duckdb
+          - ingest-migrate-rename-stream-duckdb
+          - ingest-migrate-merge-stream-duckdb
+          - ingest-migrate-drop-stream-duckdb
+          - ingest-migrate-promote-stream-duckdb
+          - copy-format-matrix
+          - ingest-file-postgres
+          - copy-stdin-file
+          - copy-socket-file
+          - ingest-s3-manifoldlake
+          - ingest-s3-duckdb
+          - ingest-s3-csv-duckdb
+          - ingest-s3-csv-manifoldlake
+          - ingest-s3-avro-duckdb
+          - ingest-s3-avro-manifoldlake
+          - ingest-kafka-json-duckdb
+          - ingest-kafka-avro-duckdb
+          - ingest-kafka-debezium-json-duckdb
+          - ingest-parquet-duckdb
+          - ingest-parquet-manifoldlake
+          - ingest-a-clickhouse
+          - ingest-parquet-clickhouse
+          - ingest-file-kafka
+          - ingest-pg-snapshot-manifoldlake
+          - ingest-pg-snapshot-clickhouse
+          - copy-s3-file
+          - copy-file-s3
+          - copy-s3-s3
+          - q-wal-count-iceberg
+          - q-wal-point-iceberg
+          - q-union-count-duckdb
+          - q-wal-group-iceberg
+          - q-stream-tail-iceberg
+          - q-iceberg-only-iceberg
+          - q-union-point-duckdb
+          - q-union-group-duckdb
+          - q-iceberg-only-duckdb
+          - q-union-overlap-duckdb
+          - q-cdc-union-count-pg
+          - q-cdc-union-update-pg
+          - q-cdc-union-delete-pg
+          - q-cdc-union-reinsert-pg
+          - q-cdc-union-sum-pg
+          - q-cdc-overlap-pg
+          - q-cdc-iceberg-only-pg
+          - q-cdc-union-count-mysql
+          - q-cdc-union-update-mysql
+          - q-cdc-union-delete-mysql
+          - q-cdc-union-reinsert-mysql
+          - q-cdc-union-sum-mysql
+          - q-cdc-overlap-mysql
+          - q-cdc-iceberg-only-mysql
+          - q-cdc-union-count-ddb
+          - q-cdc-partition-day-ddb
+          - q-cdc-union-update-ddb
+          - q-cdc-union-delete-ddb
+          - q-cdc-union-reinsert-ddb
+          - q-cdc-union-sum-ddb
+          - q-cdc-overlap-ddb
+          - q-cdc-iceberg-only-ddb
+          - q-cdc-migrate-rename-pg
+          - q-cdc-migrate-drop-pg
+          - q-cdc-migrate-promote-pg
+          - q-cdc-migrate-rename-mysql
+          - q-cdc-migrate-drop-mysql
+          - q-cdc-migrate-promote-mysql
+          - q-cdc-migrate-rename-ddb
+          - q-cdc-migrate-drop-ddb
+          - q-cdc-migrate-promote-ddb
+          - q-sql-compose-duckdb
+          - q-sql-compose-stream-iceberg
+          - q-create-table-duckdb
+          - q-create-table-stream-iceberg
+          - q-migrate-rename-duckdb
+          - q-migrate-merge-duckdb
+          - q-migrate-drop-duckdb
+          - q-migrate-promote-duckdb
+          - q-migrate-rename-stream-iceberg
+          - q-migrate-merge-stream-iceberg
+          - q-migrate-drop-stream-iceberg
+          - q-migrate-promote-stream-iceberg
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: mfd
+          submodules: true
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python3 -m pip install --quiet boto3 kafka-python lz4
+      - uses: actions/download-artifact@v4
+        with:
+          name: mfd-linux_x86
+          path: mfd/mfd-linux_x86
+      - uses: actions/download-artifact@v4
+        with:
+          name: runtime-plugin-binaries-linux_x86
+          path: mfd/runtime-plugin-binaries-linux_x86
+      - name: Make mfd executable
+        run: chmod +x mfd/mfd-linux_x86/mfd mfd/runtime-plugin-binaries-linux_x86/mfd-plugin-*
+      - name: Install DuckDB CLI
+        working-directory: mfd
+        shell: bash
+        run: |
+          set -euo pipefail
+          if command -v duckdb >/dev/null 2>&1; then
+            duckdb --version
+            exit 0
+          fi
+          curl -fsSL https://install.duckdb.org | sh
+          echo "${HOME}/.duckdb/cli/latest" >> "$GITHUB_PATH"
+      - name: Run scenario
+        uses: ./mfd/.github/actions/e2e/regression
+        with:
+          scenario: ${{ matrix.scenario }}
+          mfd_path: ${{ github.workspace }}/mfd/mfd-linux_x86/mfd
+          plugin_binaries_dir: ${{ github.workspace }}/mfd/runtime-plugin-binaries-linux_x86
+          scale: linux
+          workspace-root: mfd
+          work: ${{ runner.temp }}/mfd-regression
+        env:
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: regression-${{ matrix.scenario }}-linux
+          path: |
+            ${{ runner.temp }}/mfd-regression/${{ matrix.scenario }}/perf-report.json
+            ${{ runner.temp }}/mfd-regression/${{ matrix.scenario }}/perf.log
+            ${{ runner.temp }}/mfd-regression/${{ matrix.scenario }}/*.svg
+            ${{ runner.temp }}/mfd-regression/${{ matrix.scenario }}/profile.json.gz
+          retention-days: 1
+          if-no-files-found: error
+
+  build_linux_profile:
+    name: frame-pointer host + inferno (linux x86)
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    env:
+      CARGO_BUILD_JOBS: "2"
+      R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: mfd/cloud
+          path: cloud
+          token: ${{ secrets.SKIPPR_CLOUD_CHECKOUT_TOKEN }}
+      - uses: actions/checkout@v4
+        with:
+          path: mfd
+          submodules: true
+      - name: R2 sccache
+        if: env.R2_ACCESS_KEY_ID != ''
+        uses: ./mfd/.github/actions/configure-r2-sccache
+        with:
+          account_id: ${{ secrets.R2_ACCOUNT_ID }}
+          access_key_id: ${{ secrets.R2_ACCESS_KEY_ID }}
+          secret_access_key: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+      - name: Install system deps
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y protobuf-compiler cmake libcurl4-openssl-dev libssl-dev pkg-config
+      - name: Release build with frame pointers
+        working-directory: mfd
+        env:
+          RUSTFLAGS: "-C force-frame-pointers=yes -C debuginfo=1"
+        run: |
+          set -euo pipefail
+          cargo build --profile profiling -p mfd --bin mfd --features iceberg-catalog-dynamodb
+          cargo build --profile profiling \
+            -p mfd-plugin-data-source-file \
+            -p mfd-plugin-data-source-stdin \
+            -p mfd-plugin-data-source-postgres \
+            -p mfd-plugin-data-source-mysql \
+            -p mfd-plugin-data-source-dynamodb \
+            -p mfd-plugin-data-sink-file \
+            -p mfd-plugin-data-sink-duckdb \
+            -p mfd-plugin-data-sink-manifoldlake \
+            -p mfd-plugin-data-sink-clickhouse \
+            -p mfd-plugin-data-sink-kafka
+          mkdir -p mfd-linux_x86-profile runtime-plugin-binaries-linux_x86-profile
+          cp target/profiling/mfd mfd-linux_x86-profile/mfd
+          cp target/profiling/mfd-plugin-data-source-file \
+             target/profiling/mfd-plugin-data-source-stdin \
+             target/profiling/mfd-plugin-data-source-postgres \
+             target/profiling/mfd-plugin-data-source-mysql \
+             target/profiling/mfd-plugin-data-source-dynamodb \
+             target/profiling/mfd-plugin-data-sink-file \
+             target/profiling/mfd-plugin-data-sink-duckdb \
+             target/profiling/mfd-plugin-data-sink-manifoldlake \
+             target/profiling/mfd-plugin-data-sink-clickhouse \
+             target/profiling/mfd-plugin-data-sink-kafka \
+             runtime-plugin-binaries-linux_x86-profile/
+      - name: Install inferno
+        run: |
+          set -euo pipefail
+          cargo install inferno
+          mkdir -p inferno-linux_x86
+          cp "${CARGO_HOME:-$HOME/.cargo}/bin/inferno-flamegraph" inferno-linux_x86/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mfd-linux_x86-profile
+          path: mfd/mfd-linux_x86-profile
+          retention-days: 1
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: runtime-plugin-binaries-linux_x86-profile
+          path: mfd/runtime-plugin-binaries-linux_x86-profile
+          retention-days: 1
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: inferno-linux_x86
+          path: inferno-linux_x86
+          retention-days: 1
+          if-no-files-found: error
+
+  linux_profile:
+    name: ${{ matrix.scenario }} ${{ matrix.profile }}
+    needs:
+      - linux_contracts
+      - build_linux_profile
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - scenario: ingest-a-duckdb
+            profile: flamegraph
+          - scenario: copy-b-json-json
+            profile: flamegraph
+          - scenario: copy-py-stamp-json-json
+            profile: flamegraph
+          - scenario: ingest-py-site-duckdb
+            profile: flamegraph
+          - scenario: ingest-json-parquet
+            profile: flamegraph
+          - scenario: ingest-parquet-duckdb
+            profile: flamegraph
+          - scenario: ingest-a-clickhouse
+            profile: flamegraph
+          - scenario: ingest-file-kafka
+            profile: flamegraph
+          - scenario: ingest-slow-flatten-duckdb
+            profile: flamegraph
+          - scenario: ingest-sql-compose-duckdb
+            profile: flamegraph
+          - scenario: ingest-sql-compose-stream-duckdb
+            profile: flamegraph
+          - scenario: ingest-create-table-both-duckdb
+            profile: flamegraph
+          - scenario: ingest-create-table-both-stream-duckdb
+            profile: flamegraph
+          - scenario: ingest-migrate-rename-duckdb
+            profile: flamegraph
+          - scenario: ingest-migrate-rename-stream-duckdb
+            profile: flamegraph
+          - scenario: q-wal-count-iceberg
+            profile: flamegraph
+          - scenario: q-wal-point-iceberg
+            profile: flamegraph
+          - scenario: q-union-count-duckdb
+            profile: flamegraph
+          - scenario: q-cdc-union-update-pg
+            profile: flamegraph
+          - scenario: q-sql-compose-duckdb
+            profile: flamegraph
+          - scenario: q-sql-compose-stream-iceberg
+            profile: flamegraph
+          - scenario: q-migrate-rename-duckdb
+            profile: flamegraph
+          - scenario: q-migrate-rename-stream-iceberg
+            profile: flamegraph
+          - scenario: ingest-a-duckdb
+            profile: heaptrack
+          - scenario: copy-b-json-json
+            profile: heaptrack
+          - scenario: ingest-json-parquet
+            profile: heaptrack
+          - scenario: q-wal-count-iceberg
+            profile: heaptrack
+          - scenario: q-union-count-duckdb
+            profile: heaptrack
+          - scenario: ingest-a-duckdb
+            profile: perf-stat
+          - scenario: copy-b-json-json
+            profile: perf-stat
+          - scenario: ingest-json-parquet
+            profile: perf-stat
+          - scenario: q-wal-count-iceberg
+            profile: perf-stat
+          - scenario: q-wal-point-iceberg
+            profile: perf-stat
+          - scenario: q-union-count-duckdb
+            profile: perf-stat
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: mfd
+          submodules: true
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python3 -m pip install --quiet boto3 kafka-python lz4
+      - uses: actions/download-artifact@v4
+        with:
+          name: mfd-linux_x86-profile
+          path: mfd/mfd-linux_x86-profile
+      - uses: actions/download-artifact@v4
+        with:
+          name: runtime-plugin-binaries-linux_x86-profile
+          path: mfd/runtime-plugin-binaries-linux_x86-profile
+      - uses: actions/download-artifact@v4
+        with:
+          name: inferno-linux_x86
+          path: mfd/inferno-linux_x86
+      - name: Make profiled binaries executable
+        run: |
+          set -euo pipefail
+          chmod +x mfd/mfd-linux_x86-profile/mfd \
+            mfd/runtime-plugin-binaries-linux_x86-profile/mfd-plugin-* \
+            mfd/inferno-linux_x86/inferno-flamegraph
+          echo "${{ github.workspace }}/mfd/inferno-linux_x86" >> "$GITHUB_PATH"
+      - name: Install profiling tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y linux-tools-common linux-tools-generic heaptrack
+          if ! command -v duckdb >/dev/null 2>&1; then
+            curl -fsSL https://install.duckdb.org | sh
+            echo "${HOME}/.duckdb/cli/latest" >> "$GITHUB_PATH"
+          fi
+      - name: Run scenario
+        uses: ./mfd/.github/actions/e2e/regression
+        with:
+          scenario: ${{ matrix.scenario }}
+          mfd_path: ${{ github.workspace }}/mfd/mfd-linux_x86-profile/mfd
+          plugin_binaries_dir: ${{ github.workspace }}/mfd/runtime-plugin-binaries-linux_x86-profile
+          scale: linux
+          profile: ${{ matrix.profile }}
+          workspace-root: mfd
+          work: ${{ runner.temp }}/mfd-regression
+        env:
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: regression-${{ matrix.scenario }}-linux-${{ matrix.profile }}
+          path: |
+            ${{ runner.temp }}/mfd-regression/${{ matrix.scenario }}/perf-report.json
+            ${{ runner.temp }}/mfd-regression/${{ matrix.scenario }}/perf.log
+            ${{ runner.temp }}/mfd-regression/${{ matrix.scenario }}/perf.folded
+            ${{ runner.temp }}/mfd-regression/${{ matrix.scenario }}/flamegraph.svg
+            ${{ runner.temp }}/mfd-regression/${{ matrix.scenario }}/*.svg
+            ${{ runner.temp }}/mfd-regression/${{ matrix.scenario }}/perf.data
+            ${{ runner.temp }}/mfd-regression/${{ matrix.scenario }}/perf-stat.txt
+            ${{ runner.temp }}/mfd-regression/${{ matrix.scenario }}/heaptrack*
+          retention-days: 1
+          if-no-files-found: error
+
+  linux_analyze:
+    name: bottlenecks vs new code
+    needs:
+      - linux_profile
+    if: needs.linux_profile.result != 'skipped' && !cancelled()
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Fetch diff base
+        run: git fetch origin main
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: regression-*-linux-flamegraph
+          path: artifacts
+      - name: Rank flamegraph leaves in new code
+        run: python3 tests/perf/analyze.py --artifacts artifacts --base origin/main --out bottlenecks.json --repo-root .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mfd-regression-bottlenecks
+          path: bottlenecks.json
+          retention-days: 1
+          if-no-files-found: error

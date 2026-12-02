@@ -1,0 +1,17 @@
+{
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vitepress dev",
+    "build": "vitepress build",
+    "preview": "vitepress preview",
+    "check": "node scripts/check-public-docs.mjs",
+    "test": "node --test scripts/*.test.mjs"
+  },
+  "dependencies": {
+    "@mfd/vitepress-theme": "github:mfd/vitepress-theme"
+  },
+  "devDependencies": {
+    "vitepress": "^1.6"
+  }
+}

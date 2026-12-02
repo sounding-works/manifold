@@ -1,0 +1,21 @@
+mfd:
+  mfd_s3_bucket: mfd-e2e-sample-data-output
+  workspace: test
+
+pipelines:
+
+  offsets_db_rollup:
+    auto_approve: yes
+    env: test
+    buffer_threshold_bytes: 20000000
+    buffer_threshold_seconds: 600
+    data_source: data_sources.s3_bike_hire
+
+data_sources:
+  s3_bike_hire:
+    S3:
+      batch_size_bytes: 2048000
+      s3_bucket: mfd-e2e-sample-data
+      s3_prefix: very-small-files
+
+data_sinks:
