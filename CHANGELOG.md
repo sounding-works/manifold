@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- The Iceberg warehouse plugin is **`ManifoldLake`** (was SkipprLake).
+
 ### Fixed
 
 - Runtime sink retries mint a new multiplex `request_id` and recycle the child. A leftover plugin route is transport collision, not Iceberg `AlreadyApplied`; WAL identity stays `compaction_id`.
