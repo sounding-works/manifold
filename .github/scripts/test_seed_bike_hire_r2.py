@@ -31,6 +31,10 @@ class SeedBikeHireR2Tests(unittest.TestCase):
         chaos = (REPO / "soda" / "chaos_mode.yml").read_text(encoding="utf-8")
         self.assertIn("row_count = 5100000", chaos)
 
+    def test_bucket_is_manifold_e2e_sample_data(self) -> None:
+        self.assertEqual(seed.BUCKET, "manifold-e2e-sample-data")
+        self.assertNotIn("mfd-e2e", seed.BUCKET)
+
     def test_chaos_layout_covers_size_and_shape(self) -> None:
         keys = [spec.relative_key for spec in seed.CHAOS_SPECS]
         self.assertTrue(any(spec.gzip and spec.event_count >= 100_000 for spec in seed.CHAOS_SPECS))

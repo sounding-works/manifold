@@ -147,7 +147,7 @@ def main() -> int:
     work = Path(os.environ["COPY_WORK"])
     endpoint = os.environ["R2_S3_ENDPOINT"]
     prefix_root = os.environ["COPY_S3_PREFIX"].rstrip("/") + "/"
-    bucket = "mfd-e2e-sample-data"
+    bucket = "manifold-e2e-sample-data"
     client = boto3.client(
         "s3",
         endpoint_url=endpoint,

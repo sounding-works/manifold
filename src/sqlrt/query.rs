@@ -1695,8 +1695,8 @@ mod plain_query_document_tests {
     #[test]
     fn sql_ident_name_strips_quotes_from_hyphenated_namespace() {
         assert_eq!(
-            sql_ident_name(&r#""mfd-e2e-sample-data""#),
-            "mfd-e2e-sample-data"
+            sql_ident_name(&r#""manifold-e2e-sample-data""#),
+            "manifold-e2e-sample-data"
         );
         assert_eq!(sql_ident_name(&"s3_alter"), "s3_alter");
     }

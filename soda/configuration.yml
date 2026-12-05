@@ -2,7 +2,7 @@ data_source datalake_e2e:
   type: athena
   connection:
     region_name: us-east-1
-    staging_dir: s3://mfd-e2e-sample-data-output/soda
+    staging_dir: s3://manifold-e2e-sample-data-output/soda
     database: bikehire
     catalog: AwsDataCatalog
     schema: bikehire
@@ -14,7 +14,7 @@ data_source deadletters_e2e:
   type: athena
   connection:
     region_name: us-east-1
-    staging_dir: s3://mfd-e2e-sample-data-output/soda
+    staging_dir: s3://manifold-e2e-sample-data-output/soda
     database: deadletters
     catalog: AwsDataCatalog
     schema: deadletters

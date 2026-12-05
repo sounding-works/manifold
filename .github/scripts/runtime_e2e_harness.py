@@ -47,7 +47,7 @@ ICEBERG_EQUALITY_COMMIT_SCENARIOS = (
     "stripe_iceberg_merge_by_key",
 )
 DEFAULT_ASSERTION_OUTPUT = (
-    "s3://mfd-e2e-sample-data-output/runtime-e2e-assertions"
+    "s3://manifold-e2e-sample-data-output/runtime-e2e-assertions"
 )
 EXPECTED_RUNTIME_PLUGIN_PATTERNS = (
     "mfd-plugin-data-source-s3*",
@@ -2786,7 +2786,7 @@ def prepare_aws_state(
                     ensure_tool("aws"),
                     "s3",
                     "rm",
-                    f"s3://mfd-e2e-sample-data-output/{prefix}",
+                    f"s3://manifold-e2e-sample-data-output/{prefix}",
                     "--recursive",
                 ],
                 env=env,
@@ -2798,7 +2798,7 @@ def prepare_aws_state(
 
     print_step("Cleaning shared AWS e2e state")
     run_command(
-        [ensure_tool("aws"), "s3", "rm", "s3://mfd-e2e-sample-data-output", "--recursive"],
+        [ensure_tool("aws"), "s3", "rm", "s3://manifold-e2e-sample-data-output", "--recursive"],
         env=env,
     )
     run_command(

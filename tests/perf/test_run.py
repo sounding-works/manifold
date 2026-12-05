@@ -177,6 +177,8 @@ class PerfCatalogTests(unittest.TestCase):
         self.assertIn('kind == "ingest_s3"', runner)
         self.assertIn('kind == "ingest_kafka"', runner)
         self.assertNotIn("ingest_s3_manifoldlake", runner)
+        self.assertIn('Bucket="manifold-e2e-sample-data"', runner)
+        self.assertNotIn("mfd-e2e-sample-data", runner)
         workflow = (REPO_ROOT / ".github" / "workflows" / "mfd-regression.yml").read_text(encoding="utf-8")
         self.assertIn("mfd-plugin-data-source-kafka", workflow)
         self.assertIn("mfd-plugin-data-sink-kafka", workflow)

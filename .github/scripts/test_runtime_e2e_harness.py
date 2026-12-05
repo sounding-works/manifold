@@ -457,11 +457,11 @@ class RuntimeE2eHarnessTests(unittest.TestCase):
         config_text = """data_sources:
   s3_bike_hire:
     S3:
-      s3_bucket: mfd-e2e-sample-data
+      s3_bucket: manifold-e2e-sample-data
 data_sinks:
   test_datalake:
     Athena:
-      s3_bucket: mfd-e2e-sample-data-output
+      s3_bucket: manifold-e2e-sample-data-output
       glue_database_name: bikehire
 """
 
@@ -483,11 +483,11 @@ data_sinks:
         config_text = """data_sources:
   s3_bike_hire:
     S3:
-      s3_bucket: mfd-e2e-sample-data
+      s3_bucket: manifold-e2e-sample-data
 data_sinks:
   test_datalake:
     Athena:
-      s3_bucket: mfd-e2e-sample-data-output
+      s3_bucket: manifold-e2e-sample-data-output
       glue_database_name: bikehire
 """
 
@@ -1033,7 +1033,7 @@ data_sinks:
         self.assertIn("mfd_el_storage_mode: local", config)
         self.assertIn("\n    S3:\n", config)
         self.assertIn("R2_S3_ENDPOINT_PLACEHOLDER", config)
-        self.assertIn("s3_bucket: mfd-e2e-sample-data", config)
+        self.assertIn("s3_bucket: manifold-e2e-sample-data", config)
         self.assertIn("s3_prefix: bike-hire/", config)
         self.assertIn("\n    ManifoldLake:\n", config)
         self.assertIn("LAKE_WAREHOUSE_PLACEHOLDER", config)

@@ -1,5 +1,5 @@
 mfd:
-  mfd_s3_bucket: mfd-e2e-sample-data-output
+  mfd_s3_bucket: manifold-e2e-sample-data-output
   workspace: iceberg-types-cdc
 pipelines:
   postgres_iceberg_types_cdc:
@@ -33,9 +33,9 @@ data_sources:
 data_sinks:
   iceberg_types_cdc:
     AthenaIceberg:
-      warehouse: s3://mfd-e2e-sample-data-output/iceberg-e2e-postgres
+      warehouse: s3://manifold-e2e-sample-data-output/iceberg-e2e-postgres
       glue_database_name: iceberg_e2e_postgres
       athena_workgroup_name: bikehire
-      athena_results_s3_bucket: mfd-e2e-sample-data-output
+      athena_results_s3_bucket: manifold-e2e-sample-data-output
       catalog_id: '353855562591'
       region: us-east-1

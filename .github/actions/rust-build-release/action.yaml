@@ -42,6 +42,10 @@ runs:
       shell: bash
       run: |
         set -euo pipefail
+        if [ -z "${HOME:-}" ]; then
+          HOME="$(getent passwd "$(id -u)" | cut -d: -f6)"
+          export HOME
+        fi
         export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
         echo "${CARGO_HOME:-$HOME/.cargo}/bin" >> "$GITHUB_PATH"
         if ! command -v rustup >/dev/null 2>&1; then

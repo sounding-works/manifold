@@ -13,7 +13,7 @@ import boto3
 from botocore.config import Config as BotoConfig
 
 ACTION = Path(__file__).resolve().parent
-BUCKET = "mfd-e2e-sample-data"
+BUCKET = "manifold-e2e-sample-data"
 
 # (name, sql, expect_ok, err_contains)
 FAIL_CLOSED = [

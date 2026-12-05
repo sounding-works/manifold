@@ -567,6 +567,12 @@ class RustCiTests(unittest.TestCase):
         self.assertIn("catalog_package_names", action)
         self.assertRegex(action, r"(?m)^    default: catalog$")
         self.assertIn("if-no-files-found: error", action)
+
+    def test_rust_build_release_sets_home_when_unset(self) -> None:
+        action = BUILD_RELEASE.read_text(encoding="utf-8")
+        self.assertIn('if [ -z "${HOME:-}" ]; then', action)
+        self.assertIn('HOME="$(getent passwd "$(id -u)" | cut -d: -f6)"', action)
+        self.assertIn("export HOME", action)
         workflow = RUST.read_text(encoding="utf-8")
         self.assertIn("workspace-root: mfd", workflow)
         self.assertIn("path: mfd", workflow)
