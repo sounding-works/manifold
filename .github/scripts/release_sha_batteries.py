@@ -187,7 +187,7 @@ def _gh_json(args: list[str]) -> object:
     return json.loads(proc.stdout)
 
 
-def ensure_sha(sha: str, *, repo: str = "mfd/mfd") -> int:
+def ensure_sha(sha: str, *, repo: str = "sounding-works/manifold") -> int:
     require_sha_is_head(sha)
     failed = 0
     for battery in BATTERIES:

@@ -93,7 +93,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Download mfd-perf GitHub artifacts")
     parser.add_argument("--run-id", default="")
     parser.add_argument("--out", default="artifacts/mfd-regression")
-    parser.add_argument("--repo", default="mfd/mfd")
+    parser.add_argument("--repo", default="sounding-works/manifold")
     parser.add_argument("--branch", default="")
     parser.add_argument("--workflow", default="mfd-regression.yml")
     args = parser.parse_args(argv)

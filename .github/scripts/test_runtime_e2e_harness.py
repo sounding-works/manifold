@@ -139,13 +139,20 @@ class RuntimeE2eHarnessTests(unittest.TestCase):
             ],
         )
 
-    def test_mfd_engine_command_prefix_leaves_mfd_artifact_unchanged(self) -> None:
+    def test_mfd_engine_command_prefix_passes_config_for_ci_artifact_named_mfd(self) -> None:
         command = runtime_e2e_harness.mfd_engine_command_prefix(
             Path("/tmp/mfd-linux_x86/mfd"),
             {"SKIPPR_CONFIG_FILE": "/tmp/mfd-runtime-e2e/mfd.yml"},
         )
 
-        self.assertEqual(command, ["/tmp/mfd-linux_x86/mfd"])
+        self.assertEqual(
+            command,
+            [
+                "/tmp/mfd-linux_x86/mfd",
+                "--config",
+                "/tmp/mfd-runtime-e2e/mfd.yml",
+            ],
+        )
 
     def test_find_downloaded_plugins_matches_expected_patterns(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

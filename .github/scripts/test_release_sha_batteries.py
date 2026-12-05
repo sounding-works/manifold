@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import importlib.util
+import subprocess
 import unittest
 from pathlib import Path
 
@@ -291,10 +292,17 @@ class ReleaseShaBatteriesTests(unittest.TestCase):
         self.assertIn("dispatch_ref()", src)
         self.assertNotIn('"--ref",\n                    sha', src)
         self.assertIn("--points-at", src)
-        ref = mod.dispatch_ref()
-        self.assertTrue(ref)
-        self.assertNotEqual(ref, "HEAD")
-        self.assertNotRegex(ref, r"^[0-9a-f]{40}$")
+        branch = subprocess.check_output(
+            ["git", "rev-parse", "--abbrev-ref", "HEAD"], text=True
+        ).strip()
+        if branch and branch != "HEAD":
+            ref = mod.dispatch_ref()
+            self.assertEqual(ref, branch)
+            self.assertNotRegex(ref, r"^[0-9a-f]{40}$")
+        else:
+            with self.assertRaises(SystemExit) as raised:
+                mod.dispatch_ref()
+            self.assertIn("branch or tag", str(raised.exception))
         fuzz = (ROOT / ".cursor" / "skills" / "manifold-fuzz" / "SKILL.md").read_text(
             encoding="utf-8"
         )
