@@ -26,7 +26,7 @@ class StreamTransformsCiTests(unittest.TestCase):
             text,
         )
         self.assertIn("protobuf-compiler", text)
-        self.assertIn("skipprd/cloud", text)
+        self.assertIn("sounding-works/cloud", text)
         channel = next(
             line.split("=", 1)[1].strip().strip('"')
             for line in (ROOT / "rust-toolchain.toml").read_text(encoding="utf-8").splitlines()

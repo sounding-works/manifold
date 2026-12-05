@@ -7,7 +7,7 @@ All notable changes to this project will be documented in this file.
 ### Fixed
 
 - Runtime sink retries mint a new multiplex `request_id` and recycle the child. A leftover plugin route is transport collision, not Iceberg `AlreadyApplied`; WAL identity stays `compaction_id`.
-- CI checks out `skipprd/cloud` (the live private repo). `mfd/cloud` does not exist.
+- CI checks out `sounding-works/cloud` (private copy of skipprd/cloud). `mfd/cloud` does not exist.
 
 ## [16.0.16] - 2026-12-01
 

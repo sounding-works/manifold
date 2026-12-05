@@ -37,7 +37,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          repository: skipprd/cloud
+          repository: sounding-works/cloud
           path: cloud
           token: ${{ secrets.SKIPPR_CLOUD_CHECKOUT_TOKEN }}
       - uses: actions/checkout@v4
