@@ -1,6 +1,7 @@
-name: mfd-regression
+name: manifold-regression
 
 on:
+  pull_request:
   workflow_dispatch:
 
 env:
@@ -26,6 +27,7 @@ jobs:
       - run: python3 .github/scripts/test_release_sha_batteries.py
 
   build_linux:
+    if: github.event.pull_request.head.repo.full_name == github.repository || github.event_name != 'pull_request'
     name: release host + plugins (linux x86)
     runs-on: ubuntu-latest
     timeout-minutes: 240
@@ -59,6 +61,7 @@ jobs:
             ["mfd-plugin-data-source-file","mfd-plugin-data-sink-file","mfd-plugin-data-sink-duckdb","mfd-plugin-data-sink-manifoldlake","mfd-plugin-data-source-postgres","mfd-plugin-data-sink-postgres","mfd-plugin-data-source-mysql","mfd-plugin-data-source-dynamodb","mfd-plugin-data-source-stdin","mfd-plugin-data-source-socket","mfd-plugin-data-source-s3","mfd-plugin-data-sink-s3","mfd-plugin-data-source-kafka","mfd-plugin-data-sink-kafka","mfd-plugin-data-sink-clickhouse"]
 
   linux_matrix:
+    if: github.event.pull_request.head.repo.full_name == github.repository || github.event_name != 'pull_request'
     name: ${{ matrix.scenario }}
     needs:
       - linux_contracts
@@ -221,7 +224,7 @@ jobs:
           plugin_binaries_dir: ${{ github.workspace }}/mfd/runtime-plugin-binaries-linux_x86
           scale: linux
           workspace-root: mfd
-          work: ${{ runner.temp }}/mfd-regression
+          work: ${{ runner.temp }}/manifold-regression
         env:
           R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
@@ -231,14 +234,15 @@ jobs:
         with:
           name: regression-${{ matrix.scenario }}-linux
           path: |
-            ${{ runner.temp }}/mfd-regression/${{ matrix.scenario }}/perf-report.json
-            ${{ runner.temp }}/mfd-regression/${{ matrix.scenario }}/perf.log
-            ${{ runner.temp }}/mfd-regression/${{ matrix.scenario }}/*.svg
-            ${{ runner.temp }}/mfd-regression/${{ matrix.scenario }}/profile.json.gz
+            ${{ runner.temp }}/manifold-regression/${{ matrix.scenario }}/perf-report.json
+            ${{ runner.temp }}/manifold-regression/${{ matrix.scenario }}/perf.log
+            ${{ runner.temp }}/manifold-regression/${{ matrix.scenario }}/*.svg
+            ${{ runner.temp }}/manifold-regression/${{ matrix.scenario }}/profile.json.gz
           retention-days: 1
           if-no-files-found: error
 
   build_linux_profile:
+    if: github.event_name != 'pull_request'
     name: frame-pointer host + inferno (linux x86)
     runs-on: ubuntu-latest
     timeout-minutes: 240
@@ -324,6 +328,7 @@ jobs:
           if-no-files-found: error
 
   linux_profile:
+    if: github.event_name != 'pull_request'
     name: ${{ matrix.scenario }} ${{ matrix.profile }}
     needs:
       - linux_contracts
@@ -448,7 +453,7 @@ jobs:
           scale: linux
           profile: ${{ matrix.profile }}
           workspace-root: mfd
-          work: ${{ runner.temp }}/mfd-regression
+          work: ${{ runner.temp }}/manifold-regression
         env:
           R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
@@ -458,14 +463,14 @@ jobs:
         with:
           name: regression-${{ matrix.scenario }}-linux-${{ matrix.profile }}
           path: |
-            ${{ runner.temp }}/mfd-regression/${{ matrix.scenario }}/perf-report.json
-            ${{ runner.temp }}/mfd-regression/${{ matrix.scenario }}/perf.log
-            ${{ runner.temp }}/mfd-regression/${{ matrix.scenario }}/perf.folded
-            ${{ runner.temp }}/mfd-regression/${{ matrix.scenario }}/flamegraph.svg
-            ${{ runner.temp }}/mfd-regression/${{ matrix.scenario }}/*.svg
-            ${{ runner.temp }}/mfd-regression/${{ matrix.scenario }}/perf.data
-            ${{ runner.temp }}/mfd-regression/${{ matrix.scenario }}/perf-stat.txt
-            ${{ runner.temp }}/mfd-regression/${{ matrix.scenario }}/heaptrack*
+            ${{ runner.temp }}/manifold-regression/${{ matrix.scenario }}/perf-report.json
+            ${{ runner.temp }}/manifold-regression/${{ matrix.scenario }}/perf.log
+            ${{ runner.temp }}/manifold-regression/${{ matrix.scenario }}/perf.folded
+            ${{ runner.temp }}/manifold-regression/${{ matrix.scenario }}/flamegraph.svg
+            ${{ runner.temp }}/manifold-regression/${{ matrix.scenario }}/*.svg
+            ${{ runner.temp }}/manifold-regression/${{ matrix.scenario }}/perf.data
+            ${{ runner.temp }}/manifold-regression/${{ matrix.scenario }}/perf-stat.txt
+            ${{ runner.temp }}/manifold-regression/${{ matrix.scenario }}/heaptrack*
           retention-days: 1
           if-no-files-found: error
 

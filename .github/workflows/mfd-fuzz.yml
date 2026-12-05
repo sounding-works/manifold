@@ -1,6 +1,7 @@
-name: mfd-fuzz
+name: manifold-fuzz
 
 on:
+  pull_request:
   workflow_dispatch:
 
 env:
@@ -23,6 +24,7 @@ jobs:
       - run: python3 .github/scripts/test_release_sha_batteries.py
 
   linux_fuzz:
+    if: github.event.pull_request.head.repo.full_name == github.repository || github.event_name != 'pull_request'
     name: cargo fuzz (linux x86)
     needs: linux_contracts
     runs-on: ubuntu-latest

@@ -1,18 +1,18 @@
 ---
-name: mfd-regression
+name: manifold-regression
 description: >-
   Run the mfd e2e correctness + performance suite over time: ingest/copy
   and ingest-then-query (Iceberg ∪ WAL). Smoke on this Mac first, then dispatch
   mfd-regression.yml on GitHub-hosted Linux x86, download flamegraphs,
   generate ideas, iterate, and email a plain-English memo to paul@paulhudson.me
-  after each round. Use when the user says /mfd-regression, mfd-regression,
+  after each round. Use when the user says /manifold-regression, manifold-regression,
   /mfd-perf, mfd-perf, /mfd-perf-db, mfd-perf-db, or asks for
   ingest/copy or WAL + Iceberg query flamegraphs, PERF logs, or the
   correctness+performance matrix.
 disable-model-invocation: true
 ---
 
-# mfd-regression
+# manifold-regression
 
 Opt-in **correctness + performance** suite. Prove correctness first, then
 timings, `--log perf` / `mfd::perf` events, flamegraphs, heaptrack, and
@@ -21,7 +21,7 @@ loop. One GitHub workflow (`mfd-regression.yml`); one catalog
 (`tests/perf/catalog.yaml`); one skill.
 
 Wrap scripts read `SKIPPR_LOG_LEVEL` through `mfd_cli.log_args()` into
-`--log`. Do **not** run mfd-docs. Do **not** publish PyPI. Do **not**
+`--log`. Do **not** run manifold-docs. Do **not** publish PyPI. Do **not**
 consume CHANGELOG Unreleased. Do **not** bump plugin crates. Do **not** write
 CloudCycle EU buckets. `aws s3 sync --delete` is illegal.
 
@@ -38,15 +38,15 @@ Mail: `python3 tests/perf/memo.py --mail` → sibling
 Amazon SES. Reuse `tests/perf/download.py`, `tests/perf/analyze.py`, and
 `tests/perf/memo.py`. Do not copy those files.
 
-`/mfd-release` and `/mfd-beta-release` wait on this suite’s SHA
+`/manifold-release` and `/manifold-beta-release` wait on this suite’s SHA
 batteries: `mfd-regression.yml` `linux_matrix` (not frame-pointer /
-inferno / flamegraph / heaptrack / perf-stat). TPC-H SF10 is `/mfd-tpc`
+inferno / flamegraph / heaptrack / perf-stat). TPC-H SF10 is `/manifold-tpc`
 and does not gate the tag.
 
 ## Loop (do not skip)
 
 ```
-mfd-regression:
+manifold-regression:
 - [ ] Local smoke ingest/copy A+B (File ingest exact-Arrow → Duckdb or ManifoldLake), B (File copy json→json), JSON File → Parquet File ingest, Mfd CSV → DuckDB, DuckDB NDJSON/CSV baselines, File and Stdin ingest for every transform.compute filter/derive/compose cell and every CREATE TABLE measure, and File ingest then migrate on that data then continue ingest for every ALTER (historical compact and in-stream WAL hold)
 - [ ] Local smoke query A (q-wal-count-iceberg, q-wal-point-iceberg) and B (q-union-count-duckdb, q-union-overlap-duckdb); SQL compose / CREATE TABLE / migrate historical (DuckDB drained) and stream (ManifoldLake STREAM + live WAL pin) with continue ingest after ALTER then query; CDC SnapshotThenLogExactOnce for Postgres, MySQL, and DynamoDB when Docker is up (count / update / late-delete / reinsert / sum / overlap / iceberg-only) plus ALTER on existing CDC data then continue CDC then query (`q-cdc-union-update-pg`, `q-cdc-union-update-mysql`, `q-cdc-union-update-ddb`, `q-cdc-migrate-rename-pg`)
 - [ ] PERF logs parsed; exact_arrow_rows == total on ingest-A; identity on copy-B; query_collect present; counts match ingest rows; point returns id 1; warehouse has parquet
@@ -115,8 +115,9 @@ Postgres `cdc_mode: snapshot` → ManifoldLake / ClickHouse
 
 ### GitHub
 
-`.github/workflows/mfd-regression.yml` is **`workflow_dispatch` only** (not every
-engine tag). One host build and one frame-pointer build serve ingest/copy and
+`.github/workflows/mfd-regression.yml` runs on **pull requests** (`linux_matrix`
+only) and **`workflow_dispatch`** (not every engine tag). Frame-pointer /
+inferno / flamegraph jobs stay off PRs. One host build and one frame-pointer build serve ingest/copy and
 query cells. GitHub jobs run on GitHub-hosted Linux x86 (`ubuntu-latest`) —
 not the Mac self-hosted runner. Local smoke stays on this Mac. Profiling
 cells on that same Linux runner: flamegraph (ingest-A, copy-B,
@@ -236,7 +237,7 @@ Download `flamegraph.svg`, `perf.folded`, `perf-stat.txt`, `heaptrack*`,
 
 ## Must not
 
-- Compose or publish mfd-web / mfd-docs
+- Compose or publish mfd-web / manifold-docs
 - Publish wheels to PyPI or write `latest` pointers
 - Consume CHANGELOG Unreleased
 - Bump plugin crate versions

@@ -1,5 +1,6 @@
 name: Rust CI/CD Pipeline
 on:
+  pull_request:
   push:
     tags:
       - "[0-9]*"
@@ -74,7 +75,7 @@ jobs:
           workspace-root: mfd
 
   macos_arm64:
-    if: github.event.pull_request.head.repo.full_name == github.repository || github.event_name != 'pull_request'
+    if: github.event_name != 'pull_request'
     name: cargo build (macos arm64)
     runs-on: [self-hosted, mfd-darwin-arm64]
     timeout-minutes: 360

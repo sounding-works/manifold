@@ -261,7 +261,7 @@ class PythonBindingsCiTests(unittest.TestCase):
         )
         self.assertIn("- Project: `mfd`", text)
         self.assertIn("- Workflow name: `ci.yml`", text)
-        self.assertNotIn("- Project: `mfd`", text)
+        self.assertNotIn("- Project: `skippr`", text)
         self.assertNotIn("not engine unprefixed host tags", text)
         self.assertIn("same unprefixed engine tags", text)
         self.assertIn("`python-v*`", text)

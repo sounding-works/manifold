@@ -1,18 +1,18 @@
 ---
-name: mfd-beta-release
+name: manifold-beta-release
 description: >-
   Cut an immutable mfd engine beta: SHA batteries first, then next
   production patch plus -beta-N (N monotonic), full artifact publish, never
-  overwrite the tag. Use when the user says /mfd-beta-release,
-  mfd-beta-release, or asks to publish a mfd beta.
+  overwrite the tag. Use when the user says /manifold-beta-release,
+  manifold-beta-release, or asks to publish a mfd beta.
 disable-model-invocation: true
 ---
 
-# mfd-beta-release
+# manifold-beta-release
 
-Opt-in. Do not tag until every SHA battery is **success on this commit**. Stop when **python-publish**, **publish_runtime_plugins**, and **publish_mfd** for `x.y.z-beta-N` succeeded. Do **not** run mfd-docs. Do **not** write `latest` pointers. Do **not** move CHANGELOG Unreleased. Do **not** bump plugin crate versions (beta objects live under the tag prefix, not production crate paths). Do **not** stamp root `Cargo.toml` locally.
+Opt-in. Do not tag until every SHA battery is **success on this commit**. Stop when **python-publish**, **publish_runtime_plugins**, and **publish_mfd** for `x.y.z-beta-N` succeeded. Do **not** run manifold-docs. Do **not** write `latest` pointers. Do **not** move CHANGELOG Unreleased. Do **not** bump plugin crate versions (beta objects live under the tag prefix, not production crate paths). Do **not** stamp root `Cargo.toml` locally.
 
-There is **no mfd-gate**. Same SHA batteries, tag, and GitHub publish jobs as mfd-release. Never skip matrix cells. Tags are **not** clobberable: each run appends a new `-beta-N`. PyPI does not replace a published version, so a new N is a new wheel version (`x.y.zbN`).
+There is **no mfd-gate**. Same SHA batteries, tag, and GitHub publish jobs as manifold-release. Never skip matrix cells. Tags are **not** clobberable: each run appends a new `-beta-N`. PyPI does not replace a published version, so a new N is a new wheel version (`x.y.zbN`).
 
 `x.y.z-beta-N` is a full publish of artifacts: Python wheels on PyPI and mfd host tarballs (plus runtime plugins). Production `latest/manifest-index.json` and `latest-mfd.txt` stay untouched. Never delete or retag.
 
@@ -21,9 +21,9 @@ Repo: `skipprd/manifold`. Engine tags stay unprefixed (`18.3.10-beta-1`, not `v1
 ## Loop (do not skip)
 
 ```
-mfd-beta-release:
+manifold-beta-release:
 - [ ] Next beta named: last production tag (skip 0.0.0) + patch + -beta-N (N = max existing N for that x.y.z, else 0, then +1)
-- [ ] No plugin crate bumps; no CHANGELOG Unreleased move; no mfd-docs; no latest pointers
+- [ ] No plugin crate bumps; no CHANGELOG Unreleased move; no manifold-docs; no latest pointers
 - [ ] Commit only the product/CI changes that belong on the tag (hooks, never --no-verify)
 - [ ] git push origin HEAD
 - [ ] SHA batteries green on this commit (rust.yml, mfd-fuzz.yml, mfd-regression.yml; not mfd-tpc)
@@ -38,7 +38,7 @@ mfd-beta-release:
 python3 .github/scripts/release_sha_batteries.py --ensure --sha "$(git rev-parse HEAD)"
 ```
 
-Skip re-dispatch per workflow when that SHA already succeeded; `rust.yml` also requires the named File smoke + `linux_dst` jobs. mfd-regression.yml gates on `linux_matrix`, not the frame-pointer / inferno rebuild. Timeout/red is not green. Laptop SF1 TPC is not a SHA substitute. Call skill **`mfd-regression`**; do not look for mfd-perf / mfd-perf-db skill files.
+Skip re-dispatch per workflow when that SHA already succeeded; `rust.yml` also requires the named File smoke + `linux_dst` jobs. mfd-regression.yml gates on `linux_matrix`, not the frame-pointer / inferno rebuild. Timeout/red is not green. Laptop SF1 TPC is not a SHA substitute. Call skill **`manifold-regression`**; do not look for mfd-perf / mfd-perf-db skill files.
 
 ## Commands
 
@@ -68,7 +68,7 @@ Do not ask the user to watch CI.
 
 ## Must not
 
-- Compose or publish mfd-web / mfd-docs
+- Compose or publish mfd-web / manifold-docs
 - Write `latest/manifest-index.json` or `latest-mfd.txt`
 - Consume `CHANGELOG` Unreleased into a production heading
 - Skip a SHA battery or a matrix cell

@@ -3,7 +3,7 @@
 
 CDN version paths are immutable. A changed plugin (or shared protocol/SDK/shared
 dir) must ship a new crate patch before the engine tag, or the planner
-SystemExits. Everyday commits do not run this; /mfd-release does.
+SystemExits. Everyday commits do not run this; /manifold-release does.
 """
 
 from __future__ import annotations

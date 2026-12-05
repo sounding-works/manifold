@@ -9,7 +9,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 RUN = (ROOT / "tests" / "tpc" / "run.py").read_text(encoding="utf-8")
 WORKFLOW = (ROOT / ".github" / "workflows" / "mfd-tpc.yml").read_text(encoding="utf-8")
-SKILL = (ROOT / ".cursor" / "skills" / "mfd-tpc" / "SKILL.md").read_text(encoding="utf-8")
+SKILL = (ROOT / ".cursor" / "skills" / "manifold-tpc" / "SKILL.md").read_text(encoding="utf-8")
 
 
 class TpcContractTests(unittest.TestCase):
@@ -104,7 +104,7 @@ class TpcContractTests(unittest.TestCase):
         self.assertIn('"rows"', RUN)
 
     def test_skill_laptop_sf1_is_not_sha_substitute(self) -> None:
-        self.assertIn("name: mfd-tpc", SKILL)
+        self.assertIn("name: manifold-tpc", SKILL)
         self.assertIn("SF10", SKILL)
         self.assertIn("SKIPPR_TPC_LAPTOP", SKILL)
         self.assertIn("not a sha substitute", SKILL.lower())

@@ -1,4 +1,4 @@
-# mfd-regression scenario catalog. WAL leftover import is out of suite.
+# manifold-regression scenario catalog. WAL leftover import is out of suite.
 # Ingest/copy: File/Stdin/S3/Kafka → DuckDB/ManifoldLake/file/ClickHouse/Kafka.
 # File parquet is the Arrow IPC ingest codec (YAML format: parquet). File json/csv/avro
 # cover the shared byte ingest codec (same decode as Kafka/Kinesis/AMQP/MQTT/HTTP vanilla

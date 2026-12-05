@@ -40,13 +40,15 @@ class StreamTransformsCiTests(unittest.TestCase):
         self.assertNotIn("WAL_STORAGE=clustered", text)
         self.assertNotIn("temporary(true)", text)
 
-    def test_release_pipelines_stay_tag_only(self) -> None:
+    def test_python_publish_pipeline_stays_tag_only(self) -> None:
         rust = RUST.read_text(encoding="utf-8")
         python = CI.read_text(encoding="utf-8")
         rust_header = rust.split("jobs:", 1)[0]
         python_header = python.split("jobs:", 1)[0]
-        self.assertNotIn("pull_request:", rust_header)
+        self.assertIn("pull_request:", rust_header)
         self.assertNotIn("pull_request:", python_header)
+        publish = rust.split("\n  publish_runtime_plugins:", 1)[1].split("\n    steps:", 1)[0]
+        self.assertIn("startsWith(github.ref, 'refs/tags/')", publish)
 
     def test_precommit_runs_full_lib_suite_and_contract(self) -> None:
         script = PRECOMMIT.read_text(encoding="utf-8")

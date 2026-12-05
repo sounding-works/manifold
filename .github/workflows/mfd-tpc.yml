@@ -1,4 +1,4 @@
-name: mfd-tpc
+name: manifold-tpc
 
 on:
   workflow_dispatch:
