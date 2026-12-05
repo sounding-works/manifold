@@ -157,7 +157,7 @@ data_sources:
   s3_bike_hire:
     S3:
       version: 8.1.0
-      s3_bucket: mfd-e2e-sample-data
+      s3_bucket: manifold-e2e-sample-data
       s3_prefix: bike-hire/
 ```
 

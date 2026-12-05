@@ -64,7 +64,7 @@ fn f_rename_sql_token_forms_parse() {
 #[test]
 fn f_hyphenated_quoted_namespace() {
     let stmt = alter_stmt(
-        r#"ALTER TABLE s3_alter."mfd-e2e-sample-data" RENAME COLUMN region TO region_code"#,
+        r#"ALTER TABLE s3_alter."manifold-e2e-sample-data" RENAME COLUMN region TO region_code"#,
     );
     let pipeline = format!("{}", stmt.pipeline).replace('"', "");
     let namespace = stmt
@@ -73,7 +73,7 @@ fn f_hyphenated_quoted_namespace() {
         .map(|n| format!("{n}").replace('"', ""))
         .unwrap();
     assert_eq!(pipeline, "s3_alter");
-    assert_eq!(namespace, "mfd-e2e-sample-data");
+    assert_eq!(namespace, "manifold-e2e-sample-data");
 }
 
 #[test]

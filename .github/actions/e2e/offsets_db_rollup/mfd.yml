@@ -1,5 +1,5 @@
 mfd:
-  mfd_s3_bucket: mfd-e2e-sample-data-output
+  mfd_s3_bucket: manifold-e2e-sample-data-output
   workspace: test
 
 pipelines:
@@ -15,7 +15,7 @@ data_sources:
   s3_bike_hire:
     S3:
       batch_size_bytes: 2048000
-      s3_bucket: mfd-e2e-sample-data
+      s3_bucket: manifold-e2e-sample-data
       s3_prefix: very-small-files
 
 data_sinks:

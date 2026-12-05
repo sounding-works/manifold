@@ -1,15 +1,15 @@
 ---
-name: mfd-docs
+name: manifold-docs
 description: >-
   Write and review mfd public engine docs. Use when editing mfd/docs/docs,
   composing manifold.soundingworks.uk, publishing mfd-web after a mfd release, or when
-  /mfd-release calls this skill. Surgical edits only: complete and accurate,
+  /manifold-release calls this skill. Surgical edits only: complete and accurate,
   no sweeping rewrites.
 ---
 
 # mfd public documentation
 
-SoT for engine how-tos is [docs/docs](../../../docs/docs) in this repo. `/mfd-release` calls this skill. Do not restate Cloud `public-docs`. New sentences follow sibling skill **`mfd-voice`** (mfd-web). Do not restyle a page to match mill copy.
+SoT for engine how-tos is [docs/docs](../../../docs/docs) in this repo. `/manifold-release` calls this skill. Do not restate Cloud `public-docs`. New sentences follow sibling skill **`mfd-voice`** (mfd-web). Do not restyle a page to match mill copy.
 
 ## Where to edit
 

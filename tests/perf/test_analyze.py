@@ -187,7 +187,7 @@ class DownloadArgvTests(unittest.TestCase):
         argv = download_argv(
             "99",
             Path("/tmp/out"),
-            repo="skipprd/manifold",
+            repo="sounding-works/manifold",
             names=[
                 "regression-ingest-a-duckdb-linux-flamegraph",
                 "mfd-regression-bottlenecks",
@@ -200,7 +200,7 @@ class DownloadArgvTests(unittest.TestCase):
             ["gh", "run", "download", "99", "-D", "/tmp/out"],
         )
         self.assertIn("-R", argv)
-        self.assertIn("mfd/mfd", argv)
+        self.assertIn("sounding-works/manifold", argv)
         self.assertIn("-n", argv)
         self.assertIn("regression-ingest-a-duckdb-linux-flamegraph", argv)
         self.assertIn("mfd-regression-bottlenecks", argv)

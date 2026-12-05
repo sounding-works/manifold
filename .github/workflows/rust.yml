@@ -1,5 +1,6 @@
 name: Rust CI/CD Pipeline
 on:
+  pull_request:
   push:
     tags:
       - "[0-9]*"
@@ -52,7 +53,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          repository: mfd/cloud
+          repository: sounding-works/cloud
           path: cloud
           token: ${{ secrets.SKIPPR_CLOUD_CHECKOUT_TOKEN }}
       - uses: actions/checkout@v4
@@ -74,7 +75,7 @@ jobs:
           workspace-root: mfd
 
   macos_arm64:
-    if: github.event.pull_request.head.repo.full_name == github.repository || github.event_name != 'pull_request'
+    if: github.event_name != 'pull_request'
     name: cargo build (macos arm64)
     runs-on: [self-hosted, mfd-darwin-arm64]
     timeout-minutes: 360
@@ -84,7 +85,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          repository: mfd/cloud
+          repository: sounding-works/cloud
           path: cloud
           token: ${{ secrets.SKIPPR_CLOUD_CHECKOUT_TOKEN }}
       - uses: actions/checkout@v4
@@ -326,7 +327,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          repository: mfd/cloud
+          repository: sounding-works/cloud
           path: cloud
           token: ${{ secrets.SKIPPR_CLOUD_CHECKOUT_TOKEN }}
       - uses: actions/checkout@v4
@@ -378,7 +379,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
-      RELEASES_BUCKET: mfd-web-install
+      RELEASES_BUCKET: manifold-web-install
       RUNTIME_PLUGIN_RELEASE_SUBDIR: runtime-plugins
     steps:
       - uses: actions/checkout@v4
@@ -897,7 +898,7 @@ jobs:
     permissions:
       contents: write
     env:
-      RELEASES_BUCKET: mfd-web-install
+      RELEASES_BUCKET: manifold-web-install
       MFD_RELEASE_SUBDIR: mfd
       MFD_LATEST_POINTER: latest-mfd.txt
     steps:

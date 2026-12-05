@@ -1,15 +1,15 @@
 ---
-name: mfd-fuzz
+name: manifold-fuzz
 description: >-
   Timeboxed cargo fuzz of mfd codecs and DST World Op schedules. Timeout
-  fails. Use when the user says /mfd-fuzz, mfd-fuzz, or asks to fuzz
+  fails. Use when the user says /manifold-fuzz, manifold-fuzz, or asks to fuzz
   WAL/catalog/COPY frames or DST schedules.
 disable-model-invocation: true
 ---
 
-# mfd-fuzz
+# manifold-fuzz
 
-Opt-in. GitHub workflow `.github/workflows/mfd-fuzz.yml` is `workflow_dispatch` only. Timeout fails the job (`continue-on-error` is illegal). Untrusted `DST1` decode fails closed when op count or CompactThru/WalEvent.seq/ordinal/row_i exceeds 1024. Shrinking crashes become named scripts under `src/sqlrt/dst/regressions/`. Do **not** run mfd-docs. Do **not** publish. Do **not** write CloudCycle EU buckets.
+Opt-in. GitHub workflow `.github/workflows/mfd-fuzz.yml` runs on pull requests and `workflow_dispatch`. Timeout fails the job (`continue-on-error` is illegal). Untrusted `DST1` decode fails closed when op count or CompactThru/WalEvent.seq/ordinal/row_i exceeds 1024. Shrinking crashes become named scripts under `src/sqlrt/dst/regressions/`. Do **not** run manifold-docs. Do **not** publish. Do **not** write CloudCycle EU buckets.
 
 Targets (production parsers / World checker, never a second oracle):
 

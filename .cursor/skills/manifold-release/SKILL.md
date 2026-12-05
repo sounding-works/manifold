@@ -1,27 +1,27 @@
 ---
-name: mfd-release
+name: manifold-release
 description: >-
   Cut a mfd engine release: SHA batteries first (rust e2e+DST, mfd-fuzz,
   mfd-regression), then bump plugin crates,
-  CHANGELOG, commit with hooks, tag, publish, mfd-docs. Use when the user
-  says /mfd-release, mfd-release, or asks to tag/publish mfd.
+  CHANGELOG, commit with hooks, tag, publish, manifold-docs. Use when the user
+  says /manifold-release, manifold-release, or asks to tag/publish mfd.
 disable-model-invocation: true
 ---
 
-# mfd-release
+# manifold-release
 
-Opt-in. Do not tag until every SHA battery is **success on this commit**. Do not stop because the tag exists. Stop when wheels, host binaries, and runtime plugins for that tag are published and mfd-docs has run.
+Opt-in. Do not tag until every SHA battery is **success on this commit**. Do not stop because the tag exists. Stop when wheels, host binaries, and runtime plugins for that tag are published and manifold-docs has run.
 
 There is **no mfd-gate**. This skill is the orchestrator. Never skip matrix cells. `continue-on-error` is illegal. Skip re-dispatch per workflow when this SHA already succeeded; `rust.yml` also requires the named File smoke + `linux_dst` jobs.
 
-Read `AGENTS.md` and skill **`mfd-docs`** first. Call mfd-docs; do not duplicate it.
+Read `AGENTS.md` and skill **`manifold-docs`** first. Call manifold-docs; do not duplicate it.
 
-Plugin crate `version` in `plugins/**/Cargo.toml` is the CDN path identity. Version paths are immutable. Root mfd crate stays `0.1.0` until CI stamps the tag. Engine tags are unprefixed semver (`18.3.6`), not `v18.3.6`. Repo: `skipprd/manifold`. Immutable pre-release testing is **`/mfd-beta-release`** (`x.y.z-beta-N`), not this skill.
+Plugin crate `version` in `plugins/**/Cargo.toml` is the CDN path identity. Version paths are immutable. Root mfd crate stays `0.1.0` until CI stamps the tag. Engine tags are unprefixed semver (`18.3.6`), not `v18.3.6`. Repo: `skipprd/manifold`. Immutable pre-release testing is **`/manifold-beta-release`** (`x.y.z-beta-N`), not this skill.
 
 ## Loop (do not skip)
 
 ```
-mfd-release:
+manifold-release:
 - [ ] Next engine tag named (user arg or last unprefixed tag + patch, excluding 0.0.0)
 - [ ] Plugin crates bumped for changed checksum inputs
 - [ ] Planner dry-run clean (no immutable-path SystemExit)
@@ -33,7 +33,7 @@ mfd-release:
 - [ ] tag + push (0.0.0 first iff workflows/harness changed)
 - [ ] Watch Python CI/CD + Rust CI/CD for that tag
 - [ ] Fix + iterate until python-publish, publish_runtime_plugins, and publish_mfd succeeded
-- [ ] mfd-docs on mfd-web after publish (compose + surgical owned pages). Do not compose mfd-web before publish.
+- [ ] manifold-docs on mfd-web after publish (compose + surgical owned pages). Do not compose mfd-web before publish.
 ```
 
 ## SHA batteries
@@ -46,7 +46,7 @@ Batteries (all must pass; never skip a cell):
 | `mfd-fuzz.yml` | Timeboxed cargo fuzz; timeout fails |
 | `mfd-regression.yml` | ingest/copy and Iceberg∪WAL query `linux_matrix` (correctness + timings). Not frame-pointer / flamegraph / heaptrack / perf-stat. |
 
-Correctness + performance over time is **`/mfd-regression`**. TPC-H SF10 is **`/mfd-tpc`**. It is not a SHA battery. Do not block the tag on it.
+Correctness + performance over time is **`/manifold-regression`**. TPC-H SF10 is **`/manifold-tpc`**. It is not a SHA battery. Do not block the tag on it.
 
 ```bash
 python3 .github/scripts/release_sha_batteries.py --ensure --sha "$(git rev-parse HEAD)"
@@ -54,7 +54,7 @@ python3 .github/scripts/release_sha_batteries.py --ensure --sha "$(git rev-parse
 # zero: every workflow already succeeded on this SHA — do not re-dispatch; tag.
 ```
 
-Do not treat a red SHA as green. Do not skip a workflow because a local fuzz timebox passed. Do not wait on `/mfd-tpc`.
+Do not treat a red SHA as green. Do not skip a workflow because a local fuzz timebox passed. Do not wait on `/manifold-tpc`.
 
 ## Commands
 
@@ -88,4 +88,4 @@ If any publish job already uploaded plugins or wheels: do not overwrite. Bump th
 
 ## Docs last
 
-After PyPI / GitHub / CDN are live, follow **`mfd-docs`**.
+After PyPI / GitHub / CDN are live, follow **`manifold-docs`**.

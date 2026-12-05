@@ -546,7 +546,7 @@ class RustCiTests(unittest.TestCase):
                     f"{path.relative_to(ROOT)}:{i}: quote description when it contains ': '",
                 )
 
-    def test_rust_ci_runs_only_on_engine_tags(self) -> None:
+    def test_rust_ci_runs_on_engine_tags_dispatch_and_pull_request(self) -> None:
         text = RUST.read_text(encoding="utf-8")
         header = text.split("\njobs:", 1)[0]
         self.assertIn("tags:", header)
@@ -554,8 +554,12 @@ class RustCiTests(unittest.TestCase):
         self.assertNotIn("branches:", header)
         self.assertNotIn("main", header)
         self.assertNotIn("master", header)
-        self.assertNotIn("pull_request:", header)
+        self.assertIn("pull_request:", header)
         self.assertIn("workflow_dispatch:", header)
+        macos = text.split("\n  macos_arm64:", 1)[1].split("\n  chaos_mode_test:", 1)[0]
+        self.assertIn("github.event_name != 'pull_request'", macos)
+        publish = text.split("\n  publish_runtime_plugins:", 1)[1].split("\n    steps:", 1)[0]
+        self.assertIn("startsWith(github.ref, 'refs/tags/')", publish)
 
     def test_rust_build_release_accepts_mfd_workspace_root(self) -> None:
         action = BUILD_RELEASE.read_text(encoding="utf-8")
@@ -563,11 +567,17 @@ class RustCiTests(unittest.TestCase):
         self.assertIn("catalog_package_names", action)
         self.assertRegex(action, r"(?m)^    default: catalog$")
         self.assertIn("if-no-files-found: error", action)
+
+    def test_rust_build_release_sets_home_when_unset(self) -> None:
+        action = BUILD_RELEASE.read_text(encoding="utf-8")
+        self.assertIn('if [ -z "${HOME:-}" ]; then', action)
+        self.assertIn('HOME="$(getent passwd "$(id -u)" | cut -d: -f6)"', action)
+        self.assertIn("export HOME", action)
         workflow = RUST.read_text(encoding="utf-8")
         self.assertIn("workspace-root: mfd", workflow)
         self.assertIn("path: mfd", workflow)
         self.assertIn("path: cloud", workflow)
-        self.assertIn("mfd/cloud", workflow)
+        self.assertIn("sounding-works/cloud", workflow)
 
     def test_release_docs_describe_github_hosted_rust_ci(self) -> None:
         text = RELEASE_DOCS.read_text(encoding="utf-8")
@@ -596,7 +606,7 @@ class RustCiTests(unittest.TestCase):
         self.assertIn("schema evolution", text)
         self.assertIn("Python workflow contracts", text)
         self.assertIn("linux_dst", text)
-        self.assertIn("mfd-beta-release", text)
+        self.assertIn("manifold-beta-release", text)
         self.assertIn("-beta-N", text)
         self.assertNotIn("overwrite that tag", text)
         self.assertNotIn("Clobberable pre-release", text)
@@ -609,9 +619,11 @@ class RustCiTests(unittest.TestCase):
         text = workflow.read_text(encoding="utf-8")
         header = text.split("\njobs:", 1)[0]
         self.assertIn("workflow_dispatch:", header)
+        self.assertIn("pull_request:", header)
         self.assertNotIn("tags:", header)
-        self.assertNotIn("pull_request:", header)
         self.assertIn("ingest-a-duckdb", text)
+        profile = text.split("\n  build_linux_profile:", 1)[1].split("\n  linux_profile:", 1)[0]
+        self.assertIn("github.event_name != 'pull_request'", profile)
         self.assertIn("copy-b-json-json", text)
         import sys
 
@@ -671,13 +683,13 @@ class RustCiTests(unittest.TestCase):
         self.assertIn("--log", cli)
         self.assertIn("PERF_EVENT", (ROOT / "src" / "helpers" / "perf.rs").read_text(encoding="utf-8"))
         self.assertIn("mfd::perf=info", (ROOT / "src" / "helpers" / "logging.rs").read_text(encoding="utf-8"))
-        skill = ROOT / ".cursor" / "skills" / "mfd-regression" / "SKILL.md"
+        skill = ROOT / ".cursor" / "skills" / "manifold-regression" / "SKILL.md"
         skill_text = skill.read_text(encoding="utf-8")
-        self.assertIn("name: mfd-regression", skill_text)
+        self.assertIn("name: manifold-regression", skill_text)
         self.assertIn("Local smoke", skill_text)
         self.assertIn("ubuntu-latest", skill_text)
         self.assertNotIn("mfd-darwin-arm64", skill_text)
-        self.assertIn("Do **not** run mfd-docs", skill_text)
+        self.assertIn("Do **not** run manifold-docs", skill_text)
         self.assertIn("--log perf", skill_text)
         self.assertIn("tests/perf/download.py", skill_text)
         self.assertIn("tests/perf/analyze.py", skill_text)
@@ -696,8 +708,8 @@ class RustCiTests(unittest.TestCase):
         text = workflow.read_text(encoding="utf-8")
         header = text.split("\njobs:", 1)[0]
         self.assertIn("workflow_dispatch:", header)
+        self.assertIn("pull_request:", header)
         self.assertNotIn("tags:", header)
-        self.assertNotIn("pull_request:", header)
         self.assertIn("q-wal-count-iceberg", text)
         self.assertIn("q-wal-point-iceberg", text)
         self.assertIn("q-union-count-duckdb", text)
@@ -766,13 +778,13 @@ class RustCiTests(unittest.TestCase):
         self.assertIn("--warmup", runner)
         self.assertIn("--repeat", runner)
         self.assertIn("PROFILE_QUERY_REPEAT", runner)
-        skill = ROOT / ".cursor" / "skills" / "mfd-regression" / "SKILL.md"
+        skill = ROOT / ".cursor" / "skills" / "manifold-regression" / "SKILL.md"
         skill_text = skill.read_text(encoding="utf-8")
-        self.assertIn("name: mfd-regression", skill_text)
+        self.assertIn("name: manifold-regression", skill_text)
         self.assertIn("Local smoke", skill_text)
         self.assertIn("ubuntu-latest", skill_text)
         self.assertNotIn("mfd-darwin-arm64", skill_text)
-        self.assertIn("Do **not** run mfd-docs", skill_text)
+        self.assertIn("Do **not** run manifold-docs", skill_text)
         self.assertIn("tests/perf/download.py", skill_text)
         self.assertIn("tests/perf/analyze.py", skill_text)
         self.assertIn("tests/perf/memo.py", skill_text)
@@ -813,7 +825,7 @@ class GithubActionsStorageTests(unittest.TestCase):
         sccache = (
             ROOT / ".github" / "actions" / "configure-r2-sccache" / "action.yml"
         ).read_text(encoding="utf-8")
-        self.assertIn("mfd-web-rust-cache", sccache)
+        self.assertIn("manifold-web-rust-cache", sccache)
         self.assertIn("mozilla-actions/sccache-action", sccache)
         self.assertIn("RUSTC_WRAPPER=sccache", sccache)
         self.assertNotIn(
@@ -824,7 +836,7 @@ class GithubActionsStorageTests(unittest.TestCase):
         self.assertIn("unset AWS_SESSION_TOKEN", sccache)
         self.assertIn("sccache --start-server", sccache)
         secrets = (ROOT / ".github" / "R2_RELEASE_SECRETS.md").read_text(encoding="utf-8")
-        self.assertIn("mfd-web-rust-cache", secrets)
+        self.assertIn("manifold-web-rust-cache", secrets)
         self.assertIn("GitHub Actions cache", secrets)
 
     def test_github_artifacts_expire_in_one_day(self) -> None:

@@ -1826,7 +1826,7 @@ def run_s3_ingest(scenario_id: str, scenario: dict[str, Any], scale: str, work: 
         config=BotoConfig(signature_version="s3v4"),
     )
     key = prefix + f"events.{ext}"
-    client.put_object(Bucket="mfd-e2e-sample-data", Key=key, Body=payload.read_bytes())
+    client.put_object(Bucket="manifold-e2e-sample-data", Key=key, Body=payload.read_bytes())
     if sink == "manifoldlake":
         start_ddb()
     config = work / "mfd.yml"
@@ -1839,7 +1839,7 @@ def run_s3_ingest(scenario_id: str, scenario: dict[str, Any], scale: str, work: 
         warehouse=warehouse,
         flatten=False,
         extra_source={
-            "s3_bucket": "mfd-e2e-sample-data",
+            "s3_bucket": "manifold-e2e-sample-data",
             "s3_prefix": prefix,
             "endpoint_url": endpoint,
             "source_format": source_format,
@@ -1882,7 +1882,7 @@ def run_s3_ingest(scenario_id: str, scenario: dict[str, Any], scale: str, work: 
     finally:
         if sink == "manifoldlake":
             stop_ddb()
-        client.delete_object(Bucket="mfd-e2e-sample-data", Key=key)
+        client.delete_object(Bucket="manifold-e2e-sample-data", Key=key)
 
 
 def run_kafka_ingest(

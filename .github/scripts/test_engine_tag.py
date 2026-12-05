@@ -77,16 +77,16 @@ class EngineTagTests(unittest.TestCase):
         self.assertIn(engine_tag.ENGINE_TAG_BASH_RE, action)
 
     def test_skill_is_monotonic_not_clobberable(self) -> None:
-        skill = ROOT / ".cursor" / "skills" / "mfd-beta-release" / "SKILL.md"
+        skill = ROOT / ".cursor" / "skills" / "manifold-beta-release" / "SKILL.md"
         self.assertTrue(skill.is_file(), skill)
         text = skill.read_text(encoding="utf-8")
-        self.assertIn("name: mfd-beta-release", text)
+        self.assertIn("name: manifold-beta-release", text)
         self.assertIn("-beta-N", text)
         self.assertIn("next_beta_tag", text)
         self.assertNotIn("git tag -f", text)
         self.assertNotIn("Delete+re-push", text)
         self.assertNotIn("re-clobbering", text)
-        self.assertIn("Do **not** run mfd-docs", text)
+        self.assertIn("Do **not** run manifold-docs", text)
 
 
 if __name__ == "__main__":

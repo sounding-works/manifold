@@ -4476,7 +4476,7 @@ pipelines:
 mfd:
   workspace: default
   tenant: default
-  mfd_s3_bucket: mfd-e2e-sample-data-output
+  mfd_s3_bucket: manifold-e2e-sample-data-output
 pipelines:
   bike_hire:
     data_source: data_sources.input

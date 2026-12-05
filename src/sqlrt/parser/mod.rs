@@ -1222,7 +1222,7 @@ mod tests {
     #[test]
     fn alter_table_quoted_hyphenated_namespace() {
         let mut parser = SParser::new(
-            r#"ALTER TABLE s3_alter."mfd-e2e-sample-data" RENAME COLUMN region TO region_code"#,
+            r#"ALTER TABLE s3_alter."manifold-e2e-sample-data" RENAME COLUMN region TO region_code"#,
         )
         .unwrap();
         match parser.parse_statement().unwrap() {
@@ -1234,7 +1234,7 @@ mod tests {
                     .map(|n| format!("{n}").replace('"', ""))
                     .expect("namespace");
                 assert_eq!(pipeline, "s3_alter");
-                assert_eq!(namespace, "mfd-e2e-sample-data");
+                assert_eq!(namespace, "manifold-e2e-sample-data");
                 assert_eq!(
                     stmt.op,
                     SchemaAlterOp::Rename {

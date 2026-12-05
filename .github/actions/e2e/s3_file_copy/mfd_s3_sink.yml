@@ -23,7 +23,7 @@ data_sources:
 data_sinks:
   s3_copy:
     S3:
-      s3_bucket: mfd-e2e-sample-data
+      s3_bucket: manifold-e2e-sample-data
       s3_prefix: S3_PREFIX_PLACEHOLDER
       endpoint_url: R2_S3_ENDPOINT_PLACEHOLDER
       region: auto

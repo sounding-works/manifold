@@ -16,7 +16,7 @@ from typing import Iterable, Literal, NamedTuple
 
 CANONICAL_EVENT_COUNT = 5_100_000
 EVOLVE_EVENT_COUNT = 2_000
-BUCKET = "mfd-e2e-sample-data"
+BUCKET = "manifold-e2e-sample-data"
 CHAOS_PREFIX = "bike-hire/"
 EVOLVE_PREFIX = "bike-hire-evolve/"
 EVENT_TYPES = ("trip_start", "trip_pause", "trip_resume", "trip_end")

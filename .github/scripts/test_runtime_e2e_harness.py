@@ -139,13 +139,20 @@ class RuntimeE2eHarnessTests(unittest.TestCase):
             ],
         )
 
-    def test_mfd_engine_command_prefix_leaves_mfd_artifact_unchanged(self) -> None:
+    def test_mfd_engine_command_prefix_passes_config_for_ci_artifact_named_mfd(self) -> None:
         command = runtime_e2e_harness.mfd_engine_command_prefix(
             Path("/tmp/mfd-linux_x86/mfd"),
             {"SKIPPR_CONFIG_FILE": "/tmp/mfd-runtime-e2e/mfd.yml"},
         )
 
-        self.assertEqual(command, ["/tmp/mfd-linux_x86/mfd"])
+        self.assertEqual(
+            command,
+            [
+                "/tmp/mfd-linux_x86/mfd",
+                "--config",
+                "/tmp/mfd-runtime-e2e/mfd.yml",
+            ],
+        )
 
     def test_find_downloaded_plugins_matches_expected_patterns(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -450,11 +457,11 @@ class RuntimeE2eHarnessTests(unittest.TestCase):
         config_text = """data_sources:
   s3_bike_hire:
     S3:
-      s3_bucket: mfd-e2e-sample-data
+      s3_bucket: manifold-e2e-sample-data
 data_sinks:
   test_datalake:
     Athena:
-      s3_bucket: mfd-e2e-sample-data-output
+      s3_bucket: manifold-e2e-sample-data-output
       glue_database_name: bikehire
 """
 
@@ -476,11 +483,11 @@ data_sinks:
         config_text = """data_sources:
   s3_bike_hire:
     S3:
-      s3_bucket: mfd-e2e-sample-data
+      s3_bucket: manifold-e2e-sample-data
 data_sinks:
   test_datalake:
     Athena:
-      s3_bucket: mfd-e2e-sample-data-output
+      s3_bucket: manifold-e2e-sample-data-output
       glue_database_name: bikehire
 """
 
@@ -709,7 +716,7 @@ data_sinks:
     def test_published_release_manifest_index_url_uses_host_semver(self) -> None:
         self.assertEqual(
             runtime_e2e_harness.published_release_manifest_index_url(
-                "mfd-web-install",
+                "manifold-web-install",
                 "runtime-plugins",
                 "18.3.5",
             ),
@@ -717,7 +724,7 @@ data_sinks:
         )
         with self.assertRaises(runtime_e2e_harness.HarnessError):
             runtime_e2e_harness.published_release_manifest_index_url(
-                "mfd-web-install",
+                "manifold-web-install",
                 "runtime-plugins",
                 "latest",
             )
@@ -725,7 +732,7 @@ data_sinks:
     def test_public_release_base_url_prefers_install_site(self) -> None:
         self.assertEqual(
             runtime_e2e_harness.public_release_base_url(
-                "mfd-web-install-site-prod",
+                "manifold-web-install",
                 "runtime-plugins",
             ),
             "https://install.manifold.soundingworks.uk/releases/runtime-plugins",
@@ -1026,7 +1033,7 @@ data_sinks:
         self.assertIn("mfd_el_storage_mode: local", config)
         self.assertIn("\n    S3:\n", config)
         self.assertIn("R2_S3_ENDPOINT_PLACEHOLDER", config)
-        self.assertIn("s3_bucket: mfd-e2e-sample-data", config)
+        self.assertIn("s3_bucket: manifold-e2e-sample-data", config)
         self.assertIn("s3_prefix: bike-hire/", config)
         self.assertIn("\n    ManifoldLake:\n", config)
         self.assertIn("LAKE_WAREHOUSE_PLACEHOLDER", config)

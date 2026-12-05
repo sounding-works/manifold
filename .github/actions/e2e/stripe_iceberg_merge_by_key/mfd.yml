@@ -1,5 +1,5 @@
 mfd:
-  mfd_s3_bucket: mfd-e2e-sample-data-output
+  mfd_s3_bucket: manifold-e2e-sample-data-output
   workspace: iceberg-stripe-merge-by-key
 pipelines:
   stripe_iceberg_merge_by_key:
@@ -21,9 +21,9 @@ data_sources:
 data_sinks:
   iceberg_stripe:
     AthenaIceberg:
-      warehouse: s3://mfd-e2e-sample-data-output/iceberg-e2e-stripe-merge-by-key
+      warehouse: s3://manifold-e2e-sample-data-output/iceberg-e2e-stripe-merge-by-key
       glue_database_name: iceberg_e2e_stripe_merge_by_key
       athena_workgroup_name: bikehire
-      athena_results_s3_bucket: mfd-e2e-sample-data-output
+      athena_results_s3_bucket: manifold-e2e-sample-data-output
       catalog_id: '353855562591'
       region: us-east-1
