@@ -471,6 +471,28 @@ impl Default for GroupedBatchReaderConfig {
     }
 }
 
+fn grouped_batch_take_rows(
+    batch_rows: usize,
+    batch_bytes: usize,
+    config: &GroupedBatchReaderConfig,
+) -> usize {
+    if batch_rows == 0 {
+        return 0;
+    }
+    let mut take = batch_rows;
+    if config.max_rows > 0 {
+        take = take.min(config.max_rows);
+    }
+    if config.max_bytes > 0 && config.max_bytes != usize::MAX && batch_bytes > config.max_bytes {
+        let by_bytes = batch_rows
+            .saturating_mul(config.max_bytes)
+            .saturating_div(batch_bytes)
+            .max(1);
+        take = take.min(by_bytes);
+    }
+    take.max(1).min(batch_rows)
+}
+
 pub struct GroupedBatchReader {
     stream: Option<SendableRecordBatchStream>,
     chunk_stream:
@@ -622,6 +644,22 @@ impl GroupedBatchReader {
                 .iter()
                 .map(|column| column.get_array_memory_size())
                 .sum::<usize>();
+            if batches.is_empty() {
+                let take_rows = grouped_batch_take_rows(batch_rows, batch_bytes, &self.config);
+                if take_rows < batch_rows {
+                    self.pending = Some(batch.slice(take_rows, batch_rows - take_rows));
+                    let batch = batch.slice(0, take_rows);
+                    let batch_bytes = batch
+                        .columns()
+                        .iter()
+                        .map(|column| column.get_array_memory_size())
+                        .sum::<usize>();
+                    rows = take_rows;
+                    bytes = batch_bytes;
+                    batches.push(batch);
+                    break;
+                }
+            }
             let would_exceed = !batches.is_empty()
                 && (rows.saturating_add(batch_rows) > self.config.max_rows
                     || bytes.saturating_add(batch_bytes) > self.config.max_bytes);
@@ -1119,6 +1157,43 @@ mod tests {
         let stream: SendableRecordBatchStream = Box::pin(ChunkRecordBatchStream {
             schema,
             batches: vec![batch_one, batch_two].into_iter(),
+        });
+        let refs = GroupedWalRefs::new(vec![runtime_ref()]).unwrap();
+        let key = GroupedWalPartitionKey::from_refs(&refs, "schema", None);
+        let mut reader = GroupedBatchReader::new(
+            stream,
+            key,
+            GroupedBatchReaderConfig {
+                max_rows: 2,
+                max_bytes: usize::MAX,
+            },
+        );
+
+        let first = reader.next_chunk().await.unwrap().unwrap();
+        assert_eq!(first.chunk_index, 0);
+        assert_eq!(first.row_offset, 0);
+        assert_eq!(first.rows, 2);
+        assert!(!first.final_chunk);
+
+        let second = reader.next_chunk().await.unwrap().unwrap();
+        assert_eq!(second.chunk_index, 1);
+        assert_eq!(second.row_offset, 2);
+        assert_eq!(second.rows, 1);
+        assert!(second.final_chunk);
+        assert!(reader.next_chunk().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn grouped_batch_reader_slices_an_oversized_first_batch() {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int64Array::from(vec![1, 2, 3]))],
+        )
+        .unwrap();
+        let stream: SendableRecordBatchStream = Box::pin(ChunkRecordBatchStream {
+            schema,
+            batches: vec![batch].into_iter(),
         });
         let refs = GroupedWalRefs::new(vec![runtime_ref()]).unwrap();
         let key = GroupedWalPartitionKey::from_refs(&refs, "schema", None);
