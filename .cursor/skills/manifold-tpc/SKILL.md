@@ -1,16 +1,16 @@
 ---
-name: mfd-tpc
+name: manifold-tpc
 description: >-
   Run TPC-H Q1/Q3/Q6 against DuckDB, vanilla DataFusion, and mfd query.
   GitHub is SF10. Laptop may SF1 with SKIPPR_TPC_LAPTOP=1; that is not a SHA
-  substitute for GitHub SF10. Not a /mfd-release or /mfd-regression battery. Use when the user
-  says /mfd-tpc, mfd-tpc, or TPC-H.
+  substitute for GitHub SF10. Not a /manifold-release or /manifold-regression battery. Use when the user
+  says /manifold-tpc, mfd-tpc, or TPC-H.
 disable-model-invocation: true
 ---
 
-# mfd-tpc
+# manifold-tpc
 
-Opt-in. GitHub job is `.github/workflows/mfd-tpc.yml` **TPC-H SF10** (`tpcgen-cli tpch parquet -s 10`) Q1/Q3/Q6. File ingest is parquet bytes through IngestBatch (not a JSON conversion of SF10). Hash mismatch vs DuckDB or vanilla DataFusion fails. Do **not** run mfd-docs. Do **not** publish. Do **not** write CloudCycle EU buckets. Do **not** put SF1 on precommit. **`/mfd-release` does not wait on this workflow.**
+Opt-in. GitHub job is `.github/workflows/mfd-tpc.yml` **TPC-H SF10** (`tpcgen-cli tpch parquet -s 10`) Q1/Q3/Q6. File ingest is parquet bytes through IngestBatch (not a JSON conversion of SF10). Hash mismatch vs DuckDB or vanilla DataFusion fails. Do **not** run manifold-docs. Do **not** publish. Do **not** write CloudCycle EU buckets. Do **not** put SF1 on precommit. **`/manifold-release` does not wait on this workflow.**
 
 Laptop SF1 is iteration only and **not a SHA substitute** for GitHub SF10.
 

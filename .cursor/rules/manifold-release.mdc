@@ -4,7 +4,7 @@ globs: plugins/**,crates/mfd-runtime-sdk/**,src/runtime_plugins/protocol.rs,src/
 alwaysApply: false
 ---
 
-# mfd release
+# manifold release
 
 Plugin crate `version` in `plugins/**/Cargo.toml` is the CDN path (`plugins/<stem>/versions/<crate>/`). Those paths are immutable.
 
@@ -15,6 +15,6 @@ python3 .github/scripts/bump_changed_plugin_crates.py --base <last-engine-tag>
 python3 .github/scripts/runtime_plugin_release_plan.py
 ```
 
-Everyday plugin commits do **not** bump. `/mfd-release` does. Skill: **`mfd-release`**. Public copy: **`mfd-docs`**.
+Everyday plugin commits do **not** bump. `/manifold-release` does. Skill: **`manifold-release`**. Public copy: **`manifold-docs`**.
 
 MUST NOT `--no-verify`, MUST NOT `aws s3 sync --delete`, MUST NOT stamp root `Cargo.toml` locally (CI stamps the tag; crate stays `0.1.0`).

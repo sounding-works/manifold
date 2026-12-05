@@ -758,6 +758,16 @@ pub struct RuntimeSinkError {
     pub message: String,
 }
 
+/// Wire mux session tag collision. This is not Iceberg/WAL commit identity;
+/// `compaction_id` / `PrepareAck::AlreadyApplied` remain the committed path.
+pub fn duplicate_runtime_sink_request_message(request_id: u64) -> String {
+    format!("duplicate runtime sink request id {request_id}")
+}
+
+pub fn is_duplicate_runtime_sink_request_message(message: &str) -> bool {
+    message.contains("duplicate runtime sink request id ")
+}
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub enum RuntimeSinkPayloadMode {
     #[default]
@@ -1483,6 +1493,19 @@ mod tests {
     #[test]
     fn protocol_version_is_hard_cut_to_v30() {
         assert_eq!(RUNTIME_PROTOCOL_VERSION, 30);
+    }
+
+    #[test]
+    fn duplicate_runtime_sink_request_is_mux_collision_not_already_applied() {
+        let message = duplicate_runtime_sink_request_message(77);
+        assert_eq!(message, "duplicate runtime sink request id 77");
+        assert!(is_duplicate_runtime_sink_request_message(&message));
+        assert!(!is_duplicate_runtime_sink_request_message(
+            "already applied compaction 77"
+        ));
+        assert!(!is_duplicate_runtime_sink_request_message(
+            "runtime grouped sink prepare rejected: duplicate rows"
+        ));
     }
 
     #[test]

@@ -1,7 +1,7 @@
 # GitHub Actions secrets for Cloudflare R2 (install CDN + sccache)
 
-Add these repository secrets on **skipprd/skipprd-private** (Settings → Secrets and variables → Actions).
-Also add them to the **Manifold** environment if that environment overrides secret scope for publish/build jobs.
+Add these repository secrets on **sounding-works/manifold** (Settings → Secrets and variables → Actions).
+R2 buckets are ops Terraform in skipprd/cloud `infra/cloudflare/skippr-web/manifold-soundingworks.tf` (`manifold-web-*`). MUST NOT `mfd-web-*`. MUST NOT create buckets via the Cloudflare API.
 
 | Secret | Value | Notes |
 |--------|-------|-------|
@@ -13,8 +13,8 @@ Endpoint used by CI: `https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com`
 
 | Bucket | Role |
 |--------|------|
-| `mfd-web-install` | Public install + releases (`install.manifold.soundingworks.uk`) |
-| `mfd-web-rust-cache` | Private sccache (compile cache). Not GitHub Actions cache. |
+| `manifold-web-install` | Public install + releases (`install.manifold.soundingworks.uk`) |
+| `manifold-web-rust-cache` | Private sccache (compile cache). Not GitHub Actions cache. |
 
 Do not use `Swatinem/rust-cache` or `actions/cache`. Intra-run GitHub artifacts (host + plugin binaries, wheels, perf reports) expire in one day. Delete leftover Actions caches under repo Settings → Actions → Caches so they stop accruing GB-hours.
 

@@ -1,4 +1,4 @@
-name: mfd-regression cell
+name: manifold-regression cell
 description: "Run one ingest/copy or Iceberg∪WAL query scenario with local plugins and --log perf."
 inputs:
   scenario:

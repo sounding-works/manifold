@@ -12,17 +12,18 @@ use arrow::record_batch::RecordBatch;
 use datafusion::error::DataFusionError;
 use datafusion::physical_plan::{RecordBatchStream, SendableRecordBatchStream};
 use futures::Stream;
-use serde_json::json;
-use serial_test::serial;
-use sha2::{Digest, Sha256};
 use mfd::discover::OutputMetadata;
-use mfd::helpers::configuration::Config;
+use mfd::helpers::configuration::{Config, Pipeline};
+use mfd::helpers::plugin_config::{DataSinkEntry, PluginConfigEntry};
 use mfd::plugins::DataSink;
 use mfd::runtime_plugins::host::{ResolvedRuntimePlugin, RuntimeDataSinkPlugin};
 use mfd::runtime_plugins::manifest::RuntimePluginManifest;
 use mfd::runtime_plugins::protocol::{
     RuntimeBinding, RuntimePluginConfigEnvelope, RuntimeSinkConfig, RUNTIME_PROTOCOL_VERSION,
 };
+use serde_json::json;
+use serial_test::serial;
+use sha2::{Digest, Sha256};
 use tempfile::tempdir;
 
 fn helper_binary() -> PathBuf {
@@ -125,6 +126,39 @@ fn write_sink_manifest(
     manifest_path
 }
 
+fn bound_test_config(pipeline_name: &str) -> Config {
+    let mut config = Config::new();
+    let mut pipeline = Pipeline::default();
+    pipeline.data_source = Some("data_sources.in".into());
+    pipeline.data_sink = Some("data_sinks.out".into());
+    config.pipelines.insert(pipeline_name.to_string(), pipeline);
+    config.data_sources = Some(
+        [(
+            "in".into(),
+            PluginConfigEntry {
+                plugin_name: "File".into(),
+                config: json!({ "format": "csv" }),
+            },
+        )]
+        .into_iter()
+        .collect(),
+    );
+    config.data_sinks = Some(
+        [(
+            "out".into(),
+            DataSinkEntry {
+                config: PluginConfigEntry {
+                    plugin_name: "File".into(),
+                    config: json!({ "format": "parquet" }),
+                },
+            },
+        )]
+        .into_iter()
+        .collect(),
+    );
+    config.bind_pipeline(pipeline_name)
+}
+
 fn runtime_file_sink_config() -> RuntimeSinkConfig {
     RuntimeSinkConfig(RuntimePluginConfigEnvelope::new(
         "File",
@@ -224,12 +258,10 @@ fn pin_runtime_sink_env(key: &str, value: &str) {
                 .store(parsed, Ordering::SeqCst);
         }
         "RUNTIME_SINK_CONNECTION_POOL_SIZE" => {
-            mfd::metrics::counters::RUNTIME_SINK_PROCESS_CAP_PIN
-                .store(parsed, Ordering::SeqCst);
+            mfd::metrics::counters::RUNTIME_SINK_PROCESS_CAP_PIN.store(parsed, Ordering::SeqCst);
         }
         "RUNTIME_SINK_SESSION_BUDGET" => {
-            mfd::metrics::counters::RUNTIME_SINK_SESSION_BUDGET_PIN
-                .store(parsed, Ordering::SeqCst);
+            mfd::metrics::counters::RUNTIME_SINK_SESSION_BUDGET_PIN.store(parsed, Ordering::SeqCst);
         }
         _ => {}
     }
@@ -238,8 +270,7 @@ fn pin_runtime_sink_env(key: &str, value: &str) {
 fn unpin_runtime_sink_env(key: &str) {
     match key {
         "RUNTIME_SINK_SESSIONS_PER_CHILD" => {
-            mfd::metrics::counters::RUNTIME_SINK_SESSIONS_PER_CHILD_PIN
-                .store(0, Ordering::SeqCst);
+            mfd::metrics::counters::RUNTIME_SINK_SESSIONS_PER_CHILD_PIN.store(0, Ordering::SeqCst);
         }
         "RUNTIME_SINK_CONNECTION_POOL_SIZE" => {
             mfd::metrics::counters::RUNTIME_SINK_PROCESS_CAP_PIN.store(0, Ordering::SeqCst);
@@ -408,7 +439,7 @@ async fn multiplex_test_sink(
         Some(marker_path),
     );
     RuntimeDataSinkPlugin::new(
-        &Config::new(),
+        &bound_test_config(pipeline_name),
         ResolvedRuntimePlugin::load(&manifest_path).unwrap(),
         pipeline_name.to_string(),
         RuntimeBinding::Primary,
@@ -596,6 +627,50 @@ async fn prepare_already_applied_sends_zero_payload_bytes() {
     assert_eq!(state["run_count"], 0);
     assert_eq!(state["payload_bytes"], 0);
     assert_eq!(state["compaction_ids"][0], "receipt-1");
+}
+
+#[tokio::test]
+#[serial]
+async fn duplicate_prepare_request_id_retries_with_a_new_id() {
+    let temp = tempdir().unwrap();
+    let marker_path = temp.path().join("duplicate-once-state.json");
+    let manifest_path = write_sink_manifest(
+        temp.path(),
+        "duplicate-once-runtime-sink",
+        "File",
+        "duplicate_once",
+        "File",
+        Some(&helper_sha256()),
+        &helper_binary(),
+        Some(&marker_path),
+    );
+    let sink = RuntimeDataSinkPlugin::new(
+        &bound_test_config("runtime_host_duplicate_once"),
+        ResolvedRuntimePlugin::load(&manifest_path).unwrap(),
+        "runtime_host_duplicate_once".to_string(),
+        RuntimeBinding::Primary,
+        runtime_file_sink_config(),
+    )
+    .await
+    .unwrap();
+
+    sink.sync(
+        sample_stream(),
+        "duplicate-once-c=compaction-77".to_string(),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let state: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(marker_path).unwrap()).unwrap();
+    assert_eq!(state["duplicate_emitted"], true);
+    assert_eq!(state["run_count"], 1);
+    let request_ids = json_u64_array(&state, "request_ids");
+    assert_eq!(request_ids.len(), 2);
+    assert_ne!(request_ids[0], request_ids[1]);
+    assert_eq!(state["compaction_ids"][0], "compaction-77");
+    assert_eq!(state["compaction_ids"][1], "compaction-77");
 }
 
 #[tokio::test]
@@ -1192,6 +1267,39 @@ async fn unknown_response_request_id_is_a_protocol_error() {
 }
 
 #[tokio::test]
+#[serial]
+async fn stale_plugin_route_retries_with_a_new_request_id() {
+    let _pool_size = RuntimeEnvGuard::set("RUNTIME_SINK_CONNECTION_POOL_SIZE", "1");
+    let temp = tempdir().unwrap();
+    let marker_path = temp.path().join("multiplex-stale-request-id.json");
+    let sink = multiplex_test_sink(
+        temp.path(),
+        "multiplex_stale_request_id",
+        &marker_path,
+        "runtime_host_stale_request_id",
+    )
+    .await;
+
+    sink.sync(
+        sample_stream(),
+        "stale-request-c=compaction-77".to_string(),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let state: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(marker_path).unwrap()).unwrap();
+    let request_ids = json_u64_array(&state, "request_ids");
+    assert!(
+        request_ids.len() >= 2,
+        "stale mux route must be retried with a second PrepareSink: {state}"
+    );
+    assert_ne!(request_ids[0], request_ids[1]);
+    assert_eq!(state["run_count"], 1);
+}
+
+#[tokio::test]
 async fn prepare_rejection_leaves_payload_retryable() {
     let temp = tempdir().unwrap();
     let marker_path = temp.path().join("rejected-state.json");
@@ -1608,7 +1716,7 @@ async fn runtime_sink_refreshes_schema_state_on_demand() {
 
     let resolved = ResolvedRuntimePlugin::load(&manifest_path).unwrap();
     let sink = RuntimeDataSinkPlugin::new(
-        &Config::new(),
+        &bound_test_config("runtime_host_refresh"),
         resolved,
         "runtime_host_refresh".to_string(),
         RuntimeBinding::Primary,
@@ -1629,6 +1737,12 @@ async fn runtime_sink_refreshes_schema_state_on_demand() {
     assert_eq!(state["refresh_requested_once"], true);
     assert_eq!(state["run_count"], 2);
     assert!(state["schema_state"].is_object());
+    let request_ids = json_u64_array(&state, "request_ids");
+    assert!(
+        request_ids.len() >= 3,
+        "schema refresh plus two applies must each mint a request_id: {state}"
+    );
+    assert_ne!(request_ids[0], request_ids[1]);
 }
 
 #[tokio::test]

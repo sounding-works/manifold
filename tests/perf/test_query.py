@@ -235,15 +235,15 @@ class PerfDbCatalogTests(unittest.TestCase):
 
 class PerfDbSkillTests(unittest.TestCase):
     def test_skill_is_query_matrix_not_ingest_copy(self) -> None:
-        skill = REPO_ROOT / ".cursor" / "skills" / "mfd-regression" / "SKILL.md"
+        skill = REPO_ROOT / ".cursor" / "skills" / "manifold-regression" / "SKILL.md"
         self.assertTrue(skill.is_file(), skill)
         text = skill.read_text(encoding="utf-8")
-        self.assertIn("name: mfd-regression", text)
+        self.assertIn("name: manifold-regression", text)
         self.assertIn("disable-model-invocation: true", text)
         self.assertIn("Local smoke", text)
         self.assertIn("ubuntu-latest", text)
         self.assertNotIn("mfd-darwin-arm64", text)
-        self.assertIn("Do **not** run mfd-docs", text)
+        self.assertIn("Do **not** run manifold-docs", text)
         self.assertIn("mfd-regression.yml", text)
         self.assertIn("q-wal-count-iceberg", text)
         self.assertIn("q-union-count-duckdb", text)

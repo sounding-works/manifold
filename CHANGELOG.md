@@ -4,6 +4,16 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- The Iceberg warehouse plugin is **`ManifoldLake`** (was SkipprLake).
+
+### Fixed
+
+- Runtime sink retries mint a new multiplex `request_id` and recycle the child. A leftover plugin route is transport collision, not Iceberg `AlreadyApplied`; WAL identity stays `compaction_id`.
+- CI checks out `sounding-works/cloud` (private copy of skipprd/cloud). `mfd/cloud` does not exist.
+- CI compile cache and install CDN are Terraform-managed R2 buckets `manifold-web-rust-cache` and `manifold-web-install`. `mfd-web-*` is not a bucket prefix.
+
 ## [16.0.16] - 2026-12-01
 
 ### Fixed

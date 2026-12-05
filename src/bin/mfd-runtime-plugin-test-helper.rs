@@ -24,13 +24,14 @@ use mfd::buffer::compaction_transaction::SinkWriteSemantics;
 use mfd::plugins::cdc;
 use mfd::plugins::SinkWriteOutcome;
 use mfd::runtime_plugins::protocol::{
-    CatalogIntent, CatalogIntentIdentity, CatalogIntentKind, CommitReceipt, CommitReceiptAuthority,
-    GlueColumnIntent, GluePartitionCatalogIntentV1, HandshakeResponse, HostDataFrame, HostFrame,
-    PluginDataFrame, PluginFrame, PrepareAck, PrepareSinkResult, RuntimeCheckpointUpdate,
-    RuntimePluginKind, RuntimeRequestAck, RuntimeSchemaRefreshRequest,
-    RuntimeSchemaStateInstallRequest, RuntimeSessionHello, RuntimeSinkError,
-    RuntimeSinkInstallRequest, RuntimeSourceSinkWrite, SinkAck, SinkWriteStats, SourceEvent,
-    CATALOG_INTENT_VERSION, GLUE_PARTITION_CATALOG_INTENT_VERSION, RUNTIME_PROTOCOL_VERSION,
+    duplicate_runtime_sink_request_message, CatalogIntent, CatalogIntentIdentity,
+    CatalogIntentKind, CommitReceipt, CommitReceiptAuthority, GlueColumnIntent,
+    GluePartitionCatalogIntentV1, HandshakeResponse, HostDataFrame, HostFrame, PluginDataFrame,
+    PluginFrame, PrepareAck, PrepareSinkResult, RuntimeCheckpointUpdate, RuntimePluginKind,
+    RuntimeRequestAck, RuntimeSchemaRefreshRequest, RuntimeSchemaStateInstallRequest,
+    RuntimeSessionHello, RuntimeSinkError, RuntimeSinkInstallRequest, RuntimeSourceSinkWrite,
+    SinkAck, SinkWriteStats, SourceEvent, CATALOG_INTENT_VERSION,
+    GLUE_PARTITION_CATALOG_INTENT_VERSION, RUNTIME_PROTOCOL_VERSION,
     SKIPPR_RUNTIME_CONTROL_ADDR_ENV, SKIPPR_RUNTIME_DATA_ADDR_ENV,
     SKIPPR_RUNTIME_SESSION_TOKEN_ENV,
 };
@@ -189,6 +190,7 @@ struct MultiplexHelperState {
     data_request_ids: Vec<u64>,
     data_frame_request_ids: Vec<u64>,
     schema_install_active_counts: Vec<usize>,
+    stale_route_held: bool,
 }
 
 fn write_multiplex_state(
@@ -211,6 +213,7 @@ fn write_multiplex_state(
             "data_request_ids": state.data_request_ids,
             "data_frame_request_ids": state.data_frame_request_ids,
             "schema_install_active_counts": state.schema_install_active_counts,
+            "stale_route_held": state.stale_route_held,
         }))
         .map_err(io::Error::other)?,
     )
@@ -241,7 +244,9 @@ async fn run_multiplex_sink_loop(
     let writer = Arc::new(Mutex::new(control_writer));
     let marker_path = cli.marker_path.clone();
     let scenario = cli.scenario.clone();
-    let state = Arc::new(Mutex::new(MultiplexHelperState::default()));
+    let state = Arc::new(Mutex::new(load_multiplex_helper_state(
+        marker_path.as_ref(),
+    )));
     let routes = Arc::new(std::sync::Mutex::new(HashMap::<
         u64,
         mpsc::Sender<HostDataFrame>,
@@ -341,6 +346,37 @@ async fn run_multiplex_sink_loop(
             }
             HostFrame::PrepareSink(prepare) => {
                 let request_id = prepare.request_id;
+                if scenario == "multiplex_stale_request_id" {
+                    let occupy_current = {
+                        let mut state = state.lock().await;
+                        if !state.stale_route_held {
+                            state.stale_route_held = true;
+                            state.request_ids.push(request_id);
+                            write_multiplex_state(marker_path.as_ref(), &state)?;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    let mut route_guard = routes.lock().expect("multiplex helper routes poisoned");
+                    if occupy_current || route_guard.contains_key(&request_id) {
+                        if occupy_current {
+                            let (tx, _rx) = mpsc::channel(8);
+                            route_guard.insert(request_id, tx);
+                        }
+                        drop(route_guard);
+                        let mut guard = writer.lock().await;
+                        write_frame(
+                            &mut *guard,
+                            &PluginFrame::SinkError(RuntimeSinkError {
+                                request_id,
+                                message: duplicate_runtime_sink_request_message(request_id),
+                            }),
+                        )
+                        .await?;
+                        continue;
+                    }
+                }
                 if scenario == "multiplex_bad_request_id" {
                     let mut guard = writer.lock().await;
                     write_frame(
@@ -540,7 +576,7 @@ async fn run_sink_loop(
     control_writer: &mut OwnedWriteHalf,
     data_reader: &mut OwnedReadHalf,
 ) -> io::Result<()> {
-    let mut state = SinkHelperState::default();
+    let mut state = load_sink_helper_state(cli);
     loop {
         let Some(frame) = read_frame_or_eof::<_, HostFrame>(control_reader).await? else {
             return Ok(());
@@ -605,6 +641,19 @@ async fn run_sink_loop(
                 }
                 state.request_ids.push(request.request_id);
                 state.compaction_ids.push(request.compaction_id.clone());
+                if cli.scenario == "duplicate_once" && !state.duplicate_emitted {
+                    state.duplicate_emitted = true;
+                    write_sink_state_snapshot(cli, &state)?;
+                    write_frame(
+                        control_writer,
+                        &PluginFrame::SinkError(RuntimeSinkError {
+                            request_id: request.request_id,
+                            message: duplicate_runtime_sink_request_message(request.request_id),
+                        }),
+                    )
+                    .await?;
+                    continue;
+                }
                 if cli.scenario == "refresh_once" && !state.refresh_requested_once {
                     state.refresh_requested_once = true;
                     write_sink_state_snapshot(cli, &state)?;
@@ -766,6 +815,7 @@ struct SinkHelperState {
     install_request: Option<RuntimeSinkInstallRequest>,
     schema_state: Option<RuntimeSchemaStateInstallRequest>,
     refresh_requested_once: bool,
+    duplicate_emitted: bool,
     run_count: usize,
     request_ids: Vec<u64>,
     compaction_ids: Vec<String>,
@@ -1022,6 +1072,75 @@ async fn write_sink_request_to_output(
     Ok(())
 }
 
+fn load_sink_helper_state(cli: &TestHelperCli) -> SinkHelperState {
+    let mut state = SinkHelperState::default();
+    let Some(marker_path) = cli.marker_path.as_ref() else {
+        return state;
+    };
+    let Ok(bytes) = std::fs::read(marker_path) else {
+        return state;
+    };
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return state;
+    };
+    state.duplicate_emitted = value
+        .get("duplicate_emitted")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    state.refresh_requested_once = value
+        .get("refresh_requested_once")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    state.run_count = value
+        .get("run_count")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0) as usize;
+    if let Some(ids) = value
+        .get("request_ids")
+        .and_then(serde_json::Value::as_array)
+    {
+        state.request_ids = ids.iter().filter_map(serde_json::Value::as_u64).collect();
+    }
+    if let Some(ids) = value
+        .get("compaction_ids")
+        .and_then(serde_json::Value::as_array)
+    {
+        state.compaction_ids = ids
+            .iter()
+            .filter_map(|id| id.as_str().map(ToOwned::to_owned))
+            .collect();
+    }
+    state
+}
+
+fn load_multiplex_helper_state(marker_path: Option<&PathBuf>) -> MultiplexHelperState {
+    let mut state = MultiplexHelperState::default();
+    let Some(marker_path) = marker_path else {
+        return state;
+    };
+    let Ok(bytes) = std::fs::read(marker_path) else {
+        return state;
+    };
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return state;
+    };
+    state.stale_route_held = value
+        .get("stale_route_held")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    state.run_count = value
+        .get("run_count")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0) as usize;
+    if let Some(ids) = value
+        .get("request_ids")
+        .and_then(serde_json::Value::as_array)
+    {
+        state.request_ids = ids.iter().filter_map(serde_json::Value::as_u64).collect();
+    }
+    state
+}
+
 fn write_sink_state_snapshot(cli: &TestHelperCli, state: &SinkHelperState) -> io::Result<()> {
     if matches!(
         cli.scenario.as_str(),
@@ -1044,6 +1163,7 @@ fn write_sink_state_snapshot(cli: &TestHelperCli, state: &SinkHelperState) -> io
             "install_request": state.install_request,
             "schema_state": state.schema_state.as_ref().map(|request| &request.schema_state),
             "refresh_requested_once": state.refresh_requested_once,
+            "duplicate_emitted": state.duplicate_emitted,
             "run_count": state.run_count,
             "request_ids": state.request_ids,
             "compaction_ids": state.compaction_ids,

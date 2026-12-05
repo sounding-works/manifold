@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Plan mfd-release SHA batteries: skip re-dispatch only when headSha succeeded and required jobs succeeded."""
+"""Plan manifold-release SHA batteries: skip re-dispatch only when headSha succeeded and required jobs succeeded."""
 
 from __future__ import annotations
 
@@ -81,10 +81,10 @@ BATTERIES: tuple[Battery, ...] = (
             "File to Duckdb (linux x86)",
         ),
     ),
-    Battery("mfd-fuzz.yml", "mfd-fuzz"),
+    Battery("mfd-fuzz.yml", "manifold-fuzz"),
     Battery(
         "mfd-regression.yml",
-        "mfd-regression",
+        "manifold-regression",
         gate_jobs=perf_gate_jobs(
             ROOT / ".github" / "workflows" / "mfd-regression.yml",
             "workflow contracts",
@@ -187,7 +187,7 @@ def _gh_json(args: list[str]) -> object:
     return json.loads(proc.stdout)
 
 
-def ensure_sha(sha: str, *, repo: str = "mfd/mfd") -> int:
+def ensure_sha(sha: str, *, repo: str = "sounding-works/manifold") -> int:
     require_sha_is_head(sha)
     failed = 0
     for battery in BATTERIES:

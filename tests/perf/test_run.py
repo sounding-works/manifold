@@ -832,7 +832,7 @@ class StreamTransformPerfTests(unittest.TestCase):
         self.assertEqual(compose.get("transform_sql"), "compose")
 
     def test_skill_smoke_includes_stream_transform_cells(self) -> None:
-        skill = (REPO_ROOT / ".cursor" / "skills" / "mfd-regression" / "SKILL.md").read_text(
+        skill = (REPO_ROOT / ".cursor" / "skills" / "manifold-regression" / "SKILL.md").read_text(
             encoding="utf-8"
         )
         self.assertIn("ingest-sql-compose-duckdb", skill)
@@ -877,15 +877,15 @@ PERF_EVENT {"phase":"sync","elapsed_ms":40,"rows":10,"bytes":100}
 
 class PerfSkillTests(unittest.TestCase):
     def test_skill_mentions_smoke_first_custom_runner_and_no_docs(self) -> None:
-        skill = REPO_ROOT / ".cursor" / "skills" / "mfd-regression" / "SKILL.md"
+        skill = REPO_ROOT / ".cursor" / "skills" / "manifold-regression" / "SKILL.md"
         self.assertTrue(skill.is_file(), skill)
         text = skill.read_text(encoding="utf-8")
-        self.assertIn("name: mfd-regression", text)
+        self.assertIn("name: manifold-regression", text)
         self.assertIn("disable-model-invocation: true", text)
         self.assertIn("Local smoke", text)
         self.assertIn("ubuntu-latest", text)
         self.assertNotIn("mfd-darwin-arm64", text)
-        self.assertIn("Do **not** run mfd-docs", text)
+        self.assertIn("Do **not** run manifold-docs", text)
         self.assertIn("aws s3 sync --delete", text)
         self.assertIn("--log perf", text)
         self.assertIn("tests/perf/download.py", text)

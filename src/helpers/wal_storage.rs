@@ -466,9 +466,9 @@ mod tests {
             "SHOW PIPELINE docs must not claim a live offsets dump"
         );
         assert!(
-            !include_str!("../../.cursor/skills/mfd-regression/SKILL.md")
+            !include_str!("../../.cursor/skills/manifold-regression/SKILL.md")
                 .contains("DynamoDB Local Manifold Store"),
-            "mfd-regression skill must not use DynamoDB as Manifold Store"
+            "manifold-regression skill must not use DynamoDB as Manifold Store"
         );
         assert!(
             !include_str!("../../src/helpers/configuration.rs").contains("in Sled"),

@@ -5,17 +5,19 @@
 [![Docs](https://img.shields.io/badge/docs-manifold.soundingworks.uk-blue)](https://manifold.soundingworks.uk)
 [![License](https://img.shields.io/badge/license-PolyForm%20Shield%201.0.0-lightgrey)](./LICENSE)
 
-Manifold (`mfd` CLI and `import mfd` Python SDK) is an open **Streamhouse** engine in a single Rust binary. It captures continuously from OLTP databases (CDC), event streams, files, and SaaS APIs; lands atomic, ACID **Apache Iceberg** tables on Parquet in your own object store; and serves a real-time, strongly consistent SQL view over committed Iceberg snapshots and live in-stream rows.
+Skippr is now **Manifold**.
 
-Because storage is standard Apache Iceberg and Parquet in a bucket you control (`s3://`, Cloudflare R2, or `file:///`), **your data is never trapped**. Query live operational state in Manifold, or query committed history from Athena, Snowflake, DuckDB, Databricks, Spark, Trino, PyIceberg, and notebooks on the exact same files—with no second ETL copy and zero vendor lock-in.
+Manifold is real-time streaming and analytics: terabyte-scale CDC, stream SQL, realtime query, and Iceberg ingestion in **one Rust binary**. Built for data teams replacing Fivetran bills and JVM streaming clusters. It runs inside your network, stays seconds from the source, and scales to zero.
 
-| **Any Source** | | **Stream Engine** | | **Open Data** |
+Install `mfd` (CLI) or `pip install mfd` (Python). Describe the pipeline once in `mfd.yml`. The same engine captures from OLTP databases (CDC), event streams, files, and SaaS APIs; lands atomic Apache Iceberg tables on Parquet in a bucket you control; and runs a strongly consistent `SELECT` over committed Iceberg snapshots unioned with live WAL rows. `STREAM` tails that same SQL. There is no monthly-active-row bill.
+
+Storage is standard Iceberg and Parquet on `s3://`, Cloudflare R2, GCS, Azure, or `file:///`. Query live in Manifold, or read the same files from Athena, Snowflake, DuckDB, Databricks, Spark, Trino, PyIceberg, and notebooks. No second ETL copy. You are not stuck on AWS, Azure, Snowflake, or Cloudflare.
+
+| **Any source** | | **One binary** | | **Open Iceberg** |
 |:---|:---:|:---:|:---:|:---|
-| OLTP databases (CDC)<br>Event streams<br>Files<br>SaaS APIs | → | 🔍 Real-time, strongly consistent SQL and Transforms. ACID Iceberg snapshots + live stream<br>| → | Manifold SQL — live<br>Athena<br>Snowflake<br>DuckDB<br>Databricks / Spark<br>Trino<br>PyIceberg / notebooks |
+| OLTP (CDC)<br>Event streams<br>Files<br>SaaS APIs | → | In-stream schema, YAML/SQL/Python transforms, crash-safe WAL, Iceberg ∪ WAL SQL | → | Manifold live SQL<br>Athena, Snowflake, DuckDB<br>Databricks / Spark / Trino<br>PyIceberg / notebooks |
 
-*One copy. No second ETL. Zero vendor lock-in.*
-
-**[Documentation](https://manifold.soundingworks.uk)** · **[Install](https://manifold.soundingworks.uk/getting-started/install)** · **[Connectors](https://manifold.soundingworks.uk/connectors/)** · **[CLI Reference](https://manifold.soundingworks.uk/cli/overview)** · **[Python API](https://manifold.soundingworks.uk/python)** · **[Streamhouse Architecture](https://manifold.soundingworks.uk/concepts/datalake)**
+**[manifold.soundingworks.uk](https://manifold.soundingworks.uk)** · **[Install](https://manifold.soundingworks.uk/getting-started/install)** · **[MCP](https://manifold.soundingworks.uk/mcp/)** · **[Connectors](https://manifold.soundingworks.uk/connectors/)** · **[CLI](https://manifold.soundingworks.uk/cli/overview)** · **[Python](https://manifold.soundingworks.uk/python)** · **[Streamhouse](https://manifold.soundingworks.uk/concepts/datalake)**
 
 ---
 
@@ -35,12 +37,17 @@ Because storage is standard Apache Iceberg and Parquet in a bucket you control (
                                                (Committed Iceberg ∪ Live In-Flight WAL)
 ```
 
-- **Zero vendor lock-in:** Pipelines land as standard Apache Iceberg tables (`ManifoldLake`, `AthenaIceberg`, `Duckdb`) in your bucket, or load directly into `Snowflake`, `Bigquery`, `Postgres`, `Redshift`, `Databricks`, `Synapse`, `Clickhouse`, and `Motherduck`.
-- **Dual query path:** `mfd query` and `Session.query()` execute SQL across committed Iceberg tables unioned with uncommitted batches still in the Write-Ahead Log (WAL). External engines read ACID-committed snapshots directly or through `mfd serve` (Iceberg REST Catalog + Arrow Flight SQL).
-- **Crash-safe WAL & exactly-once delivery:** Every batch is committed to the WAL (local disk or S3) before source offsets advance. After a crash—even `kill -9`—the next run recovers uncommitted batches from the WAL without losing or duplicating committed rows.
-- **In-stream schema evolution & online DDL:** `mfd discover` infers nested structs, arrays, and scalar types. During `mfd sync`, new fields are added automatically and incompatible type changes route into non-breaking sibling columns (`<field>_<type>`). `ALTER TABLE` and `mfd migrate` rename, merge, widen, or drop columns in-stream without stopping the pipeline.
-- **Contract-enforced landing:** Sources declare their write policy (`append`, `merge_by_key`, `replace_partition`, or `replace_table`). If a destination cannot honor the source's contract (such as a mutable GA4 lookback window pointed at an append-only sink), Manifold fails closed at startup.
-- **One engine, three interfaces:** Configure and run pipelines via `mfd.yml`, the `mfd` CLI, or the typed Python SDK (`import mfd`). All three run the same Rust engine and merge into the same configuration file.
+- **Your VPC, on-prem, or air-gapped.** Data and credentials stay on compute you control. No SaaS extractor in the middle.
+- **Zero vendor lock-in.** Iceberg on Parquet in *your* bucket (`ManifoldLake`, `AthenaIceberg`, `Duckdb`), or load `Snowflake`, `Bigquery`, `Postgres`, `Redshift`, `Databricks`, `Synapse`, `Clickhouse`, and `Motherduck`. Same files, any engine.
+- **No monthly-active-row billing.** Move 100+ TB a month and run multi-billion-row backfills without a MAR invoice or a per-core license.
+- **One binary, scale to zero.** Replace Debezium, Kafka Connect, and Flink JVM clusters with `mfd`. WAL on disk or S3 decouples capture from load so compute can stop and resume on the next sync.
+- **Live SQL.** `mfd query` / `Session.query()` read committed Iceberg unioned with the live WAL in one `SELECT`. Filter, aggregate, `STREAM`, and checkpoint materialised views in the same engine. `mfd serve` exposes Iceberg REST and Arrow Flight SQL for Spark, Trino, DuckDB, and dbt.
+- **In-stream schema and DDL.** `mfd discover` infers nested structs and arrays. During `mfd sync`, new fields land automatically; type clashes write sibling columns (`<field>_<type>`) instead of failing the pipeline. `ALTER TABLE` / `mfd migrate` rename, merge, widen, or drop columns without stopping ingest.
+- **Crash-safe WAL.** Each batch is on the WAL before source offsets advance. After `kill -9`, the next `mfd sync` resumes. Exactly-once landing depends on the destination (see [exactly-once](https://manifold.soundingworks.uk/concepts/exactly-once)).
+- **Contract-enforced landing.** Sources declare `append`, `merge_by_key`, `replace_partition`, or `replace_table`. If the sink cannot honour that, Manifold fails closed at startup.
+- **YAML, CLI, and Python are the same engine.** `mfd.yml`, `mfd connect`, and `import mfd` merge into one config file.
+
+**vs Fivetran:** no MAR bill, data stays in your VPC, stream processing and live SQL are in the same binary. **vs Debezium / Kafka Connect / Flink:** one Rust process, not a JVM cluster. **vs DuckDB:** DuckDB is excellent for a local `SELECT` on committed Iceberg; Manifold owns continuous ingest, schema evolution, and the live WAL path. **vs a cloud-locked lake:** you are not tied to AWS, Azure, Snowflake, or Cloudflare.
 
 ---
 
@@ -68,7 +75,21 @@ mfd --version
 python -c "import mfd; print(mfd.Session)"
 ```
 
-> **On-demand connectors:** Connectors are downloaded on first use from `install.manifold.soundingworks.uk` into `~/.mfd/runtime_plugins` (override with `SKIPPR_RUNTIME_PLUGIN_DIR`). Pin a specific connector version in `mfd.yml` with `version: x.y.z` if required.
+> **On-demand connectors:** Connectors download on first use from `install.manifold.soundingworks.uk` into `~/.mfd/runtime_plugins` (override with `SKIPPR_RUNTIME_PLUGIN_DIR`). Pin a crate with `version: x.y.z` in `mfd.yml` if you need to.
+
+If a code agent is writing the pipeline, point it at [Manifold MCP](https://manifold.soundingworks.uk/mcp/) (`https://mcp.manifold.soundingworks.uk/mcp`). It returns real `mfd connect` argv, connector flags, and recovery steps. It does not run `mfd` for you.
+
+```json
+{
+  "mcpServers": {
+    "mfd": {
+      "url": "https://mcp.manifold.soundingworks.uk/mcp"
+    }
+  }
+}
+```
+
+Manifold works out of the box with no account and no trial clock. Optional [Enterprise Jumpstart](https://manifold.soundingworks.uk/data-insights) from Manifold Data Ltd is founder-led deploy-and-handover if you want commercial backing. ELT into a warehouse is one path, not the whole product.
 
 ---
 

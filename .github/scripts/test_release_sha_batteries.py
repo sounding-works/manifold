@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import importlib.util
+import subprocess
 import unittest
 from pathlib import Path
 
@@ -176,6 +177,7 @@ class ReleaseShaBatteriesTests(unittest.TestCase):
             self.assertNotIn("continue-on-error", text)
             header = text.split("\njobs:", 1)[0]
             self.assertIn("workflow_dispatch:", header)
+            self.assertIn("pull_request:", header)
 
     def test_tpc_sf10_not_sf1_and_three_engines(self) -> None:
         text = (ROOT / ".github" / "workflows" / "mfd-tpc.yml").read_text(encoding="utf-8")
@@ -241,9 +243,9 @@ class ReleaseShaBatteriesTests(unittest.TestCase):
                 (ROOT / "fuzz" / "fuzz_targets" / f"{target}.rs").is_file(),
                 target,
             )
-        self.assertTrue((ROOT / ".cursor" / "skills" / "mfd-fuzz" / "SKILL.md").is_file())
-        self.assertTrue((ROOT / ".cursor" / "skills" / "mfd-tpc" / "SKILL.md").is_file())
-        release = (ROOT / ".cursor" / "skills" / "mfd-release" / "SKILL.md").read_text(
+        self.assertTrue((ROOT / ".cursor" / "skills" / "manifold-fuzz" / "SKILL.md").is_file())
+        self.assertTrue((ROOT / ".cursor" / "skills" / "manifold-tpc" / "SKILL.md").is_file())
+        release = (ROOT / ".cursor" / "skills" / "manifold-release" / "SKILL.md").read_text(
             encoding="utf-8"
         )
         self.assertIn("release_sha_batteries.py", release)
@@ -290,14 +292,21 @@ class ReleaseShaBatteriesTests(unittest.TestCase):
         self.assertIn("dispatch_ref()", src)
         self.assertNotIn('"--ref",\n                    sha', src)
         self.assertIn("--points-at", src)
-        ref = mod.dispatch_ref()
-        self.assertTrue(ref)
-        self.assertNotEqual(ref, "HEAD")
-        self.assertNotRegex(ref, r"^[0-9a-f]{40}$")
-        fuzz = (ROOT / ".cursor" / "skills" / "mfd-fuzz" / "SKILL.md").read_text(
+        branch = subprocess.check_output(
+            ["git", "rev-parse", "--abbrev-ref", "HEAD"], text=True
+        ).strip()
+        if branch and branch != "HEAD":
+            ref = mod.dispatch_ref()
+            self.assertEqual(ref, branch)
+            self.assertNotRegex(ref, r"^[0-9a-f]{40}$")
+        else:
+            with self.assertRaises(SystemExit) as raised:
+                mod.dispatch_ref()
+            self.assertIn("branch or tag", str(raised.exception))
+        fuzz = (ROOT / ".cursor" / "skills" / "manifold-fuzz" / "SKILL.md").read_text(
             encoding="utf-8"
         )
-        tpc = (ROOT / ".cursor" / "skills" / "mfd-tpc" / "SKILL.md").read_text(
+        tpc = (ROOT / ".cursor" / "skills" / "manifold-tpc" / "SKILL.md").read_text(
             encoding="utf-8"
         )
         self.assertNotIn('gh workflow run mfd-fuzz.yml --ref "$(git rev-parse HEAD)"', fuzz)
