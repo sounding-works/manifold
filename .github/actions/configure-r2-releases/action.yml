@@ -1,6 +1,6 @@
 name: Configure R2 releases credentials
 description: >
-  Point the AWS CLI at Cloudflare R2 (mfd-web-install) for public install/release uploads.
+  Point the AWS CLI at Cloudflare R2 (manifold-web-install) for public install/release uploads.
   Does not use AWS S3. Requires R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY secrets.
 
 inputs:
@@ -42,4 +42,4 @@ runs:
           echo "AWS_CONFIG_FILE=/dev/null"
           echo "AWS_SHARED_CREDENTIALS_FILE=/dev/null"
         } >> "$GITHUB_ENV"
-        echo "Configured AWS CLI → R2 endpoint ${endpoint} (bucket ${RELEASES_BUCKET:-mfd-web-install})"
+        echo "Configured AWS CLI → R2 endpoint ${endpoint} (bucket ${RELEASES_BUCKET:-manifold-web-install})"

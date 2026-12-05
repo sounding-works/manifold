@@ -378,7 +378,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
-      RELEASES_BUCKET: mfd-web-install
+      RELEASES_BUCKET: manifold-web-install
       RUNTIME_PLUGIN_RELEASE_SUBDIR: runtime-plugins
     steps:
       - uses: actions/checkout@v4
@@ -897,7 +897,7 @@ jobs:
     permissions:
       contents: write
     env:
-      RELEASES_BUCKET: mfd-web-install
+      RELEASES_BUCKET: manifold-web-install
       MFD_RELEASE_SUBDIR: mfd
       MFD_LATEST_POINTER: latest-mfd.txt
     steps:

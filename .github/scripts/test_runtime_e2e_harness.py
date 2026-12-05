@@ -709,7 +709,7 @@ data_sinks:
     def test_published_release_manifest_index_url_uses_host_semver(self) -> None:
         self.assertEqual(
             runtime_e2e_harness.published_release_manifest_index_url(
-                "mfd-web-install",
+                "manifold-web-install",
                 "runtime-plugins",
                 "18.3.5",
             ),
@@ -717,7 +717,7 @@ data_sinks:
         )
         with self.assertRaises(runtime_e2e_harness.HarnessError):
             runtime_e2e_harness.published_release_manifest_index_url(
-                "mfd-web-install",
+                "manifold-web-install",
                 "runtime-plugins",
                 "latest",
             )
@@ -725,7 +725,7 @@ data_sinks:
     def test_public_release_base_url_prefers_install_site(self) -> None:
         self.assertEqual(
             runtime_e2e_harness.public_release_base_url(
-                "mfd-web-install-site-prod",
+                "manifold-web-install",
                 "runtime-plugins",
             ),
             "https://install.manifold.soundingworks.uk/releases/runtime-plugins",

@@ -54,7 +54,7 @@ Validate published runtime plugin releases directly:
 python3 .github/scripts/runtime_e2e_harness.py runtime-plugins \
   --mode smoke \
   --architecture-name linux_x86 \
-  --releases-bucket mfd-web-install-site-prod
+  --releases-bucket manifold-web-install
 ```
 
 ## Smoke vs full

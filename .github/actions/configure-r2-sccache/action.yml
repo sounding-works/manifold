@@ -1,6 +1,6 @@
 name: Configure R2 sccache credentials
 description: >
-  Point sccache (and AWS CLI cache helpers) at Cloudflare R2 bucket mfd-web-rust-cache.
+  Point sccache (and AWS CLI cache helpers) at Cloudflare R2 bucket manifold-web-rust-cache.
 
 inputs:
   account_id:
@@ -42,9 +42,9 @@ runs:
           echo "AWS_ENDPOINT_URL=${endpoint}"
           echo "AWS_CONFIG_FILE=/dev/null"
           echo "AWS_SHARED_CREDENTIALS_FILE=/dev/null"
-          echo "RUST_BUILD_CACHE_BUCKET=mfd-web-rust-cache"
+          echo "RUST_BUILD_CACHE_BUCKET=manifold-web-rust-cache"
           echo "RUST_BUILD_CACHE_REGION=auto"
-          echo "SCCACHE_BUCKET=mfd-web-rust-cache"
+          echo "SCCACHE_BUCKET=manifold-web-rust-cache"
           echo "SCCACHE_REGION=auto"
           echo "SCCACHE_ENDPOINT=${endpoint}"
           echo "SCCACHE_S3_USE_SSL=true"
@@ -56,7 +56,7 @@ runs:
         fi
         echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
         echo "SCCACHE_IDLE_TIMEOUT=0" >> "$GITHUB_ENV"
-        echo "Configured sccache → R2 ${endpoint} (bucket mfd-web-rust-cache)"
+        echo "Configured sccache → R2 ${endpoint} (bucket manifold-web-rust-cache)"
     - name: Install sccache
       uses: mozilla-actions/sccache-action@v0.0.9
       with:

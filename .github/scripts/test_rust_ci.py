@@ -813,7 +813,7 @@ class GithubActionsStorageTests(unittest.TestCase):
         sccache = (
             ROOT / ".github" / "actions" / "configure-r2-sccache" / "action.yml"
         ).read_text(encoding="utf-8")
-        self.assertIn("mfd-web-rust-cache", sccache)
+        self.assertIn("manifold-web-rust-cache", sccache)
         self.assertIn("mozilla-actions/sccache-action", sccache)
         self.assertIn("RUSTC_WRAPPER=sccache", sccache)
         self.assertNotIn(
@@ -824,7 +824,7 @@ class GithubActionsStorageTests(unittest.TestCase):
         self.assertIn("unset AWS_SESSION_TOKEN", sccache)
         self.assertIn("sccache --start-server", sccache)
         secrets = (ROOT / ".github" / "R2_RELEASE_SECRETS.md").read_text(encoding="utf-8")
-        self.assertIn("mfd-web-rust-cache", secrets)
+        self.assertIn("manifold-web-rust-cache", secrets)
         self.assertIn("GitHub Actions cache", secrets)
 
     def test_github_artifacts_expire_in_one_day(self) -> None:
