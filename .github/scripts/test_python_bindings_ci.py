@@ -238,7 +238,7 @@ class PythonBindingsCiTests(unittest.TestCase):
         self.assertIn("SKIPPR_WHEEL_DIST", publish)
         self.assertNotIn("github.ref != 'refs/tags/v0.0.0'", publish)
         self.assertNotRegex(publish, r"startsWith\(github\.ref, 'refs/tags/v'\)")
-        self.assertIn("mfd/cloud", text)
+        self.assertIn("skipprd/cloud", text)
         self.assertIn("path: cloud", text)
         self.assertIn("path: mfd", text)
         self.assertIn("SKIPPR_CLOUD_CHECKOUT_TOKEN", text)

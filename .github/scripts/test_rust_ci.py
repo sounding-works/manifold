@@ -567,7 +567,7 @@ class RustCiTests(unittest.TestCase):
         self.assertIn("workspace-root: mfd", workflow)
         self.assertIn("path: mfd", workflow)
         self.assertIn("path: cloud", workflow)
-        self.assertIn("mfd/cloud", workflow)
+        self.assertIn("skipprd/cloud", workflow)
 
     def test_release_docs_describe_github_hosted_rust_ci(self) -> None:
         text = RELEASE_DOCS.read_text(encoding="utf-8")
