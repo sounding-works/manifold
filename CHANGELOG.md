@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- Runtime sink retries mint a new multiplex `request_id` and recycle the child. A leftover plugin route is transport collision, not Iceberg `AlreadyApplied`; WAL identity stays `compaction_id`.
+
 ## [16.0.16] - 2026-12-01
 
 ### Fixed

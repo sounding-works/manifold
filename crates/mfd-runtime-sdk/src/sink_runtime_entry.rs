@@ -24,12 +24,13 @@ use tokio::sync::mpsc;
 #[cfg(test)]
 use crate::protocol::FinishSink;
 use crate::protocol::{
-    CommitReceipt, CommitReceiptAuthority, HandshakeResponse, HostDataFrame, HostFrame,
-    PluginFrame, PrepareAck, PrepareSink, PrepareSinkResult, RuntimeBinding, RuntimePluginKind,
-    RuntimeRequestAck, RuntimeSchemaRefreshRequest, RuntimeSchemaState,
-    RuntimeSchemaStateInstallRequest, RuntimeSessionHello, RuntimeSinkCapabilityDescriptor,
-    RuntimeSinkError, RuntimeSinkInstallRequest, RuntimeSinkPayloadMode, SchemaDelta, SinkAck,
-    SinkChunk, SinkRunRequest, RUNTIME_PROTOCOL_VERSION, SKIPPR_RUNTIME_CONTROL_ADDR_ENV,
+    duplicate_runtime_sink_request_message, CommitReceipt, CommitReceiptAuthority,
+    HandshakeResponse, HostDataFrame, HostFrame, PluginFrame, PrepareAck, PrepareSink,
+    PrepareSinkResult, RuntimeBinding, RuntimePluginKind, RuntimeRequestAck,
+    RuntimeSchemaRefreshRequest, RuntimeSchemaState, RuntimeSchemaStateInstallRequest,
+    RuntimeSessionHello, RuntimeSinkCapabilityDescriptor, RuntimeSinkError,
+    RuntimeSinkInstallRequest, RuntimeSinkPayloadMode, SchemaDelta, SinkAck, SinkChunk,
+    SinkRunRequest, RUNTIME_PROTOCOL_VERSION, SKIPPR_RUNTIME_CONTROL_ADDR_ENV,
     SKIPPR_RUNTIME_DATA_ADDR_ENV, SKIPPR_RUNTIME_SESSION_TOKEN_ENV,
 };
 use crate::sink_idempotency::ObjectWriteManifest;
@@ -199,7 +200,7 @@ impl SinkDataRouter {
         if routes.contains_key(&request_id) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("duplicate runtime sink request id {request_id}"),
+                duplicate_runtime_sink_request_message(request_id),
             ));
         }
         routes.insert(request_id, tx);
@@ -1736,6 +1737,7 @@ fn write_local_idempotency_manifest(manifest: &ObjectWriteManifest) -> io::Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::is_duplicate_runtime_sink_request_message;
     use crate::wire::write_frame;
     use arrow::array::Int64Array;
     use arrow::datatypes::{DataType, Field, Schema};
@@ -1745,6 +1747,16 @@ mod tests {
         DeterministicObjectOverwrite, GroupedBatchReader, HasSinkSpec, SinkSpec,
     };
     use std::sync::{Mutex as StdMutex, OnceLock};
+
+    #[test]
+    fn duplicate_register_is_mux_collision_not_already_applied() {
+        let router = SinkDataRouter::default();
+        let _rx = router.register(77).unwrap();
+        let err = router.register(77).unwrap_err();
+        assert!(is_duplicate_runtime_sink_request_message(&err.to_string()));
+        router.unregister(77);
+        assert!(router.register(77).is_ok());
+    }
 
     struct TestSink;
     struct TestSinkSpec;

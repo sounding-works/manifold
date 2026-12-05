@@ -37,6 +37,7 @@ use crate::runtime_plugins::artifact::resolve_plugin_executable;
 use crate::runtime_plugins::manifest::RuntimePluginManifest;
 use crate::runtime_plugins::offset_service::OffsetServiceEndpoint;
 use crate::runtime_plugins::protocol::{
+    duplicate_runtime_sink_request_message, is_duplicate_runtime_sink_request_message,
     CommitReceipt, FinishSink, HandshakeRequest, HostDataFrame, HostFrame, PluginDataFrame,
     PluginFrame, PrepareAck, PrepareSink, PrepareSinkResult, RuntimeBinding,
     RuntimeExecutionContext, RuntimeExecutionMode, RuntimeIngestAck, RuntimeOutputLayout,
@@ -233,6 +234,17 @@ fn runtime_compaction_id(filename: &str) -> String {
         .rsplit_once("-c=")
         .map(|(_, suffix)| suffix.to_string())
         .unwrap_or_else(|| filename.to_string())
+}
+
+fn prepare_sink_attempt(request: &SinkRunRequest) -> PrepareSink {
+    let request_id = next_runtime_request_id();
+    let mut request = request.clone();
+    request.request_id = request_id;
+    PrepareSink {
+        request_id,
+        envelope: sink_apply_envelope(&request),
+        request,
+    }
 }
 
 fn sink_apply_envelope(request: &SinkRunRequest) -> SinkApplyEnvelopeV2 {
@@ -2015,8 +2027,8 @@ impl RuntimeSinkMultiplexConnection {
         }
         if pending.contains_key(&request_id) {
             return Err(io::Error::new(
-                ErrorKind::InvalidInput,
-                format!("duplicate runtime sink request id {request_id}"),
+                ErrorKind::InvalidData,
+                duplicate_runtime_sink_request_message(request_id),
             ));
         }
         pending.insert(request_id, sender);
@@ -2979,6 +2991,23 @@ impl RuntimeDataSinkPlugin {
         self.restart_worker_inner(worker).await
     }
 
+    async fn recycle_worker(
+        &self,
+        worker: &Arc<RuntimeSinkWorker>,
+    ) -> io::Result<Arc<RuntimeSinkMultiplexConnection>> {
+        let _apply_guard = Arc::clone(&self.pool.schema_apply_fence)
+            .write_owned()
+            .await;
+        let current = worker.connection().await;
+        if current.is_alive() {
+            current.shared.fail(
+                ErrorKind::BrokenPipe,
+                "runtime sink worker recycled for retry",
+            );
+        }
+        self.restart_worker_inner(worker).await
+    }
+
     async fn ensure_worker_connection(
         &self,
         worker: &Arc<RuntimeSinkWorker>,
@@ -3237,13 +3266,10 @@ impl RuntimeDataSinkPlugin {
         let mut retried = false;
         let mut schema_refreshes = 0usize;
         let mut stream = stream;
-        let prepare = PrepareSink {
-            request_id: request.request_id,
-            envelope: sink_apply_envelope(&request),
-            request: request.clone(),
-        };
         let apply_started = Instant::now();
         loop {
+            let prepare = prepare_sink_attempt(&request);
+            let request_id = prepare.request_id;
             let lease = self.pool.acquire().await?;
             let worker = Arc::clone(&lease.worker);
             let connection = self.ensure_worker_connection(&worker).await?;
@@ -3253,7 +3279,20 @@ impl RuntimeDataSinkPlugin {
                 .schema_namespace_apply_fence(&request.required_schema_namespace)
                 .read_owned()
                 .await;
-            let mut session = connection.register_session(request.request_id)?;
+            let mut session = match connection.register_session(request_id) {
+                Ok(session) => session,
+                Err(err) => {
+                    drop(namespace_apply_guard);
+                    drop(global_apply_guard);
+                    drop(lease);
+                    if !retried && is_duplicate_runtime_sink_request_message(&err.to_string()) {
+                        retried = true;
+                        let _ = self.recycle_worker(&worker).await;
+                        continue;
+                    }
+                    return Err(err);
+                }
+            };
             let request_timeout = runtime_sink_request_timeout();
             let mut payload_started = false;
             let response = timeout(request_timeout, async {
@@ -3263,25 +3302,20 @@ impl RuntimeDataSinkPlugin {
                 let prepare_response = session.recv().await?;
                 match prepare_response {
                     PluginFrame::PrepareAck(PrepareAck {
-                        request_id,
+                        request_id: ack_id,
                         result: PrepareSinkResult::Ready,
-                    }) if request_id == request.request_id => {
+                    }) if ack_id == request_id => {
                         payload_started = true;
                         if let Some((body, rows)) = preencoded.as_ref() {
-                            Self::send_sink_payload(&connection, request.request_id, body, *rows)
-                                .await?;
+                            Self::send_sink_payload(&connection, request_id, body, *rows).await?;
                         } else {
                             let source_stream = stream.take().ok_or_else(|| {
                                 io::Error::other(
                                     "runtime sink stream was consumed before payload encoding",
                                 )
                             })?;
-                            Self::send_sink_stream_payload(
-                                &connection,
-                                request.request_id,
-                                source_stream,
-                            )
-                            .await?;
+                            Self::send_sink_stream_payload(&connection, request_id, source_stream)
+                                .await?;
                         }
                         session.recv().await
                     }
@@ -3298,9 +3332,9 @@ impl RuntimeDataSinkPlugin {
                 Ok(Ok(frame)) => frame,
                 Ok(Err(err)) => {
                     let retry = !payload_started && !retried;
-                    let _ = self.restart_worker(&worker).await;
                     if retry {
                         retried = true;
+                        let _ = self.recycle_worker(&worker).await;
                         continue;
                     }
                     return Err(err);
@@ -3310,50 +3344,50 @@ impl RuntimeDataSinkPlugin {
                         ErrorKind::TimedOut,
                         format!(
                             "runtime sink request {} timed out after {}s",
-                            request.request_id,
+                            request_id,
                             request_timeout.as_secs()
                         ),
                     );
                     warn!(
                         "runtime sink request timed out request_id={} compaction_id={} timeout_secs={}",
-                        request.request_id,
+                        request_id,
                         request.compaction_id,
                         request_timeout.as_secs()
                     );
-                    connection.shared.fail(err.kind(), err.to_string());
                     let retry = !payload_started && !retried;
-                    let _ = self.restart_worker(&worker).await;
                     if retry {
                         retried = true;
+                        let _ = self.recycle_worker(&worker).await;
                         continue;
                     }
+                    connection.shared.fail(err.kind(), err.to_string());
                     return Err(err);
                 }
             };
 
             match frame {
                 PluginFrame::PrepareAck(PrepareAck {
-                    request_id,
+                    request_id: ack_id,
                     result:
                         PrepareSinkResult::AlreadyApplied {
                             receipt,
                             catalog_intents,
                         },
-                }) if request_id == request.request_id => {
+                }) if ack_id == request_id => {
                     validate_commit_receipt(&receipt, &prepare.envelope)?;
                     validate_catalog_intents(&catalog_intents)?;
                     self.persist_catalog_intents(&catalog_intents).await?;
                     return Ok(SinkWriteOutcome::AlreadyApplied);
                 }
                 PluginFrame::PrepareAck(PrepareAck {
-                    request_id,
+                    request_id: ack_id,
                     result: PrepareSinkResult::Rejected { reason },
-                }) if request_id == request.request_id => {
+                }) if ack_id == request_id => {
                     return Err(io::Error::other(format!(
                         "runtime sink prepare rejected: {reason}"
                     )));
                 }
-                PluginFrame::SinkAck(ack) if ack.request_id == request.request_id => {
+                PluginFrame::SinkAck(ack) if ack.request_id == request_id => {
                     if let Err(err) = validate_sink_ack(&ack, &prepare.envelope) {
                         connection.shared.fail(err.kind(), err.to_string());
                         let _ = self.restart_worker(&worker).await;
@@ -3365,13 +3399,20 @@ impl RuntimeDataSinkPlugin {
                     return Ok(ack.outcome);
                 }
                 PluginFrame::SinkError(RuntimeSinkError {
-                    request_id,
+                    request_id: error_request_id,
                     message,
-                }) if request_id == request.request_id => {
+                }) if error_request_id == request_id => {
+                    if !payload_started
+                        && !retried
+                        && is_duplicate_runtime_sink_request_message(&message)
+                    {
+                        retried = true;
+                        continue;
+                    }
                     return Err(io::Error::other(message));
                 }
                 PluginFrame::SchemaStateRefreshRequired(refresh)
-                    if refresh.request_id == request.request_id && !payload_started =>
+                    if refresh.request_id == request_id && !payload_started =>
                 {
                     if schema_refreshes >= 3 {
                         return Err(io::Error::other(
@@ -3396,16 +3437,16 @@ impl RuntimeDataSinkPlugin {
                         ErrorKind::InvalidData,
                         format!(
                             "unexpected runtime sink response for request {}: {:?}",
-                            request.request_id, other
+                            request_id, other
                         ),
                     );
-                    connection.shared.fail(err.kind(), err.to_string());
                     let retry = !payload_started && !retried;
-                    let _ = self.restart_worker(&worker).await;
                     if retry {
                         retried = true;
+                        let _ = self.recycle_worker(&worker).await;
                         continue;
                     }
+                    connection.shared.fail(err.kind(), err.to_string());
                     return Err(err);
                 }
             }
@@ -3470,16 +3511,12 @@ impl RuntimeDataSinkPlugin {
         request: SinkRunRequest,
         mut reader: crate::plugins::GroupedBatchReader,
     ) -> io::Result<SinkWriteOutcome> {
-        let request_id = request.request_id;
         let compaction_id = request.compaction_id.clone();
-        let prepare = PrepareSink {
-            request_id,
-            envelope: sink_apply_envelope(&request),
-            request,
-        };
         let mut schema_refreshes = 0usize;
         let mut retried = false;
         loop {
+            let prepare = prepare_sink_attempt(&request);
+            let request_id = prepare.request_id;
             let lease = self.pool.acquire().await?;
             let worker = Arc::clone(&lease.worker);
             let connection = self.ensure_worker_connection(&worker).await?;
@@ -3489,7 +3526,20 @@ impl RuntimeDataSinkPlugin {
                 .schema_namespace_apply_fence(&prepare.request.required_schema_namespace)
                 .read_owned()
                 .await;
-            let mut session = connection.register_session(request_id)?;
+            let mut session = match connection.register_session(request_id) {
+                Ok(session) => session,
+                Err(err) => {
+                    drop(namespace_apply_guard);
+                    drop(global_apply_guard);
+                    drop(lease);
+                    if !retried && is_duplicate_runtime_sink_request_message(&err.to_string()) {
+                        retried = true;
+                        let _ = self.recycle_worker(&worker).await;
+                        continue;
+                    }
+                    return Err(err);
+                }
+            };
             let request_timeout = runtime_sink_request_timeout();
             let mut payload_started = false;
             let response = timeout(request_timeout, async {
@@ -3560,9 +3610,9 @@ impl RuntimeDataSinkPlugin {
                 Ok(Err(err)) => {
                     let retry =
                         !payload_started && !retried && err.kind() != ErrorKind::InvalidInput;
-                    let _ = self.restart_worker(&worker).await;
                     if retry {
                         retried = true;
+                        let _ = self.recycle_worker(&worker).await;
                         continue;
                     }
                     return Err(err);
@@ -3582,13 +3632,13 @@ impl RuntimeDataSinkPlugin {
                         compaction_id,
                         request_timeout.as_secs()
                     );
-                    connection.shared.fail(err.kind(), err.to_string());
                     let retry = !payload_started && !retried;
-                    let _ = self.restart_worker(&worker).await;
                     if retry {
                         retried = true;
+                        let _ = self.recycle_worker(&worker).await;
                         continue;
                     }
+                    connection.shared.fail(err.kind(), err.to_string());
                     return Err(err);
                 }
             };
@@ -3649,6 +3699,13 @@ impl RuntimeDataSinkPlugin {
                     request_id: error_request_id,
                     message,
                 }) if error_request_id == request_id => {
+                    if !payload_started
+                        && !retried
+                        && is_duplicate_runtime_sink_request_message(&message)
+                    {
+                        retried = true;
+                        continue;
+                    }
                     return Err(io::Error::other(message));
                 }
                 other => {
@@ -3659,13 +3716,13 @@ impl RuntimeDataSinkPlugin {
                             request_id, other
                         ),
                     );
-                    connection.shared.fail(err.kind(), err.to_string());
                     let retry = !payload_started && !retried;
-                    let _ = self.restart_worker(&worker).await;
                     if retry {
                         retried = true;
+                        let _ = self.recycle_worker(&worker).await;
                         continue;
                     }
+                    connection.shared.fail(err.kind(), err.to_string());
                     return Err(err);
                 }
             }
@@ -4033,6 +4090,54 @@ mod tests {
     fn persist_offset_hint_does_not_fail_ingest() {
         let src = include_str!("host.rs");
         assert!(src.contains("offset hint trails the WAL and did not fail ingest"));
+    }
+
+    #[test]
+    fn sink_prepare_retries_mint_a_new_request_id() {
+        let src = include_str!("host.rs");
+        for fn_name in [
+            "async fn send_sink_request",
+            "async fn send_grouped_sink_request",
+        ] {
+            let body = src
+                .split(fn_name)
+                .nth(1)
+                .unwrap_or_else(|| panic!("{fn_name}"))
+                .split("async fn ")
+                .next()
+                .unwrap_or_else(|| panic!("{fn_name} body"));
+            let loop_body = body
+                .split("loop {")
+                .nth(1)
+                .unwrap_or_else(|| panic!("{fn_name} loop"));
+            assert!(
+                loop_body.contains("prepare_sink_attempt(&request)"),
+                "{fn_name} must mint a wire request_id on every PrepareSink attempt"
+            );
+            assert!(
+                loop_body.contains("is_duplicate_runtime_sink_request_message"),
+                "{fn_name} must retry mux duplicates instead of treating them as committed"
+            );
+            assert!(
+                loop_body.contains("recycle_worker"),
+                "{fn_name} must replace the child on transport retry so a leaked plugin route cannot collide"
+            );
+            let duplicate_arm = loop_body
+                .split("is_duplicate_runtime_sink_request_message(&message)")
+                .nth(1)
+                .unwrap_or_else(|| panic!("{fn_name} duplicate SinkError arm"));
+            let duplicate_arm = duplicate_arm.split("PluginFrame::").next().unwrap();
+            assert!(
+                duplicate_arm.contains("continue"),
+                "{fn_name} duplicate SinkError must retry with a new request_id"
+            );
+            assert!(
+                !duplicate_arm.contains("AlreadyApplied"),
+                "{fn_name} must not treat mux duplicate as Iceberg AlreadyApplied"
+            );
+        }
+        assert!(src.contains("async fn recycle_worker"));
+        assert!(src.contains("fn prepare_sink_attempt"));
     }
 
     #[test]
