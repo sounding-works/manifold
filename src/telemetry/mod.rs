@@ -13,13 +13,12 @@ use std::sync::atomic::Ordering;
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use mfd_wal_catalog::{CatalogFence, KvOp, ManifoldStore, ManifoldStoreRead, StoreFamily};
 use once_cell::sync::Lazy;
 use serde::Serialize;
-use mfd_wal_catalog::{CatalogFence, KvOp, ManifoldStore, ManifoldStoreRead, StoreFamily};
 
 use crate::connect::{DataSink, DataSource};
 use crate::helpers::configuration::Config;
-use crate::helpers::offsets::live_kv_for;
 
 /// One hour must elapse between successful POSTs (scheduled or exit).
 pub const POST_INTERVAL_SECS: u64 = 3600;
@@ -172,10 +171,7 @@ impl TelemetrySink for HttpTelemetrySink {
             .map_err(|err| TelemetryError::Sink(err.to_string()))?;
         let response = client
             .post(INGEST_URL)
-            .header(
-                "user-agent",
-                format!("mfd/{}", env!("CARGO_PKG_VERSION")),
-            )
+            .header("user-agent", format!("mfd/{}", env!("CARGO_PKG_VERSION")))
             .json(payload)
             .send()
             .map_err(|err| TelemetryError::Sink(err.to_string()))?;
@@ -450,7 +446,7 @@ pub fn maybe_post_from_config(config: &Config, command: Command, error_class: Er
     if !config.telemetry_enabled() {
         return;
     }
-    let Some((store, fence)) = live_kv_for(&config.mfd_store_dir()) else {
+    let Some((store, fence)) = crate::helpers::offsets::live_kv_for_config(config) else {
         return;
     };
     let draft = TelemetryDraft::from_config(config, command, error_class);

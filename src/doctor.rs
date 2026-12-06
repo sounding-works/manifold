@@ -99,6 +99,32 @@ pub fn run(config: &Config, pipeline: Option<&str>) -> DoctorResult {
 fn wal_checks(checks: &mut Vec<DoctorCheck>, config: &Config, _pipeline: &Pipeline) {
     let mode = config.get_storage_mode();
     checks.push(pass(&format!("mfd_el_storage_mode={mode}")));
+    match crate::pipeline_backend::configured_kind(config) {
+        Ok(crate::helpers::wal_storage::ManifoldStoreKind::Fjall) => {
+            checks.push(pass("mfd.store.type=fjall"));
+        }
+        Ok(crate::helpers::wal_storage::ManifoldStoreKind::SlateDb) => {
+            match crate::helpers::store_open::validate_configured_store(config) {
+                Ok(()) => {
+                    let uri = config
+                        .mfd
+                        .as_ref()
+                        .and_then(|mfd| mfd.store.as_ref())
+                        .and_then(|store| store.uri.as_deref())
+                        .unwrap_or("");
+                    if uri.starts_with("file://") {
+                        checks.push(info(
+                            "mfd.store.uri is file:// (dev/test); production SlateDB is S3/R2",
+                        ));
+                    } else {
+                        checks.push(pass("mfd.store.type=slatedb"));
+                    }
+                }
+                Err(err) => checks.push(fail(&err)),
+            }
+        }
+        Err(err) => checks.push(fail(&err)),
+    }
 }
 
 fn pass(message: &str) -> DoctorCheck {
@@ -346,10 +372,8 @@ mod tests {
 
     #[test]
     fn unresolved_env_fails_at_config_load_not_as_a_doctor_check() {
-        let path = std::env::temp_dir().join(format!(
-            "mfd-doctor-missing-env-{}.yml",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("mfd-doctor-missing-env-{}.yml", std::process::id()));
         std::fs::write(
             &path,
             "mfd:\n  workspace: quickstart\n  mfd_el_storage_mode: local\npipelines:\n  p1:\n    data_source: data_sources.sample\ndata_sources:\n  sample:\n    S3:\n      s3_bucket: ${SKIPPR_DOCTOR_MISSING_BUCKET}\n      s3_prefix: p\n",

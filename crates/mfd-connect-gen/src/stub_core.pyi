@@ -41,6 +41,14 @@ class FjallStore:
 
     def __new__(cls) -> FjallStore: ...
 
+@final
+class SlateDbStore:
+    """Object-store ManifoldStore (`store.type: slatedb`). `file://` is dev/test."""
+
+    def __new__(cls, uri: str) -> SlateDbStore: ...
+    @property
+    def uri(self) -> str: ...
+
 Store: TypeAlias = FjallStore
 
 @final
@@ -115,8 +123,8 @@ class Config:
     def storage(self, value: Storage) -> Config:
         """Where engine state lives: `LocalStorage()` or `S3Storage(bucket)`."""
         ...
-    def store(self, value: Store) -> Config:
-        """ManifoldStore for offsets, WAL catalog, stream state, and schema: `FjallStore()`."""
+    def store(self, value: FjallStore | SlateDbStore) -> Config:
+        """ManifoldStore for offsets, WAL catalog, stream state, and schema: `FjallStore()` or `SlateDbStore(uri=...)`."""
         ...
     def wal_s3_bucket(self, value: str) -> Config:
         """Dedicated S3 bucket for WAL segments. Falls back to the storage bucket."""

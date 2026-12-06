@@ -125,7 +125,7 @@ Where Mfd keeps its own state is a class too:
 - `LocalStorage()` keeps state in the local data directory (`./data` by default). Good for trying things out and single-machine runs.
 - `S3Storage("your-state-bucket")` keeps state in an S3 bucket instead of on local disk.
 
-`cfg.store(...)` chooses the local Manifold Store: `FjallStore()` (the default). See [Manifold Store](/configuration/manifold-store).
+`cfg.store(...)` chooses the Manifold Store: `FjallStore()` (the default) or `SlateDbStore(uri=...)`. See [Manifold Store](/configuration/manifold-store).
 
 `cfg.to_yaml()` shows the config as YAML without writing it. `cfg.save()` writes back to the file the config was loaded from; `cfg.save(path)` writes somewhere else. `save` writes YAML only and refuses `.json` and `.toml` paths.
 

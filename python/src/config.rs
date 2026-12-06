@@ -4,11 +4,11 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use ::mfd::connect;
-use ::mfd::connect::SinkRegistry;
-use ::mfd::helpers::configuration::{is_env_name, Config, Registry, Manifold, ENV_NAME_GRAMMAR};
-use ::mfd::helpers::plugin_config::{DataSinkEntry, PluginConfigEntry};
-use ::mfd::helpers::wal_storage::{ElStorageMode, ManifoldStore, ManifoldStoreKind};
+use mfd::connect;
+use mfd::connect::SinkRegistry;
+use mfd::helpers::configuration::{is_env_name, Config, Manifold, Registry, ENV_NAME_GRAMMAR};
+use mfd::helpers::plugin_config::{DataSinkEntry, PluginConfigEntry};
+use mfd::helpers::wal_storage::{ElStorageMode, ManifoldStore};
 use pyo3::exceptions::{PyKeyError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{
@@ -397,6 +397,27 @@ impl PyFjallStore {
     }
 }
 
+#[pyclass(frozen, name = "SlateDbStore", module = "mfd")]
+pub struct PySlateDbStore {
+    #[pyo3(get)]
+    uri: String,
+}
+
+#[pymethods]
+impl PySlateDbStore {
+    #[new]
+    fn new(uri: String) -> PyResult<Self> {
+        let spec = ManifoldStore::slatedb(non_empty("SlateDbStore uri", uri)?);
+        spec.validate()
+            .map_err(|err| PyValueError::new_err(err.to_string()))?;
+        Ok(Self {
+            uri: spec.uri.ok_or_else(|| {
+                PyValueError::new_err("mfd.store.type=slatedb requires mfd.store.uri")
+            })?,
+        })
+    }
+}
+
 /// An unresolved engine config plus the file it came from.
 #[pyclass(name = "Config", module = "mfd")]
 pub struct PyConfig {
@@ -588,13 +609,12 @@ impl PyConfig {
 
     fn store<'py>(slf: Bound<'py, Self>, value: &Bound<'py, PyAny>) -> PyResult<Bound<'py, Self>> {
         let store = if value.cast::<PyFjallStore>().is_ok() {
-            ManifoldStore {
-                kind: ManifoldStoreKind::Fjall,
-                name: None,
-            }
+            ManifoldStore::fjall()
+        } else if let Ok(slate) = value.cast::<PySlateDbStore>() {
+            ManifoldStore::slatedb(slate.get().uri.clone())
         } else {
             return Err(PyTypeError::new_err(format!(
-                "expected mfd.FjallStore, got {}",
+                "expected mfd.FjallStore or mfd.SlateDbStore, got {}",
                 type_name(value)
             )));
         };
@@ -711,6 +731,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyLocalStorage>()?;
     m.add_class::<PyS3Storage>()?;
     m.add_class::<PyFjallStore>()?;
+    m.add_class::<PySlateDbStore>()?;
     m.add_class::<PyDataSourceRef>()?;
     m.add_class::<PyDataSinkRef>()?;
     m.add_class::<PyDeadletterSinkRef>()?;

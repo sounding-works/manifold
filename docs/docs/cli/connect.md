@@ -69,7 +69,7 @@ These flags apply to every `connect` command.
 | `--storage-mode <MODE>` | None | Sets `mfd.mfd_el_storage_mode`: `local` keeps engine state on local disk, `s3` keeps it in `mfd.mfd_s3_bucket`. Setting `local` without `--mfd-s3-bucket` removes any existing `mfd_s3_bucket`. |
 | `--mfd-s3-bucket <BUCKET>` | None | Sets `mfd.mfd_s3_bucket`, the bucket for engine state in `s3` storage mode. |
 | `--wal-s3-bucket <BUCKET>` | None | Sets `mfd.wal_s3_bucket`, a dedicated bucket for WAL segments. |
-| `--store-type <TYPE>` | None | Sets `mfd.store.type` to `fjall`. Leftover `sled` maps to `fjall` and is not a live engine. Replaces the whole `store` block. `dynamodb` is an error. |
+| `--store-type <TYPE>` | None | Sets `mfd.store.type` to `fjall` or `slatedb`. Leftover `sled` maps to `fjall` and is not a live engine. Replaces the whole `store` block, so `slatedb` still needs `uri` in YAML. `dynamodb` is an error. |
 | `--log [LEVEL]` | Off | Print logs to stderr. |
 
 `--wal-storage` is not written to `mfd.yml`. Set it per run with the flag or the `WAL_STORAGE` environment variable.

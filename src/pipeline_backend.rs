@@ -11,11 +11,9 @@ use crate::helpers::wal_storage::ManifoldStoreKind;
 use mfd_wal_catalog::{CatalogFence, WalCatalogRead, WalCatalogStore};
 
 pub fn configured_kind(config: &Config) -> Result<ManifoldStoreKind, String> {
-    match config.configured_mfd_store() {
-        Ok(Some(kind)) => Ok(kind),
-        Ok(None) => Ok(ManifoldStoreKind::default_for_wal(config.get_wal_storage())),
-        Err(err) => Err(err.to_string()),
-    }
+    config
+        .resolved_manifold_store_kind()
+        .map_err(|err| err.to_string())
 }
 
 /// Canonical ManifoldStore type string injected as `SKIPPR_STORE_TYPE` for plugins.
@@ -39,7 +37,8 @@ pub fn open_wal_catalog(
     offsets: Option<&Offsets>,
     fence: CatalogFence,
 ) -> Result<Arc<dyn WalCatalogStore>, String> {
-    let offsets = offsets.ok_or_else(|| "WAL catalog requires an open Manifold Store".to_string())?;
+    let offsets =
+        offsets.ok_or_else(|| "WAL catalog requires an open Manifold Store".to_string())?;
     offsets.open_wal_catalog(fence)
 }
 
@@ -55,11 +54,7 @@ pub fn open_wal_catalog_for_config(
 pub fn open_wal_catalog_reader_for_config(
     config: &Config,
 ) -> Result<Arc<dyn WalCatalogRead>, String> {
-    let _ = configured_kind(config)?;
-    let dir = format!("{}/manifold-store", config.get_data_dir());
-    mfd_wal_catalog::FjallReadStore::open(&dir)
-        .map(|store| Arc::new(store) as Arc<dyn WalCatalogRead>)
-        .map_err(|err| err.to_string())
+    crate::helpers::store_open::open_configured_catalog_reader(config)
 }
 
 /// Discover reset: WAL catalog rows (`wal#`) only. Published offsets and
@@ -78,9 +73,9 @@ pub fn reset_pipeline_state(
 mod tests {
     use super::*;
     use crate::helpers::wal_storage::ManifoldStoreKind;
+    use mfd_wal_catalog::WalCatalogRead;
     use serde_json::json;
     use serial_test::serial;
-    use mfd_wal_catalog::WalCatalogRead;
 
     #[test]
     #[serial]
@@ -133,9 +128,7 @@ mod tests {
         .unwrap();
         catalog.commit(&txn, fence).unwrap();
         assert!(matches!(
-            catalog
-                .get(&mfd_wal_catalog::CatalogKey::Format)
-                .unwrap(),
+            catalog.get(&mfd_wal_catalog::CatalogKey::Format).unwrap(),
             Some(mfd_wal_catalog::CatalogRow::Format(_))
         ));
     }
@@ -216,7 +209,7 @@ mod tests {
             .next()
             .expect("reader opener body");
         assert!(
-            body.contains("FjallReadStore::open"),
+            body.contains("open_configured_catalog_reader"),
             "query open must pin a reader snapshot without writer.lock"
         );
         assert!(

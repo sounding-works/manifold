@@ -13,6 +13,7 @@ from mfd import (
     DataSourcePostgres,
     DataSourceS3,
     FjallStore,
+    SlateDbStore,
     EnvRef,
     LocalStorage,
     Migration,
@@ -24,6 +25,7 @@ from mfd import (
 
 def build() -> PipelineRef:
     cfg = Config().workspace("demo").storage(LocalStorage()).store(FjallStore())
+    cfg.store(SlateDbStore(uri="s3://acme-mfd-store/tenants/acme/prod"))
     src = cfg.data_source("events", DataSourceS3(s3_bucket="b", s3_prefix="p"))
     lake = cfg.data_sink(
         "lake",

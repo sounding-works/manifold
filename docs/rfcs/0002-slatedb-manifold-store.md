@@ -1,6 +1,6 @@
 # RFC 0002: SlateDB implementation of ManifoldStore
 
-- **Status:** Draft
+- **Status:** Implemented (this slice)
 - **Date:** 2026-12-05
 - **Depends on:** [RFC 0001](0001-distributed-wal-ingest-compaction.md) (trailing catalog, ACK ≠ Store)
 - **Amends:** [Manifold Store KV](../docs/maintainers/manifold-store-kv.md) — live impls become **memory**, **fjall**, and **slatedb**. “Remote KV is out” still forbids Dynamo / Cloud Tables / FDB as Store. SlateDB is an **embedded** LSM whose SSTs live on object storage, not a second catalog API.
@@ -50,7 +50,7 @@ That maps onto `ManifoldStore::{commit, flush_durable, pin, get, query_prefix}` 
 | S2 | **Same keyspaces.** `StoreFamily::{StoreMeta, Catalog, Offsets, StreamState, Schema, Journal}` only. `query_prefix(b"leases/")` stays empty. |
 | S3 | **Same conformance.** `assert_mfd_store_conformance` and `assert_wal_catalog_conformance` MUST pass on SlateDB (including `CatalogError::Fenced` for a stale `CatalogFence`). DST store cells that today open fjall get a SlateDB sibling, not a skip. |
 | S4 | **Default remains fjall.** Unset / `type: fjall` / leftover `type: sled` → fjall. `type: slatedb` is explicit. `type: dynamodb` stays invalid. |
-| S5 | **Hard cutover on a `DATA_DIR`.** One live engine. If `{DATA_DIR}/manifold-store/fjall` exists and type is `slatedb` (or SlateDB object prefix is non-empty and type is `fjall`), fail closed. No dual-write, no silent fallback, no migrate in this RFC. |
+| S5 | **Hard cutover on a `DATA_DIR`.** One live engine. If `{DATA_DIR}/manifold-store/fjall` exists and type is `slatedb`, fail closed. If type is `fjall` and a configured Store URI / `{DATA_DIR}/slatedb` is already live, fail closed. No dual-write, no silent fallback, no migrate in this RFC. |
 | S6 | **Store object prefix ≠ WAL payload prefix ≠ Iceberg warehouse.** Mixing `.seg` objects with SlateDB WAL/SST keys is illegal. Same **bucket** as WAL / `SKIPPR_S3_BUCKET` is allowed (RFC 0001 WAL fallback). Config names the Store URI/prefix; it MUST NOT **equal** `{tenant}/{workspace}/{pipeline}/segments/` or be **nested under** it. WAL prefix MUST NOT be nested under the Store URI. Iceberg warehouse MUST NOT equal or nest under `…/segments/`. Bucket-root warehouse (`s3://{bucket}`) sharing the bucket is legal. |
 | S7 | **`flush_durable` waits for object-store durability**, not memtable/WAL-in-RAM. Map to `await_durable` on the commit batch or `Db::flush`. Query `pin()` after `flush_durable` must not see later commits (same as fjall snapshot). |
 | S8 | **Single writer, many readers.** Writer: `Db::open` (SlateDB fences older epochs). Extra OS-process readers: SlateDB read path (`Db::open` is writer; readers use the crate’s read-only/snapshot API, not a copied `fjall/` tree). Readers MUST NOT take a local `writer.lock` as the SoT fence — object-store epoch is. |
@@ -94,7 +94,7 @@ Local `writer.lock` under `DATA_DIR` is **not** sufficient for two hosts on one 
 
 Replace “copy `fjall/` to temp and open” for this engine. Extra query processes open a **read-only** SlateDB view at the last flushed checkpoint / snapshot. They MUST NOT bump the writer epoch.
 
-`pipeline_backend::open_wal_catalog_reader_for_config` already must not take `writer.lock`. Keep that; swap the impl behind the trait.
+`pipeline_backend::open_wal_catalog_reader_for_config` already must not take `writer.lock`. Keep that; swap the impl behind the trait. Query/schema/compute extra readers share that factory (`store_open::open_configured_reader`); they MUST NOT hard-code `FjallReadStore::open` after this RFC.
 
 ### 6.3 Tests / DST
 
