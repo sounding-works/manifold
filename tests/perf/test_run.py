@@ -261,6 +261,16 @@ class PerfCatalogTests(unittest.TestCase):
             rows = int(spec.get("linux_rows", defaults["linux_rows"]))
             self.assertGreaterEqual(rows, 50000, name)
 
+    def test_slow_flatten_exact_arrows_from_published_dest_leaves(self) -> None:
+        catalog = load_catalog()
+        spec = catalog["scenarios"]["ingest-slow-flatten-duckdb"]
+        self.assertEqual(spec["fixture"], "nested_flatten")
+        self.assertTrue(spec.get("flatten_events"))
+        asserts = spec.get("asserts") or {}
+        self.assertTrue(asserts.get("exact_arrow_eq_total"), asserts)
+        self.assertNotIn("exact_arrow_rows", asserts)
+        self.assertEqual(int(asserts.get("exact_fallback_rows", 0)), 0)
+
     def test_linux_matrix_uses_linux_scale(self) -> None:
         text = (REPO_ROOT / ".github" / "workflows" / "mfd-regression.yml").read_text(encoding="utf-8")
         matrix = text.split("\n  linux_matrix:")[1].split("\n  build_linux_profile:")[0]
