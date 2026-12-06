@@ -228,7 +228,7 @@ Fail-closed messages are **short and operator-facing** (path + “not supported;
 
 **Keep**
 
-- Exact Arrow path. Plan from `PipelineMetadata::output` (source metadata + committed alters). Arrow columns are `out_field_name`, sorted the same way as `convert_mfd_to_arrow`. JSON is read from `out_field_name` after flatten, else `source_field_name`. Unknown JSON keys miss on the first pass (evolution) and are ignored after the dest fold is current (DROP leftovers). Do not restore `enqueue_legacy_record`.
+- Exact Arrow path. **One dest schema:** `published_output_metadata` → `convert_mfd_to_arrow` (cached as `ARROW_SCHEMA`). Exact Arrow plans from that published dest; WAL RecordBatch schema **is** that Arrow schema; compact `project_batch`s onto it. `PipelineMetadata::output` is the alter fold that published dest already uses — MUST NOT flatten `output()` a second time into a parallel Metadata map. JSON flatten still reads the nested `output()` tree (`out_field_name` after flatten, else `source_field_name`). Unknown JSON keys miss on the first pass (evolution) and are ignored after the dest fold is current (DROP leftovers). Do not restore `enqueue_legacy_record`.
 - Slow-ingest worker + `EVOLUTION_LOCKS` (schema evolution, not a second encoder)
 - Deadletter records on evolution failure
 

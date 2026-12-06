@@ -5,12 +5,13 @@ use crate::helpers::offsets::{
     OffsetKey, OffsetTypes, RuntimeOffsetOperation, RuntimeOffsetRpcRequest,
 };
 use crate::helpers::resume_overlay::{memory_resume_overlay, StoreResumeOverlay};
-use crate::ingest::exact_arrow::is_exact_arrow_eligible;
+use crate::ingest::exact_arrow::plan_for_namespace;
 use crate::runtime_plugins::protocol::{
     HostFrame, PluginFrame, RuntimeExecutionContext, RuntimeExecutionMode,
     RuntimeSchemaRefreshRequest, RuntimeSourceConfig, SchemaDelta, SourceStartRequest,
 };
 use crate::runtime_plugins::wire::decode_payload;
+use arrow::datatypes::{DataType, Field, Schema};
 use mfd_identity::{PipelineKey, PipelinePaths};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -170,7 +171,8 @@ fn e_exact_arrow_eligible() {
         "id".into(),
         crate::discover::Metadata::new_with_type(crate::discover::ManifoldDataType::Integer, "id"),
     );
-    assert!(is_exact_arrow_eligible(&fields, false));
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, true)]));
+    assert!(plan_for_namespace(&fields, false, schema).is_some());
 }
 
 #[test]
@@ -180,8 +182,9 @@ fn e_exact_arrow_flatten_fallback() {
         "id".into(),
         crate::discover::Metadata::new_with_type(crate::discover::ManifoldDataType::Integer, "id"),
     );
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, true)]));
     assert!(
-        is_exact_arrow_eligible(&fields, true),
+        plan_for_namespace(&fields, true, schema).is_some(),
         "flatten_events is a source transform; a flat dest schema must still Exact Arrow"
     );
 }
@@ -198,7 +201,34 @@ fn e_exact_arrow_nested_ineligible() {
     );
     let mut fields = HashMap::new();
     fields.insert("address".into(), nested);
-    assert!(!is_exact_arrow_eligible(&fields, false));
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "address",
+        DataType::Utf8,
+        true,
+    )]));
+    assert!(plan_for_namespace(&fields, false, schema).is_none());
+}
+
+#[test]
+fn e_exact_arrow_plans_from_published_dest() {
+    let src = include_str!("../../ingest/exact_arrow.rs");
+    let prod = src
+        .split("#[cfg(test)]")
+        .next()
+        .expect("production exact_arrow");
+    assert!(
+        prod.contains("published_output_metadata"),
+        "Exact Arrow cache miss must use the same published dest as ARROW_SCHEMA"
+    );
+    assert!(prod.contains("fn plan_from_published"));
+    assert!(
+        !prod.contains("dest_fields_for_exact_plan"),
+        "MUST NOT flatten output() a second time into a parallel dest map"
+    );
+    assert!(
+        !prod.contains("fn is_exact_arrow_eligible"),
+        "eligibility is plan_from_published, not a second source-tree walker"
+    );
 }
 
 #[test]

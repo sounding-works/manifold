@@ -25,7 +25,6 @@ from fixtures import (  # noqa: E402
     EXACT_ARROW_AVRO_SCHEMA,
     encode_avro_ocf_bytes,
     exact_arrow_record,
-    is_exact_arrow_eligible_record,
     kafka_payload_bytes,
     nested_flatten_record,
     source_ext,
@@ -356,22 +355,19 @@ class PerfCatalogTests(unittest.TestCase):
 
 
 class PerfFixtureTests(unittest.TestCase):
-    def test_exact_arrow_fixture_is_eligible(self) -> None:
+    def test_exact_arrow_fixture_is_flat_scalars(self) -> None:
         record = exact_arrow_record(1)
-        self.assertTrue(is_exact_arrow_eligible_record(record, flatten=False))
-        self.assertFalse(is_exact_arrow_eligible_record(record, flatten=True))
+        self.assertTrue(all(not isinstance(value, (dict, list)) for value in record.values()))
 
-    def test_flatten_fixture_is_not_eligible(self) -> None:
+    def test_flatten_fixture_is_nested_source_json(self) -> None:
         record = nested_flatten_record(1)
-        self.assertFalse(is_exact_arrow_eligible_record(record, flatten=False))
-        self.assertFalse(is_exact_arrow_eligible_record(record, flatten=True))
         self.assertIsInstance(record["user"], dict)
 
     def test_timestamp_fixture_stays_flat_and_carries_rfc3339(self) -> None:
         from fixtures import exact_arrow_ts_record, write_ndjson
 
         record = exact_arrow_ts_record(3)
-        self.assertTrue(is_exact_arrow_eligible_record(record, flatten=False))
+        self.assertTrue(all(not isinstance(value, (dict, list)) for value in record.values()))
         self.assertEqual(record["occurred_at"], "2024-01-15T12:34:56Z")
         self.assertEqual(record["id"], 3)
         self.assertEqual(record["amount"], 30)
