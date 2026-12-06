@@ -374,7 +374,7 @@ mod tests {
     use serial_test::serial;
 
     use super::*;
-    use crate::discover::{Metadata, PipelineMetadata, ManifoldDataType};
+    use crate::discover::{ManifoldDataType, Metadata, PipelineMetadata};
     use crate::helpers::configuration::Config;
     use crate::helpers::Helpers;
 
@@ -454,8 +454,10 @@ mod tests {
         with_metadata_test_lock(|| {
             let events_metadata = root_record_with_field("id", ManifoldDataType::String);
             let metadata_output = OutputMetadata::from_metadata(&events_metadata);
-            let changed_output =
-                OutputMetadata::from_metadata(&root_record_with_field("id", ManifoldDataType::Long));
+            let changed_output = OutputMetadata::from_metadata(&root_record_with_field(
+                "id",
+                ManifoldDataType::Long,
+            ));
             install_metadata(HashMap::from([("events".to_string(), events_metadata)]));
 
             let changed = apply_runtime_source_schema_state(
@@ -771,7 +773,10 @@ mod tests {
             output.fields["score"].determined_type,
             ManifoldDataType::Double
         );
-        assert_eq!(output.fields["ok"].determined_type, ManifoldDataType::Boolean);
+        assert_eq!(
+            output.fields["ok"].determined_type,
+            ManifoldDataType::Boolean
+        );
         assert!(output.fields["source"].field_id >= 1);
 
         inject.insert("bad".into(), serde_json::json!({"a": 1}));
@@ -893,11 +898,13 @@ mod tests {
     }
 
     #[test]
-    fn field_name_candidates_include_stripped_then_flattened() {
+    fn field_name_candidates_are_the_configured_name_and_flatten() {
         let names = Helpers::field_name_candidates("_detail.region_");
-        assert!(names.contains(&"_detail.region_".to_string()));
-        assert!(names.contains(&"_detail_region_".to_string()));
-        assert!(names.contains(&"detail.region".to_string()));
-        assert!(names.contains(&"detail_region".to_string()));
+        assert_eq!(
+            names,
+            vec!["_detail.region_".to_string(), "_detail_region_".to_string()]
+        );
+        assert!(!names.contains(&"detail.region".to_string()));
+        assert!(!names.contains(&"detail_region".to_string()));
     }
 }

@@ -7,12 +7,12 @@ use lapin::{
     options::*, publisher_confirm::Confirmation, types::FieldTable, BasicProperties, Channel,
     Connection, ConnectionProperties, ExchangeKind,
 };
-use serde_derive::Deserialize;
 use mfd_runtime_sdk::plugins::{
     AtLeastOnceMessageDelivery, DataSink, GroupedBatchReader, GroupedSinkWriteContext,
     SinkWriteContext, SinkWriteOutcome,
 };
 use mfd_runtime_sdk::ManifoldConfig;
+use serde_derive::Deserialize;
 use std::{future::Future, io, pin::Pin, sync::Arc};
 use tokio::sync::Mutex;
 use tracing::info;
@@ -274,37 +274,31 @@ fn encode_row(
 
     if let Some(cdc_ctx) = ctx.cdc_ctx {
         if let Some(row_meta) = cdc_ctx.part_meta.rows.get(row_offset + row_idx) {
-            let mutation = match row_meta.mutation {
-                mfd_runtime_sdk::plugins::cdc::MutationKind::Snapshot => "snapshot",
-                mfd_runtime_sdk::plugins::cdc::MutationKind::Insert => "insert",
-                mfd_runtime_sdk::plugins::cdc::MutationKind::Update => "update",
-                mfd_runtime_sdk::plugins::cdc::MutationKind::Delete => "delete",
-            };
             map.insert(
-                "_mfd_mutation".to_string(),
-                serde_json::Value::String(mutation.to_string()),
+                mfd_cdc::CDC_MUTATION_COL.to_string(),
+                serde_json::Value::from(row_meta.mutation.to_arrow_i32()),
             );
             map.insert(
                 "_mfd_event_id".to_string(),
                 serde_json::Value::String(hex::encode(&row_meta.event_id)),
             );
             map.insert(
-                "_mfd_order_token".to_string(),
+                mfd_cdc::CDC_ORDER_COL.to_string(),
                 serde_json::Value::String(hex::encode(&row_meta.order_token)),
             );
             let tie = cdc_ctx
                 .row_tie(row_offset + row_idx)
                 .map_err(|err| io::Error::other(err))?;
             map.insert(
-                "_mfd_tie_seq".to_string(),
+                mfd_cdc::CDC_SEQ_COL.to_string(),
                 serde_json::Value::from(tie.seq),
             );
             map.insert(
-                "_mfd_tie_ordinal".to_string(),
+                mfd_cdc::CDC_ORD_COL.to_string(),
                 serde_json::Value::from(tie.ordinal),
             );
             map.insert(
-                "_mfd_tie_row".to_string(),
+                mfd_cdc::CDC_ROW_COL.to_string(),
                 serde_json::Value::from(tie.row),
             );
         }
@@ -811,7 +805,11 @@ mod tests {
             .iter()
             .enumerate()
             .map(|(index, mutation)| {
-                WalRowMeta::new(*mutation, vec![index as u8 + 1], vec![0, index as u8 + 10])
+                WalRowMeta::new(
+                    *mutation,
+                    vec![index as u8 + 1],
+                    mfd_cdc::OrderToken::new(vec![0, index as u8 + 10]).unwrap(),
+                )
             })
             .collect::<Vec<_>>();
         let cdc = SyncContext {
@@ -828,23 +826,25 @@ mod tests {
         let expected_fingerprint =
             mfd_runtime_sdk::sink_idempotency::canonical_wal_refs_fingerprint(&wal_refs);
 
-        let expected_mutations = ["snapshot", "insert", "update", "delete"];
+        let expected_mutations = [
+            MutationKind::Snapshot.to_arrow_i32(),
+            MutationKind::Insert.to_arrow_i32(),
+            MutationKind::Update.to_arrow_i32(),
+            MutationKind::Delete.to_arrow_i32(),
+        ];
         for (index, expected_mutation) in expected_mutations.iter().enumerate() {
             let value: serde_json::Value =
                 serde_json::from_slice(&encode_row(&batch, index, 0, envelope).unwrap()).unwrap();
             assert_eq!(value["id"], (index as i64 + 10).to_string());
-            assert_eq!(value["_mfd_mutation"], *expected_mutation);
+            assert_eq!(value[mfd_cdc::CDC_MUTATION_COL], *expected_mutation);
+            assert_eq!(value["_mfd_event_id"], format!("{:02x}", index as u8 + 1));
             assert_eq!(
-                value["_mfd_event_id"],
-                format!("{:02x}", index as u8 + 1)
-            );
-            assert_eq!(
-                value["_mfd_order_token"],
+                value[mfd_cdc::CDC_ORDER_COL],
                 format!("00{:02x}", index as u8 + 10)
             );
-            assert_eq!(value["_mfd_tie_seq"], 1);
-            assert_eq!(value["_mfd_tie_ordinal"], 0);
-            assert_eq!(value["_mfd_tie_row"], index);
+            assert_eq!(value[mfd_cdc::CDC_SEQ_COL], 1);
+            assert_eq!(value[mfd_cdc::CDC_ORD_COL], 0);
+            assert_eq!(value[mfd_cdc::CDC_ROW_COL], index);
             assert_eq!(value["_mfd_compaction_id"], "compaction-19");
             assert_eq!(value["_mfd_wal_refs_fingerprint"], expected_fingerprint);
             assert_eq!(value["_mfd_wal_ref_count"], 2);

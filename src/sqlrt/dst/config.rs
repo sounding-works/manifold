@@ -2,11 +2,11 @@ use crate::helpers::configuration::{
     query_namespace_business_keys, CdcPipelineConfig, Config, Pipeline, Transform,
 };
 use crate::pipeline_type::PipelineType;
-use crate::plugins::cdc::MutationKind;
 use crate::plugins::cdc::{
     derive_and_validate, sink_capabilities, source_capabilities, CompatibilityResult,
     EffectiveGuarantee, SourceOrderModel,
 };
+use crate::plugins::cdc::{MutationKind, OrderToken};
 use crate::sqlrt::cdc_reconcile::{attach_cdc_sidecar, reconcile_cdc};
 use crate::sqlrt::dst::{batch_from_row, UserRow};
 use std::collections::HashMap;
@@ -142,7 +142,7 @@ fn b_composite_business_keys() {
         attach_cdc_sidecar(
             batch_from_row(&a),
             &[MutationKind::Insert],
-            &[vec![1]],
+            &[OrderToken::new(vec![1]).unwrap()],
             1,
             0,
             0,
@@ -151,7 +151,7 @@ fn b_composite_business_keys() {
         attach_cdc_sidecar(
             batch_from_row(&b),
             &[MutationKind::Insert],
-            &[vec![1]],
+            &[OrderToken::new(vec![1]).unwrap()],
             2,
             0,
             0,

@@ -871,7 +871,7 @@ mod tests {
             vec![WalRowMeta::new(
                 mutation,
                 id.as_bytes().to_vec(),
-                vec![order],
+                mfd_cdc::OrderToken::new(vec![order]).unwrap(),
             )],
             1,
         )
@@ -927,7 +927,7 @@ mod tests {
         use crate::buffer::wal_handle::{install_wal_handle, remove_wal_handle};
         use crate::plugins::cdc::MutationKind;
         use crate::sqlrt::cdc_reconcile::{CDC_MUTATION_COL, CDC_ORDER_COL, CDC_SEQ_COL};
-        use arrow::array::{BinaryArray, UInt8Array};
+        use arrow::array::{BinaryArray, Int32Array, Int64Array};
 
         let schema = Arc::new(Schema::new(vec![
             Field::new("id", DataType::Utf8, true),
@@ -961,12 +961,9 @@ mod tests {
             .column_by_name(CDC_MUTATION_COL)
             .unwrap()
             .as_any()
-            .downcast_ref::<UInt8Array>()
+            .downcast_ref::<Int32Array>()
             .unwrap();
-        assert_eq!(
-            mut_col.value(0),
-            crate::sqlrt::cdc_reconcile::mutation_to_u8(MutationKind::Update)
-        );
+        assert_eq!(mut_col.value(0), MutationKind::Update.to_arrow_i32());
         let order = batch
             .column_by_name(CDC_ORDER_COL)
             .unwrap()
@@ -978,9 +975,9 @@ mod tests {
             .column_by_name(CDC_SEQ_COL)
             .unwrap()
             .as_any()
-            .downcast_ref::<arrow::array::UInt64Array>()
+            .downcast_ref::<Int64Array>()
             .unwrap();
-        assert_eq!(seq.value(0), handle.catalog_seq_seen().unwrap());
+        assert_eq!(seq.value(0) as u64, handle.catalog_seq_seen().unwrap());
         let name = batch
             .column_by_name("name")
             .unwrap()
@@ -1256,7 +1253,7 @@ mod tests {
             vec![WalRowMeta::new(
                 MutationKind::Insert,
                 b"a".to_vec(),
-                vec![1],
+                mfd_cdc::OrderToken::new(vec![1]).unwrap(),
             )],
             1,
         )

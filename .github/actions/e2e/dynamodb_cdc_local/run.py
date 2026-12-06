@@ -471,7 +471,7 @@ def run_manifoldlake(work: Path) -> None:
     if deleted.splitlines()[-1].strip() != "0":
         fail(f"expected id=2 absent after DynamoDB Remove, got {deleted!r}")
     token_sql = (
-        "SELECT _mfd_order_token, event_ts, name "
+        "SELECT _mfd_cdc_order, event_ts, name "
         "FROM iceberg_scan('{scan}') WHERE id = '1'"
     )
     scan_out = iceberg_scan(warehouse, ns, token_sql)
@@ -522,7 +522,7 @@ def run_manifoldlake_unpartitioned(work: Path) -> None:
     if count.splitlines()[-1].strip() != "2":
         fail(f"unpartitioned: expected 2 distinct keys, got {count!r}")
     token_sql = (
-        "SELECT _mfd_order_token, name FROM iceberg_scan('{scan}') WHERE id = '1'"
+        "SELECT _mfd_cdc_order, name FROM iceberg_scan('{scan}') WHERE id = '1'"
     )
     scan_out = iceberg_scan(warehouse, ns, token_sql)
     lines = csv_data_rows(scan_out)

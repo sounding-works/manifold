@@ -9,18 +9,18 @@ use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::execution::SendableRecordBatchStream;
 use futures::stream::FuturesUnordered;
 use futures::StreamExt;
-use rdkafka::config::ClientConfig;
-use rdkafka::error::{KafkaError, RDKafkaErrorCode};
-use rdkafka::message::{Header, OwnedHeaders};
-use rdkafka::producer::{DeliveryFuture, FutureProducer, FutureRecord, Producer};
-use rdkafka::util::Timeout;
-use serde_derive::Deserialize;
 use mfd_runtime_sdk::plugins::cdc::{MutationKind, WalRowMeta};
 use mfd_runtime_sdk::plugins::{
     AtLeastOnceMessageDelivery, DataSink, GroupedBatchReader, GroupedSinkWriteContext,
     SinkWriteContext, SinkWriteOutcome,
 };
 use mfd_runtime_sdk::ManifoldConfig;
+use rdkafka::config::ClientConfig;
+use rdkafka::error::{KafkaError, RDKafkaErrorCode};
+use rdkafka::message::{Header, OwnedHeaders};
+use rdkafka::producer::{DeliveryFuture, FutureProducer, FutureRecord, Producer};
+use rdkafka::util::Timeout;
+use serde_derive::Deserialize;
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -661,8 +661,7 @@ impl DataSinkKafkaPlugin {
                 });
                 let (schema, table) = crate::kafka_wire::split_namespace(ctx.namespace);
                 let ts_ms = event_ts_ms(ctx.wal_time)?;
-                let source =
-                    DebeziumSource::mfd(ctx.namespace.to_string(), schema, table, ts_ms);
+                let source = DebeziumSource::mfd(ctx.namespace.to_string(), schema, table, ts_ms);
                 let record = encode_row(
                     format,
                     topic.to_string(),
@@ -674,9 +673,10 @@ impl DataSinkKafkaPlugin {
                         ts_ms,
                         source,
                         compaction_id: Some(ctx.compaction_id),
-                        event_id: meta.map(|m| m.event_id.as_slice()),
+                        event_id: meta.map(|m| m.event_id.as_bytes()),
                         source_transaction_id: meta
-                            .and_then(|m| m.source_transaction_id.as_deref()),
+                            .and_then(|m| m.source_transaction_id.as_ref())
+                            .map(|id| id.as_bytes()),
                         schema: Some(&batch.schema()),
                         schema_id,
                         num_partitions: ctx.num_partitions,
@@ -779,7 +779,8 @@ impl<'a> WriteCtx<'a> {
 }
 
 fn named_tx_id(meta: Option<&WalRowMeta>) -> Option<&[u8]> {
-    meta.and_then(|m| m.source_transaction_id.as_deref())
+    meta.and_then(|m| m.source_transaction_id.as_ref())
+        .map(|id| id.as_bytes())
         .filter(|id| !id.is_empty())
 }
 
@@ -1106,7 +1107,11 @@ mod tests {
     }
 
     fn row_meta(event: &str, tx: Option<&[u8]>) -> WalRowMeta {
-        let mut meta = WalRowMeta::new(MutationKind::Insert, event.as_bytes().to_vec(), vec![1]);
+        let mut meta = WalRowMeta::new(
+            MutationKind::Insert,
+            event.as_bytes().to_vec(),
+            mfd_cdc::OrderToken::new(vec![1]).unwrap(),
+        );
         if let Some(tx) = tx {
             meta = meta.with_source_transaction_id(tx.to_vec());
         }
@@ -1351,13 +1356,27 @@ mod tests {
     }
 
     #[test]
-    fn before_json_propagates_parse_errors() {
-        let meta = WalRowMeta::new(MutationKind::Update, b"e".to_vec(), vec![1]).with_before(
-            mfd_runtime_sdk::plugins::cdc::BeforeImage {
-                key: b"k".to_vec(),
-                row: b"not-json".to_vec(),
-            },
+    fn named_tx_id_reads_source_transaction_bytes() {
+        assert_eq!(
+            named_tx_id(Some(&row_meta("e", Some(b"tx-1")))),
+            Some(&b"tx-1"[..])
         );
+        assert_eq!(named_tx_id(Some(&row_meta("e", Some(b"")))), None);
+        assert_eq!(named_tx_id(Some(&row_meta("e", None))), None);
+        assert_eq!(row_meta("e", None).event_id.as_bytes(), b"e".as_slice());
+    }
+
+    #[test]
+    fn before_json_propagates_parse_errors() {
+        let meta = WalRowMeta::new(
+            MutationKind::Update,
+            b"e".to_vec(),
+            mfd_cdc::OrderToken::new(vec![1]).unwrap(),
+        )
+        .with_before(mfd_runtime_sdk::plugins::cdc::BeforeImage {
+            key: b"k".to_vec(),
+            row: b"not-json".to_vec(),
+        });
         let err = before_json(&meta).unwrap_err();
         assert!(err.to_string().contains("before-image JSON"));
     }

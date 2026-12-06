@@ -1,18 +1,18 @@
 //! CDC collapse of uncompacted WAL onto a pinned Iceberg snapshot.
 //!
-//! Query calls `from_wal` then `collapse`. A WAL row hides a lake row only when
-//! it beats the stored incumbent. The incumbent is `winner_of_set` of the row
-//! slot and the tombstone slot. Append WAL rows stay outside `from_wal`.
+//! Query decodes the P5 sidecar (`decode_p5_sidecar`) then `collapse`. A WAL
+//! row hides a lake row only when it beats the stored incumbent. The incumbent
+//! is `winner_of_set` of the row slot and the tombstone slot. Append WAL rows
+//! stay outside `from_wal`.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use arrow::array::{
-    Array, ArrayRef, BinaryArray, Int32Array, Int64Array, RecordBatch, StringArray, UInt32Array,
-    UInt64Array, UInt8Array,
+    Array, ArrayRef, BinaryArray, Int32Array, Int64Array, RecordBatch, UInt32Array,
 };
 use arrow::compute::take;
-use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use arrow::datatypes::{Field, Schema, SchemaRef};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
@@ -20,43 +20,14 @@ use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, Pla
 use futures::{StreamExt, TryStreamExt};
 
 use crate::plugins::cdc::{
-    beats, collapse, encode_business_key, stored_incumbent, MutationKind, StoredWinner, Tie,
+    collapse, encode_business_key, stored_incumbent, MutationKind, OrderToken, StoredWinner, Tie,
 };
 use crate::sqlrt::wal_table::{align_exec_to_schema, project_batch};
 
-pub const CDC_MUTATION_COL: &str = "_mfd_cdc_mutation";
-pub const CDC_ORDER_COL: &str = "_mfd_cdc_order";
-pub const CDC_SEQ_COL: &str = "_mfd_cdc_seq";
-pub const CDC_ORD_COL: &str = "_mfd_cdc_ord";
-pub const CDC_ROW_COL: &str = "_mfd_cdc_row";
+pub use mfd_cdc::{CDC_MUTATION_COL, CDC_ORDER_COL, CDC_ORD_COL, CDC_ROW_COL, CDC_SEQ_COL};
 
-const MUT_NONE: u8 = 0;
-const MUT_SNAPSHOT: u8 = 1;
-const MUT_INSERT: u8 = 2;
-const MUT_UPDATE: u8 = 3;
-const MUT_DELETE: u8 = 4;
-
-pub fn mutation_to_u8(kind: MutationKind) -> u8 {
-    match kind {
-        MutationKind::Snapshot => MUT_SNAPSHOT,
-        MutationKind::Insert => MUT_INSERT,
-        MutationKind::Update => MUT_UPDATE,
-        MutationKind::Delete => MUT_DELETE,
-    }
-}
-
-fn decode_mutation(code: u8) -> Result<Option<MutationKind>> {
-    match code {
-        MUT_NONE => Ok(None),
-        MUT_SNAPSHOT => Ok(Some(MutationKind::Snapshot)),
-        MUT_INSERT => Ok(Some(MutationKind::Insert)),
-        MUT_UPDATE => Ok(Some(MutationKind::Update)),
-        MUT_DELETE => Ok(Some(MutationKind::Delete)),
-        other => Err(DataFusionError::Internal(format!(
-            "unknown CDC mutation code {other}"
-        ))),
-    }
-}
+/// Serving padding for append WAL rows in a sidecar schema. Not a [`MutationKind`].
+const APPEND_MUTATION: i32 = 0;
 
 enum NullKey {
     Reject,
@@ -114,13 +85,7 @@ impl KeyEncoder {
 }
 
 pub fn cdc_sidecar_fields() -> Vec<Field> {
-    vec![
-        Field::new(CDC_MUTATION_COL, DataType::UInt8, false),
-        Field::new(CDC_ORDER_COL, DataType::Binary, false),
-        Field::new(CDC_SEQ_COL, DataType::UInt64, false),
-        Field::new(CDC_ORD_COL, DataType::UInt32, false),
-        Field::new(CDC_ROW_COL, DataType::UInt64, false),
-    ]
+    mfd_cdc::p5_fields()
 }
 
 pub fn cdc_sidecar_schema(user: &SchemaRef) -> SchemaRef {
@@ -130,10 +95,7 @@ pub fn cdc_sidecar_schema(user: &SchemaRef) -> SchemaRef {
 }
 
 pub fn is_cdc_sidecar_field(name: &str) -> bool {
-    matches!(
-        name,
-        CDC_MUTATION_COL | CDC_ORDER_COL | CDC_SEQ_COL | CDC_ORD_COL | CDC_ROW_COL
-    )
+    mfd_cdc::is_p5_column(name)
 }
 
 /// One stored incumbent: the slot that `beats` the other, or the row when equal.
@@ -143,7 +105,7 @@ pub struct LakeIncumbent {
     pub tombstone: bool,
 }
 
-/// Visible rows after `from_wal` then `collapse`, plus the resulting incumbents.
+/// Visible rows after P5 sidecar decode then `collapse`, plus the resulting incumbents.
 #[derive(Debug)]
 pub struct ReconcileResult {
     pub batches: Vec<RecordBatch>,
@@ -189,7 +151,7 @@ struct Fold {
     payload: Option<Payload>,
 }
 
-/// Collapse WAL onto lake with `from_wal` then `collapse`. Appends stay appends.
+/// Collapse WAL onto lake with `decode_p5_sidecar` then `collapse`. Appends stay appends.
 pub fn reconcile_cdc(
     lake: &[RecordBatch],
     wal: &[RecordBatch],
@@ -255,69 +217,64 @@ pub fn reconcile_cdc(
     if !wal.is_empty() {
         let enc = KeyEncoder::new(wal[0].schema().as_ref(), business_key_columns)?;
         for (batch_idx, batch) in wal.iter().enumerate() {
-            let mutation = uint8_col(batch, CDC_MUTATION_COL)?;
-            let order = binary_col(batch, CDC_ORDER_COL)?;
-            let seq = uint64_col(batch, CDC_SEQ_COL)?;
-            let ord = uint32_col(batch, CDC_ORD_COL)?;
-            let row_idx = uint64_col(batch, CDC_ROW_COL)?;
+            let mutation = int32_col(batch, CDC_MUTATION_COL)?;
+            let order_col = batch.column_by_name(CDC_ORDER_COL).ok_or_else(|| {
+                DataFusionError::Execution(format!("CDC column {CDC_ORDER_COL} is missing"))
+            })?;
+            let seq = int64_col(batch, CDC_SEQ_COL)?;
+            let ord = int32_col(batch, CDC_ORD_COL)?;
+            let row_idx = int64_col(batch, CDC_ROW_COL)?;
             let keys = enc.encode(batch, NullKey::Reject)?;
             for row in 0..batch.num_rows() {
-                match decode_mutation(mutation.value(row))? {
-                    None => append_rows.push((batch_idx, row)),
-                    Some(kind) => {
-                        let Some(key) = keys[row].clone() else {
-                            return Err(DataFusionError::Execution(
-                                "CDC WAL row has a null business key".into(),
-                            ));
-                        };
-                        let order = order.value(row);
-                        if order.is_empty() {
-                            return Err(DataFusionError::Execution(
-                                "CDC WAL row has an empty order token".into(),
-                            ));
-                        }
-                        let incoming = StoredWinner {
-                            order: order.to_vec(),
-                            tie: Tie {
-                                seq: seq.value(row),
-                                ordinal: ord.value(row),
-                                row: row_idx.value(row),
-                            },
-                        };
-                        let prior = fold.get(&key).cloned();
-                        let collapsed = collapse(
-                            &incoming,
-                            kind == MutationKind::Delete,
-                            prior.as_ref().and_then(|s| s.winner.as_ref()),
-                            prior.as_ref().map(|s| s.tombstone).unwrap_or(false),
-                            key.clone(),
-                        );
-                        fold.insert(
-                            key,
-                            match collapsed {
-                                mfd_cdc::Collapse::Upsert(winner) => Fold {
-                                    payload: if prior.as_ref().and_then(|s| s.winner.as_ref())
-                                        == Some(&winner)
-                                    {
-                                        prior.and_then(|s| s.payload)
-                                    } else {
-                                        Some(Payload::Wal {
-                                            batch: batch_idx,
-                                            row,
-                                        })
-                                    },
-                                    winner: Some(winner),
-                                    tombstone: false,
-                                },
-                                mfd_cdc::Collapse::Tombstone { winner, .. } => Fold {
-                                    winner: Some(winner),
-                                    tombstone: true,
-                                    payload: None,
-                                },
-                            },
-                        );
-                    }
+                if mutation.value(row) == APPEND_MUTATION {
+                    append_rows.push((batch_idx, row));
+                    continue;
                 }
+                let Some(key) = keys[row].clone() else {
+                    return Err(DataFusionError::Execution(
+                        "CDC WAL row has a null business key".into(),
+                    ));
+                };
+                let (kind, incoming) = MutationKind::decode_p5_sidecar(
+                    mutation.value(row),
+                    p5_order_bytes(order_col.as_ref(), row)?,
+                    seq.value(row),
+                    ord.value(row),
+                    row_idx.value(row),
+                )
+                .map_err(DataFusionError::Execution)?;
+                let prior = fold.get(&key).cloned();
+                let collapsed = collapse(
+                    &incoming,
+                    kind.is_delete(),
+                    prior.as_ref().and_then(|s| s.winner.as_ref()),
+                    prior.as_ref().map(|s| s.tombstone).unwrap_or(false),
+                    key.clone(),
+                );
+                fold.insert(
+                    key,
+                    match collapsed {
+                        mfd_cdc::Collapse::Upsert(winner) => Fold {
+                            payload: if prior.as_ref().and_then(|s| s.winner.as_ref())
+                                == Some(&winner)
+                            {
+                                prior.and_then(|s| s.payload)
+                            } else {
+                                Some(Payload::Wal {
+                                    batch: batch_idx,
+                                    row,
+                                })
+                            },
+                            winner: Some(winner),
+                            tombstone: false,
+                        },
+                        mfd_cdc::Collapse::Tombstone { winner, .. } => Fold {
+                            winner: Some(winner),
+                            tombstone: true,
+                            payload: None,
+                        },
+                    },
+                );
             }
         }
     }
@@ -384,7 +341,7 @@ fn user_schema_of(lake: &[RecordBatch], wal: &[RecordBatch]) -> Result<SchemaRef
     Ok(Arc::new(Schema::new(fields)))
 }
 
-/// Stored Iceberg row-slot winners. Hex `_mfd_order_token` plus tie columns.
+/// Stored Iceberg row-slot winners from the P5 sidecar. Missing ties fail closed.
 /// A lake row without those columns has no stored winner.
 pub fn lake_winners_from_batches(
     batches: &[RecordBatch],
@@ -396,16 +353,22 @@ pub fn lake_winners_from_batches(
     let mut encoder: Option<KeyEncoder> = None;
     let mut winners = BTreeMap::new();
     for batch in batches {
-        let Some(token_col) = batch.column_by_name("_mfd_order_token") else {
+        let has_any_p5 = batch
+            .schema()
+            .fields()
+            .iter()
+            .any(|field| mfd_cdc::is_p5_column(field.name()));
+        if !has_any_p5 {
+            // Append lake files have no P5 sidecar (P10). CDC files decode below.
             continue;
-        };
-        let token = token_col
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .ok_or_else(|| DataFusionError::Execution("_mfd_order_token must be Utf8".into()))?;
-        let seq = required_i64_col(batch, "_mfd_tie_seq")?;
-        let ord = required_i32_col(batch, "_mfd_tie_ordinal")?;
-        let row_idx = required_i64_col(batch, "_mfd_tie_row")?;
+        }
+        let token = batch.column_by_name(CDC_ORDER_COL).ok_or_else(|| {
+            DataFusionError::Execution(format!("CDC column {CDC_ORDER_COL} is missing"))
+        })?;
+        let mutation = int32_col(batch, CDC_MUTATION_COL)?;
+        let seq = int64_col(batch, CDC_SEQ_COL)?;
+        let ord = int32_col(batch, CDC_ORD_COL)?;
+        let row_idx = int64_col(batch, CDC_ROW_COL)?;
         let enc = match encoder.as_ref() {
             Some(enc) => enc,
             None => {
@@ -421,35 +384,38 @@ pub fn lake_winners_from_batches(
             let Some(key) = keys[row].clone() else {
                 continue;
             };
-            if token.is_null(row) {
-                continue;
-            }
-            let hex_token = token.value(row);
-            if hex_token.is_empty()
-                || hex_token.len() % 2 != 0
-                || !hex_token.bytes().all(|b| b.is_ascii_hexdigit())
+            if token.is_null(row)
+                || mutation.is_null(row)
+                || seq.is_null(row)
+                || ord.is_null(row)
+                || row_idx.is_null(row)
             {
-                return Err(DataFusionError::Execution(format!(
-                    "CDC order token '{hex_token}' is not fixed-width hex"
-                )));
+                return Err(DataFusionError::Execution(
+                    "CDC lake row is missing a P5 sidecar value".into(),
+                ));
             }
-            let order = hex::decode(hex_token).map_err(|err| {
-                DataFusionError::Execution(format!("CDC order token '{hex_token}': {err}"))
-            })?;
-            let incoming = StoredWinner {
-                order,
-                tie: Tie {
-                    seq: seq.value(row) as u64,
-                    ordinal: ord.value(row) as u32,
-                    row: row_idx.value(row) as u64,
-                },
-            };
-            let replace = winners
-                .get(&key)
-                .map(|seen| beats(&incoming, seen))
-                .unwrap_or(true);
-            if replace {
-                winners.insert(key, incoming);
+            let (kind, incoming) = MutationKind::decode_p5_sidecar(
+                mutation.value(row),
+                p5_order_bytes(token.as_ref(), row)?,
+                seq.value(row),
+                ord.value(row),
+                row_idx.value(row),
+            )
+            .map_err(DataFusionError::Execution)?;
+            let incumbent = winners.get(&key).cloned();
+            match collapse(
+                &incoming,
+                kind.is_delete(),
+                incumbent.as_ref(),
+                false,
+                key.clone(),
+            ) {
+                mfd_cdc::Collapse::Upsert(winner) => {
+                    winners.insert(key, winner);
+                }
+                mfd_cdc::Collapse::Tombstone { .. } => {
+                    winners.remove(&key);
+                }
             }
         }
     }
@@ -524,67 +490,64 @@ fn take_rows(batches: &[RecordBatch], keep: &[(usize, usize)]) -> Result<Vec<Rec
     Ok(out)
 }
 
-fn required_i64_col<'a>(batch: &'a RecordBatch, name: &str) -> Result<&'a Int64Array> {
-    batch
-        .column_by_name(name)
-        .and_then(|c| c.as_any().downcast_ref::<Int64Array>())
-        .ok_or_else(|| DataFusionError::Execution(format!("CDC lake row is missing {name}")))
-}
-
-fn required_i32_col<'a>(batch: &'a RecordBatch, name: &str) -> Result<&'a Int32Array> {
+fn int32_col<'a>(batch: &'a RecordBatch, name: &str) -> Result<&'a Int32Array> {
     batch
         .column_by_name(name)
         .and_then(|c| c.as_any().downcast_ref::<Int32Array>())
-        .ok_or_else(|| DataFusionError::Execution(format!("CDC lake row is missing {name}")))
+        .ok_or_else(|| DataFusionError::Execution(format!("CDC column {name} must be Int32")))
 }
 
-fn uint8_col<'a>(batch: &'a RecordBatch, name: &str) -> Result<&'a UInt8Array> {
+fn int64_col<'a>(batch: &'a RecordBatch, name: &str) -> Result<&'a Int64Array> {
     batch
         .column_by_name(name)
-        .and_then(|c| c.as_any().downcast_ref::<UInt8Array>())
-        .ok_or_else(|| DataFusionError::Internal(format!("missing CDC column {name}")))
+        .and_then(|c| c.as_any().downcast_ref::<Int64Array>())
+        .ok_or_else(|| DataFusionError::Execution(format!("CDC column {name} must be Int64")))
 }
 
-fn binary_col<'a>(batch: &'a RecordBatch, name: &str) -> Result<&'a BinaryArray> {
-    batch
-        .column_by_name(name)
-        .and_then(|c| c.as_any().downcast_ref::<BinaryArray>())
-        .ok_or_else(|| DataFusionError::Internal(format!("missing CDC column {name}")))
+fn p5_order_bytes(col: &dyn Array, row: usize) -> Result<&[u8]> {
+    mfd_cdc::p5_order_bytes(col, row).map_err(|err| DataFusionError::Execution(err.to_string()))
 }
 
-fn uint64_col<'a>(batch: &'a RecordBatch, name: &str) -> Result<&'a UInt64Array> {
-    batch
-        .column_by_name(name)
-        .and_then(|c| c.as_any().downcast_ref::<UInt64Array>())
-        .ok_or_else(|| DataFusionError::Internal(format!("missing CDC column {name}")))
+fn sidecar_tie_cols(
+    seq: u64,
+    ordinal: u32,
+    row_base: u64,
+    rows: usize,
+) -> Result<(Int64Array, Int32Array, Int64Array)> {
+    let seq =
+        mfd_cdc::p5_tie_seq(seq).map_err(|err| DataFusionError::Execution(err.to_string()))?;
+    let ordinal =
+        mfd_cdc::p5_tie_ord(ordinal).map_err(|err| DataFusionError::Execution(err.to_string()))?;
+    let row_base =
+        mfd_cdc::p5_tie_row(row_base).map_err(|err| DataFusionError::Execution(err.to_string()))?;
+    Ok((
+        Int64Array::from(vec![seq; rows]),
+        Int32Array::from(vec![ordinal; rows]),
+        Int64Array::from((row_base..row_base + rows as i64).collect::<Vec<_>>()),
+    ))
 }
 
-fn uint32_col<'a>(batch: &'a RecordBatch, name: &str) -> Result<&'a UInt32Array> {
-    batch
-        .column_by_name(name)
-        .and_then(|c| c.as_any().downcast_ref::<UInt32Array>())
-        .ok_or_else(|| DataFusionError::Internal(format!("missing CDC column {name}")))
-}
-
-pub fn append_sidecar_none(seq: u64, ordinal: u32, row_base: u64, rows: usize) -> Vec<ArrayRef> {
-    vec![
-        Arc::new(UInt8Array::from(vec![MUT_NONE; rows])),
-        Arc::new(BinaryArray::from_iter_values(std::iter::repeat_n(
-            [].as_slice(),
-            rows,
-        ))),
-        Arc::new(UInt64Array::from(vec![seq; rows])),
-        Arc::new(UInt32Array::from(vec![ordinal; rows])),
-        Arc::new(UInt64Array::from(
-            (row_base..row_base + rows as u64).collect::<Vec<_>>(),
-        )),
-    ]
+pub fn append_sidecar_none(
+    seq: u64,
+    ordinal: u32,
+    row_base: u64,
+    rows: usize,
+) -> Result<Vec<ArrayRef>> {
+    let (seq_col, ord_col, row_col) = sidecar_tie_cols(seq, ordinal, row_base, rows)?;
+    Ok(mfd_cdc::p5_sidecar_columns(
+        Int32Array::from(vec![APPEND_MUTATION; rows]),
+        BinaryArray::from_iter_values(std::iter::repeat_n([].as_slice(), rows)),
+        seq_col,
+        ord_col,
+        row_col,
+    )
+    .into())
 }
 
 pub fn attach_cdc_sidecar(
     batch: RecordBatch,
     mutations: &[MutationKind],
-    order_tokens: &[Vec<u8>],
+    order_tokens: &[OrderToken],
     seq: u64,
     ordinal: u32,
     row_base: u64,
@@ -595,22 +558,21 @@ pub fn attach_cdc_sidecar(
             "CDC sidecar row count does not match Arrow batch".into(),
         ));
     }
+    let (seq_col, ord_col, row_col) = sidecar_tie_cols(seq, ordinal, row_base, rows)?;
     let mut cols: Vec<ArrayRef> = batch.columns().to_vec();
-    cols.push(Arc::new(UInt8Array::from(
-        mutations
-            .iter()
-            .copied()
-            .map(mutation_to_u8)
-            .collect::<Vec<_>>(),
-    )));
-    cols.push(Arc::new(BinaryArray::from_iter_values(
-        order_tokens.iter().map(|t| t.as_slice()),
-    )));
-    cols.push(Arc::new(UInt64Array::from(vec![seq; rows])));
-    cols.push(Arc::new(UInt32Array::from(vec![ordinal; rows])));
-    cols.push(Arc::new(UInt64Array::from(
-        (row_base..row_base + rows as u64).collect::<Vec<_>>(),
-    )));
+    cols.extend(mfd_cdc::p5_sidecar_columns(
+        Int32Array::from(
+            mutations
+                .iter()
+                .copied()
+                .map(MutationKind::to_arrow_i32)
+                .collect::<Vec<_>>(),
+        ),
+        BinaryArray::from_iter_values(order_tokens.iter().map(|t| t.as_bytes())),
+        seq_col,
+        ord_col,
+        row_col,
+    ));
     let schema = cdc_sidecar_schema(&batch.schema());
     RecordBatch::try_new(schema, cols)
         .map_err(|err| DataFusionError::ArrowError(Box::new(err), None))
@@ -624,7 +586,7 @@ pub fn attach_append_sidecar(
 ) -> Result<RecordBatch> {
     let rows = batch.num_rows();
     let mut cols: Vec<ArrayRef> = batch.columns().to_vec();
-    cols.extend(append_sidecar_none(seq, ordinal, row_base, rows));
+    cols.extend(append_sidecar_none(seq, ordinal, row_base, rows)?);
     let schema = cdc_sidecar_schema(&batch.schema());
     RecordBatch::try_new(schema, cols)
         .map_err(|err| DataFusionError::ArrowError(Box::new(err), None))
@@ -704,7 +666,7 @@ impl CdcReconcileExec {
                 .map(|(key, winner)| {
                     (
                         key.clone(),
-                        winner.order.clone(),
+                        winner.order.as_bytes().to_vec(),
                         winner.tie.seq,
                         winner.tie.ordinal,
                         winner.tie.row,
@@ -732,15 +694,12 @@ impl CdcReconcileExec {
             .stored
             .into_iter()
             .map(|(key, order, seq, ordinal, row)| {
-                (
-                    key,
-                    StoredWinner {
-                        order,
-                        tie: Tie { seq, ordinal, row },
-                    },
-                )
+                let order = OrderToken::new(order).map_err(|err| {
+                    DataFusionError::Internal(format!("CdcReconcileExec stored token: {err}"))
+                })?;
+                Ok((key, StoredWinner::new(order, Tie { seq, ordinal, row })))
             })
-            .collect();
+            .collect::<Result<BTreeMap<_, _>>>()?;
         Ok(Arc::new(Self::try_new(
             children[0].clone(),
             children[1].clone(),
@@ -886,7 +845,8 @@ pub fn wrap_limit(
 mod tests {
     use super::*;
     use crate::sqlrt::stream_plan::StreamingBatchesExec;
-    use arrow::array::{Int64Array, StringArray};
+    use arrow::array::{Int64Array, LargeBinaryArray, StringArray};
+    use arrow::datatypes::DataType;
     use datafusion::prelude::SessionContext;
 
     fn user_schema() -> SchemaRef {
@@ -922,7 +882,7 @@ mod tests {
         attach_cdc_sidecar(
             row(id, name, amount),
             &[mutation],
-            &[vec![order]],
+            &[OrderToken::new(vec![order]).unwrap()],
             seq,
             ordinal,
             row_i,
@@ -931,10 +891,10 @@ mod tests {
     }
 
     fn stored(order: u8, seq: u64, ordinal: u32, row: u64) -> StoredWinner {
-        StoredWinner {
-            order: vec![order],
-            tie: Tie { seq, ordinal, row },
-        }
+        StoredWinner::new(
+            OrderToken::new(vec![order]).unwrap(),
+            Tie { seq, ordinal, row },
+        )
     }
 
     fn id_key(id: i64) -> Vec<u8> {
@@ -1146,7 +1106,7 @@ mod tests {
         let out = merge(&[], &wal, &incumbents_from_slots(&BTreeMap::new(), &tomb));
         assert_eq!(n_rows(&out.batches), 0);
         assert!(out.incumbents[&id_key(1)].tombstone);
-        assert_eq!(out.incumbents[&id_key(1)].winner.order, vec![10]);
+        assert_eq!(out.incumbents[&id_key(1)].winner.order.as_bytes(), &[10]);
     }
 
     #[test]
@@ -1162,7 +1122,7 @@ mod tests {
         assert_eq!(names(&out.batches), vec!["alpha".to_string()]);
         let inc = &out.incumbents[&id_key(1)];
         assert!(!inc.tombstone);
-        assert_eq!(inc.winner.order, vec![10]);
+        assert_eq!(inc.winner.order.as_bytes(), &[10]);
     }
 
     #[test]
@@ -1334,7 +1294,7 @@ mod tests {
             attach_cdc_sidecar(
                 uuid_batch(id, "old"),
                 &[MutationKind::Update],
-                &[vec![1]],
+                &[mfd_cdc::OrderToken::new(vec![1]).unwrap()],
                 1,
                 0,
                 0,
@@ -1343,7 +1303,7 @@ mod tests {
             attach_cdc_sidecar(
                 uuid_batch(id, "new"),
                 &[MutationKind::Update],
-                &[vec![2]],
+                &[mfd_cdc::OrderToken::new(vec![2]).unwrap()],
                 2,
                 1,
                 0,
@@ -1377,7 +1337,7 @@ mod tests {
             attach_cdc_sidecar(
                 batch("a\x1f", "b", "left"),
                 &[MutationKind::Insert],
-                &[vec![1]],
+                &[mfd_cdc::OrderToken::new(vec![1]).unwrap()],
                 1,
                 0,
                 0,
@@ -1386,7 +1346,7 @@ mod tests {
             attach_cdc_sidecar(
                 batch("a", "\x1fb", "right"),
                 &[MutationKind::Insert],
-                &[vec![1]],
+                &[mfd_cdc::OrderToken::new(vec![1]).unwrap()],
                 1,
                 1,
                 0,
@@ -1428,7 +1388,15 @@ mod tests {
             ],
         )
         .unwrap();
-        let wal = attach_cdc_sidecar(batch, &[MutationKind::Insert], &[vec![1]], 1, 0, 0).unwrap();
+        let wal = attach_cdc_sidecar(
+            batch,
+            &[MutationKind::Insert],
+            &[mfd_cdc::OrderToken::new(vec![1]).unwrap()],
+            1,
+            0,
+            0,
+        )
+        .unwrap();
         let err = reconcile_cdc(&[], &[wal], &BTreeMap::new(), &["id".into()]).unwrap_err();
         assert!(err.to_string().contains("null business key"), "{err}");
     }
@@ -1437,7 +1405,7 @@ mod tests {
     fn unknown_mutation_code_is_error() {
         let mut wal = cdc_row(1, "a", 1, MutationKind::Insert, 1, 1, 0, 0);
         let mut cols = wal.columns().to_vec();
-        cols[3] = Arc::new(UInt8Array::from(vec![99u8]));
+        cols[3] = Arc::new(Int32Array::from(vec![99i32]));
         wal = RecordBatch::try_new(wal.schema(), cols).unwrap();
         let err = reconcile_cdc(&[], &[wal], &BTreeMap::new(), &["id".into()]).unwrap_err();
         assert!(err.to_string().contains("unknown CDC mutation"), "{err}");
@@ -1454,15 +1422,52 @@ mod tests {
     }
 
     #[test]
-    fn lake_malformed_order_token_is_error() {
+    fn from_wal_p5_sidecar_round_trips_stored_winner() {
+        let meta = crate::plugins::cdc::WalRowMeta::new(
+            MutationKind::Update,
+            b"e".to_vec(),
+            OrderToken::new(vec![0xab, 0xcd]).unwrap(),
+        );
+        let event = crate::plugins::cdc::CdcEvent::from_wal(
+            &meta,
+            Tie {
+                seq: 9,
+                ordinal: 3,
+                row: 7,
+            },
+        );
+        let batch = attach_cdc_sidecar(
+            row(1, "a", 1),
+            &[event.mutation],
+            &[event.order.clone()],
+            9,
+            3,
+            7,
+        )
+        .unwrap();
+        let (kind, winner) = MutationKind::decode_p5_sidecar(
+            int32_col(&batch, CDC_MUTATION_COL).unwrap().value(0),
+            p5_order_bytes(batch.column_by_name(CDC_ORDER_COL).unwrap().as_ref(), 0).unwrap(),
+            int64_col(&batch, CDC_SEQ_COL).unwrap().value(0),
+            int32_col(&batch, CDC_ORD_COL).unwrap().value(0),
+            int64_col(&batch, CDC_ROW_COL).unwrap().value(0),
+        )
+        .unwrap();
+        assert_eq!(kind, event.mutation);
+        assert_eq!(winner, event.stored_winner().unwrap());
+    }
+
+    #[test]
+    fn lake_large_binary_order_decodes_as_p5() {
         let schema = Arc::new(Schema::new(vec![
             Field::new("id", DataType::Int64, true),
             Field::new("name", DataType::Utf8, true),
             Field::new("amount", DataType::Int64, true),
-            Field::new("_mfd_order_token", DataType::Utf8, true),
-            Field::new("_mfd_tie_seq", DataType::Int64, true),
-            Field::new("_mfd_tie_ordinal", DataType::Int32, true),
-            Field::new("_mfd_tie_row", DataType::Int64, true),
+            Field::new(CDC_MUTATION_COL, DataType::Int32, true),
+            Field::new(CDC_ORDER_COL, DataType::LargeBinary, true),
+            Field::new(CDC_SEQ_COL, DataType::Int64, true),
+            Field::new(CDC_ORD_COL, DataType::Int32, true),
+            Field::new(CDC_ROW_COL, DataType::Int64, true),
         ]));
         let lake = RecordBatch::try_new(
             schema,
@@ -1470,7 +1475,44 @@ mod tests {
                 Arc::new(Int64Array::from(vec![1])),
                 Arc::new(StringArray::from(vec!["a"])),
                 Arc::new(Int64Array::from(vec![1])),
-                Arc::new(StringArray::from(vec!["zz"])),
+                Arc::new(Int32Array::from(vec![MutationKind::Insert.to_arrow_i32()])),
+                Arc::new(LargeBinaryArray::from_iter_values(std::iter::once(
+                    [0xab_u8].as_slice(),
+                ))),
+                Arc::new(Int64Array::from(vec![1])),
+                Arc::new(Int32Array::from(vec![0])),
+                Arc::new(Int64Array::from(vec![0])),
+            ],
+        )
+        .unwrap();
+        let winners = lake_winners_from_batches(&[lake], &["id".into()]).unwrap();
+        assert_eq!(
+            winners[&id_key(1)].order.as_bytes(),
+            &[0xab],
+            "Iceberg Binary scans as LargeBinary; decode_p5_sidecar still owns the token"
+        );
+    }
+
+    #[test]
+    fn lake_malformed_order_token_is_error() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, true),
+            Field::new("name", DataType::Utf8, true),
+            Field::new("amount", DataType::Int64, true),
+            Field::new(CDC_MUTATION_COL, DataType::Int32, true),
+            Field::new(CDC_ORDER_COL, DataType::Binary, true),
+            Field::new(CDC_SEQ_COL, DataType::Int64, true),
+            Field::new(CDC_ORD_COL, DataType::Int32, true),
+            Field::new(CDC_ROW_COL, DataType::Int64, true),
+        ]));
+        let lake = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from(vec![1])),
+                Arc::new(StringArray::from(vec!["a"])),
+                Arc::new(Int64Array::from(vec![1])),
+                Arc::new(Int32Array::from(vec![MutationKind::Insert.to_arrow_i32()])),
+                Arc::new(BinaryArray::from_iter_values(std::iter::once(&[] as &[u8]))),
                 Arc::new(Int64Array::from(vec![1])),
                 Arc::new(Int32Array::from(vec![0])),
                 Arc::new(Int64Array::from(vec![0])),
@@ -1478,7 +1520,10 @@ mod tests {
         )
         .unwrap();
         let err = lake_winners_from_batches(&[lake], &["id".into()]).unwrap_err();
-        assert!(err.to_string().contains("not fixed-width hex"), "{err}");
+        assert!(
+            err.to_string().contains("order token") || err.to_string().contains("non-empty"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -1498,9 +1543,13 @@ mod tests {
         assert!(!prod.contains("drop_unseen_winners"));
         assert!(!prod.contains("zero_winner"));
         assert!(prod.contains("CDC_SEQ_COL"));
-        assert!(prod.contains("_mfd_cdc_seq"));
+        let cdc = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/crates/mfd-cdc/src/lib.rs"
+        ));
+        assert!(cdc.contains("pub const CDC_SEQ_COL: &str = \"_mfd_cdc_seq\""));
         assert!(prod.contains("struct KeyEncoder"));
-        assert!(prod.contains("fn decode_mutation"));
+        assert!(prod.contains("decode_p5_sidecar"));
         assert!(prod.contains("NullKey::Reject"));
         assert!(prod.contains("Distribution::SinglePartition"));
         assert!(prod.contains("MemoryConsumer"));
@@ -1509,7 +1558,18 @@ mod tests {
         assert!(prod.contains("fn reconcile_cdc"));
         assert!(prod.contains("fn incumbents_from_slots"));
         assert!(prod.contains("fn incumbents_from_stored"));
-        assert!(!prod.contains("CdcEvent::from_wal"));
+        assert!(prod.contains("fn lake_winners_from_batches"));
+        assert!(prod.contains("decode_p5_sidecar"));
+        assert!(!prod.contains("fn decode_mutation"));
+        assert!(!prod.contains("mutation_to_u8"));
+        assert!(!prod.contains("DataType::UInt8"));
         assert!(!prod.contains("collapse_event"));
+        assert!(prod.contains("p5_fields"));
+        assert!(prod.contains("is_p5_column"));
+        assert!(prod.contains("p5_order_bytes"));
+        assert!(prod.contains("mfd_cdc::p5_order_bytes"));
+        assert!(prod.contains("p5_sidecar_columns"));
+        assert!(prod.contains("APPEND_MUTATION"));
+        assert!(prod.contains("Not a [`MutationKind`]") || prod.contains("Not a MutationKind"));
     }
 }

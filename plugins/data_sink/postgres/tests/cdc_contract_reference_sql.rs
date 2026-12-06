@@ -15,19 +15,19 @@ use mfd_runtime_sdk::plugins::cdc::*;
 use mfd_runtime_sdk::progress::OffsetKey;
 use mfd_runtime_sdk::sink_compat::segment_file::{PartitionKey, SegmentFile, WalPayload};
 
-fn incoming(order: Vec<u8>) -> mfd_cdc::StoredWinner {
-    mfd_cdc::StoredWinner {
+fn incoming(order: mfd_cdc::OrderToken) -> mfd_cdc::StoredWinner {
+    mfd_cdc::StoredWinner::new(
         order,
-        tie: mfd_cdc::Tie {
+        mfd_cdc::Tie {
             seq: 1,
             ordinal: 0,
             row: 0,
         },
-    }
+    )
 }
 
 fn incoming_hex(hex: &str) -> mfd_cdc::StoredWinner {
-    incoming(hex::decode(hex).expect("hex"))
+    incoming(mfd_cdc::OrderToken::new(hex::decode(hex).expect("hex")).unwrap())
 }
 
 fn temp_dir() -> std::path::PathBuf {
@@ -90,8 +90,8 @@ fn bulk_apply_row(
     CdcApplyRow {
         metadata: CdcApplyRowMetadata {
             mutation,
-            event_id: format!("event-{ordinal}").into_bytes(),
-            order_token: vec![token],
+            event_id: mfd_cdc::EventId::from(format!("event-{ordinal}").into_bytes()),
+            order_token: mfd_cdc::OrderToken::new(vec![token]).unwrap(),
             tie: mfd_cdc::Tie {
                 seq: 1,
                 ordinal: 0,
@@ -123,10 +123,10 @@ fn reference_path_ddl_order_token_column() {
     let sql = ddl_add_order_token_column::<PostgresCdcBackend>("\"public\".\"users\"");
     assert_eq!(
         sql,
-        "ALTER TABLE \"public\".\"users\" ADD COLUMN IF NOT EXISTS \"_mfd_order_token\" BYTEA;\n\
-         ALTER TABLE \"public\".\"users\" ADD COLUMN IF NOT EXISTS \"_mfd_tie_seq\" BIGINT;\n\
-         ALTER TABLE \"public\".\"users\" ADD COLUMN IF NOT EXISTS \"_mfd_tie_ordinal\" INTEGER;\n\
-         ALTER TABLE \"public\".\"users\" ADD COLUMN IF NOT EXISTS \"_mfd_tie_row\" BIGINT"
+        "ALTER TABLE \"public\".\"users\" ADD COLUMN IF NOT EXISTS \"_mfd_cdc_order\" BYTEA;\n\
+         ALTER TABLE \"public\".\"users\" ADD COLUMN IF NOT EXISTS \"_mfd_cdc_seq\" BIGINT;\n\
+         ALTER TABLE \"public\".\"users\" ADD COLUMN IF NOT EXISTS \"_mfd_cdc_ord\" INTEGER;\n\
+         ALTER TABLE \"public\".\"users\" ADD COLUMN IF NOT EXISTS \"_mfd_cdc_row\" BIGINT"
     );
 }
 
@@ -136,15 +136,15 @@ fn reference_path_ddl_tombstone_table() {
         "\"public\".\"_mfd_tombstones_users\"",
         &[("id".to_string(), "BIGINT")],
     );
-    assert!(sql.contains("\"_mfd_order_token\" BYTEA NOT NULL"));
-    assert!(sql.contains("\"_mfd_tie_seq\" BIGINT NOT NULL"));
+    assert!(sql.contains("\"_mfd_cdc_order\" BYTEA NOT NULL"));
+    assert!(sql.contains("\"_mfd_cdc_seq\" BIGINT NOT NULL"));
     assert!(sql.contains("PRIMARY KEY (\"id\")"));
 }
 
 #[test]
 fn reference_path_upsert_sql_has_stale_write_guard() {
     let incoming = mfd_cdc::StoredWinner {
-        order: vec![0, 0, 0, 0, 0, 0, 0, 1],
+        order: mfd_cdc::OrderToken::new(vec![0, 0, 0, 0, 0, 0, 0, 1]).unwrap(),
         tie: mfd_cdc::Tie {
             seq: 1,
             ordinal: 0,
@@ -157,7 +157,7 @@ fn reference_path_upsert_sql_has_stale_write_guard() {
         &[
             "\"id\"".to_string(),
             "\"name\"".to_string(),
-            "\"_mfd_order_token\"".to_string(),
+            "\"_mfd_cdc_order\"".to_string(),
         ],
         &[
             "1".to_string(),
@@ -169,13 +169,13 @@ fn reference_path_upsert_sql_has_stale_write_guard() {
     );
     assert!(sql.starts_with("BEGIN;"));
     assert!(sql.ends_with("COMMIT;"));
-    assert!(sql.contains("_mfd_tie_seq"));
+    assert!(sql.contains("_mfd_cdc_seq"));
 }
 
 #[test]
 fn reference_path_delete_sql_writes_tombstone() {
     let incoming = mfd_cdc::StoredWinner {
-        order: vec![0, 0, 0, 0, 0, 0, 0, 2],
+        order: mfd_cdc::OrderToken::new(vec![0, 0, 0, 0, 0, 0, 0, 2]).unwrap(),
         tie: mfd_cdc::Tie {
             seq: 1,
             ordinal: 0,
@@ -192,7 +192,7 @@ fn reference_path_delete_sql_writes_tombstone() {
     );
     assert!(sql.starts_with("BEGIN;"));
     assert!(sql.contains("ON CONFLICT"));
-    assert!(sql.contains("_mfd_tie_seq"));
+    assert!(sql.contains("_mfd_cdc_seq"));
 }
 
 #[test]
@@ -221,17 +221,17 @@ fn reference_path_full_lifecycle_insert_update_delete() {
             WalRowMeta::new(
                 MutationKind::Insert,
                 b"lsn:100".to_vec(),
-                vec![0, 0, 0, 100],
+                mfd_cdc::OrderToken::new(vec![0, 0, 0, 100]).unwrap(),
             ),
             WalRowMeta::new(
                 MutationKind::Update,
                 b"lsn:101".to_vec(),
-                vec![0, 0, 0, 101],
+                mfd_cdc::OrderToken::new(vec![0, 0, 0, 101]).unwrap(),
             ),
             WalRowMeta::new(
                 MutationKind::Delete,
                 b"lsn:102".to_vec(),
-                vec![0, 0, 0, 102],
+                mfd_cdc::OrderToken::new(vec![0, 0, 0, 102]).unwrap(),
             ),
         ],
     };
@@ -263,7 +263,7 @@ fn reference_path_full_lifecycle_insert_update_delete() {
                     &[
                         "\"id\"".to_string(),
                         "\"name\"".to_string(),
-                        "\"_mfd_order_token\"".to_string(),
+                        "\"_mfd_cdc_order\"".to_string(),
                     ],
                     &[
                         format!("{}", i + 1),
@@ -303,7 +303,7 @@ fn reference_path_replay_and_stale_write_invariants() {
         &[
             "\"id\"".to_string(),
             "\"name\"".to_string(),
-            "\"_mfd_order_token\"".to_string(),
+            "\"_mfd_cdc_order\"".to_string(),
         ],
         &[
             "1".to_string(),
@@ -319,7 +319,7 @@ fn reference_path_replay_and_stale_write_invariants() {
         &[
             "\"id\"".to_string(),
             "\"name\"".to_string(),
-            "\"_mfd_order_token\"".to_string(),
+            "\"_mfd_cdc_order\"".to_string(),
         ],
         &[
             "1".to_string(),
@@ -330,7 +330,7 @@ fn reference_path_replay_and_stale_write_invariants() {
         &winner,
     );
     assert_eq!(sql1, sql2);
-    assert!(sql1.contains("_mfd_tie_seq"));
+    assert!(sql1.contains("_mfd_cdc_seq"));
 
     let delete_sql = delete_if_newer_sql::<PostgresCdcBackend>(
         fq_table,
@@ -340,7 +340,7 @@ fn reference_path_replay_and_stale_write_invariants() {
         &["BIGINT".to_string()],
         &winner,
     );
-    assert!(delete_sql.contains("_mfd_tie_seq"));
+    assert!(delete_sql.contains("_mfd_cdc_seq"));
 }
 
 #[test]
@@ -367,7 +367,7 @@ fn reference_bulk_path_generates_one_set_based_apply_for_mixed_rows() {
     assert!(sql.copy_into_stage.ends_with("WITH (FORMAT text)"));
     assert!(!sql.materialize_winners.contains("ROW_NUMBER()"));
     assert!(sql.materialize_winners.contains("SELECT * FROM pg_temp."));
-    assert!(sql.apply_winners.contains("_mfd_cdc_tie_seq"));
+    assert!(sql.apply_winners.contains("_mfd_cdc_seq"));
     assert_eq!(
         sql.apply_winners
             .matches("INSERT INTO \"public\".\"users\" AS target")

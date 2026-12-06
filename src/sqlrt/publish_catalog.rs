@@ -1,7 +1,7 @@
 //! One Manifold catalog sequence for Iceberg and warehouse publishes.
 //! Query and serve pin `[align_start, tip]` on this sequence once.
 
-use mfd_cdc::{append_entry, CatalogEntry, RangeBoundary};
+use mfd_cdc::{append_entry, CatalogEntry, IngestBatchId, RangeBoundary};
 
 use crate::sqlrt::read_boundary::pin_catalog_range;
 
@@ -70,7 +70,10 @@ mod tests {
             for _ in 0..2 {
                 scope.spawn(|| {
                     let mut entries = catalog.lock().expect("catalog");
-                    append_entry(&mut entries, vec![RangeBoundary::Ingest(1)]);
+                    append_entry(
+                        &mut entries,
+                        vec![RangeBoundary::Ingest(IngestBatchId::new(1).unwrap())],
+                    );
                 });
             }
         });
@@ -83,15 +86,15 @@ mod tests {
 
     #[test]
     fn iceberg_and_warehouse_publish_get_distinct_seqs() {
-        let iceberg = publish(vec![RangeBoundary::Ingest(1)]);
-        let warehouse = publish(vec![RangeBoundary::Ingest(2)]);
+        let iceberg = publish(vec![RangeBoundary::Ingest(IngestBatchId::new(1).unwrap())]);
+        let warehouse = publish(vec![RangeBoundary::Ingest(IngestBatchId::new(2).unwrap())]);
         assert_eq!((iceberg, warehouse), (1, 2));
         assert_eq!(entries().len(), 2);
     }
 
     #[test]
     fn missing_pin_keeps_the_previous_range() {
-        publish(vec![RangeBoundary::Ingest(9)]);
+        publish(vec![RangeBoundary::Ingest(IngestBatchId::new(9).unwrap())]);
         assert_eq!(pin_or_keep(1), (1, 1));
         with_state(|state| state.entries.clear());
         assert_eq!(pin_or_keep(7), (1, 1));

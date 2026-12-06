@@ -3,9 +3,7 @@ use async_trait::async_trait;
 use dashmap::DashSet;
 use datafusion::execution::SendableRecordBatchStream;
 use futures::StreamExt;
-use once_cell::sync::Lazy;
-use serde_derive::Deserialize;
-use mfd_runtime_sdk::discover::{OutputMetadata, ManifoldDataType};
+use mfd_runtime_sdk::discover::{ManifoldDataType, OutputMetadata};
 use mfd_runtime_sdk::plugins::alter_ddl::{
     dest_table_name, missing_published_columns, published_columns_folded,
     require_published_columns_live, DestPublishCache, IdentCase, InstalledDestSchema,
@@ -14,6 +12,8 @@ use mfd_runtime_sdk::plugins::alter_ddl::{
 use mfd_runtime_sdk::plugins::DataSink;
 use mfd_runtime_sdk::sink_compat::BufferChunker;
 use mfd_runtime_sdk::ManifoldConfig;
+use once_cell::sync::Lazy;
+use serde_derive::Deserialize;
 use tiberius::{Client, Config as TibConfig};
 use tokio::net::TcpStream;
 use tokio_util::compat::TokioAsyncWriteCompatExt;
@@ -52,11 +52,15 @@ impl super::cdc_apply::CdcApplyBackend for SynapseCdcBackend {
 
     fn ddl_add_order_token_column(fq_table: &str) -> String {
         format!(
-            "ALTER TABLE {fq_table} ADD [_mfd_order_token] {};\n\
-             ALTER TABLE {fq_table} ADD [_mfd_tie_seq] BIGINT;\n\
-             ALTER TABLE {fq_table} ADD [_mfd_tie_ordinal] INT;\n\
-             ALTER TABLE {fq_table} ADD [_mfd_tie_row] BIGINT",
+            "ALTER TABLE {fq_table} ADD [{}] {};\n\
+             ALTER TABLE {fq_table} ADD [{}] BIGINT;\n\
+             ALTER TABLE {fq_table} ADD [{}] INT;\n\
+             ALTER TABLE {fq_table} ADD [{}] BIGINT",
+            mfd_cdc::CDC_ORDER_COL,
             Self::ORDER_TOKEN_TYPE,
+            mfd_cdc::CDC_SEQ_COL,
+            mfd_cdc::CDC_ORD_COL,
+            mfd_cdc::CDC_ROW_COL,
         )
     }
 
@@ -71,12 +75,13 @@ impl super::cdc_apply::CdcApplyBackend for SynapseCdcBackend {
             })
             .collect::<Vec<_>>();
         column_defs.push(format!(
-            "[_mfd_order_token] {} NOT NULL",
+            "[{}] {} NOT NULL",
+            mfd_cdc::CDC_ORDER_COL,
             Self::ORDER_TOKEN_TYPE
         ));
-        column_defs.push("[_mfd_tie_seq] BIGINT NOT NULL".to_string());
-        column_defs.push("[_mfd_tie_ordinal] INT NOT NULL".to_string());
-        column_defs.push("[_mfd_tie_row] BIGINT NOT NULL".to_string());
+        column_defs.push(format!("[{}] BIGINT NOT NULL", mfd_cdc::CDC_SEQ_COL));
+        column_defs.push(format!("[{}] INT NOT NULL", mfd_cdc::CDC_ORD_COL));
+        column_defs.push(format!("[{}] BIGINT NOT NULL", mfd_cdc::CDC_ROW_COL));
         let primary_key = business_key_cols
             .iter()
             .map(|(name, _)| format!("[{}]", name.replace(']', "]]")))

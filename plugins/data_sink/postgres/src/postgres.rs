@@ -54,16 +54,13 @@ impl crate::cdc_apply::CdcApplyBackend for PostgresCdcBackend {
         let update_set = all_col_names
             .iter()
             .filter(|name| {
-                !business_key_names.contains(name) && name.as_str() != "\"_mfd_order_token\""
+                !business_key_names.contains(name) && !crate::cdc_apply::quoted_is_p5(name)
             })
             .map(|name| format!("{name} = EXCLUDED.{name}"))
             .collect::<Vec<_>>();
         let update_set_with_token = {
             let mut parts = update_set;
-            parts.push("\"_mfd_order_token\" = EXCLUDED.\"_mfd_order_token\"".to_string());
-            parts.push("\"_mfd_tie_seq\" = EXCLUDED.\"_mfd_tie_seq\"".to_string());
-            parts.push("\"_mfd_tie_ordinal\" = EXCLUDED.\"_mfd_tie_ordinal\"".to_string());
-            parts.push("\"_mfd_tie_row\" = EXCLUDED.\"_mfd_tie_row\"".to_string());
+            parts.push(crate::cdc_apply::p5_apply_excluded_set());
             parts.join(", ")
         };
         let bk_match = business_key_names
@@ -121,12 +118,7 @@ impl crate::cdc_apply::CdcApplyBackend for PostgresCdcBackend {
         let tombstone_cols = business_key_names
             .iter()
             .cloned()
-            .chain([
-                "\"_mfd_order_token\"".to_string(),
-                "\"_mfd_tie_seq\"".to_string(),
-                "\"_mfd_tie_ordinal\"".to_string(),
-                "\"_mfd_tie_row\"".to_string(),
-            ])
+            .chain(crate::cdc_apply::p5_apply_quoted())
             .collect::<Vec<_>>();
         let tombstone_vals = business_key_values
             .iter()
@@ -139,10 +131,7 @@ impl crate::cdc_apply::CdcApplyBackend for PostgresCdcBackend {
             ])
             .collect::<Vec<_>>();
         let conflict_cols = business_key_names.join(", ");
-        let winner_set = "\"_mfd_order_token\" = EXCLUDED.\"_mfd_order_token\", \
-             \"_mfd_tie_seq\" = EXCLUDED.\"_mfd_tie_seq\", \
-             \"_mfd_tie_ordinal\" = EXCLUDED.\"_mfd_tie_ordinal\", \
-             \"_mfd_tie_row\" = EXCLUDED.\"_mfd_tie_row\"";
+        let winner_set = crate::cdc_apply::p5_apply_excluded_set();
 
         format!(
             "BEGIN;\n\
@@ -165,7 +154,7 @@ impl crate::cdc_apply::CdcApplyBackend for PostgresCdcBackend {
                AND NOT ({})\n\
              );\n\
              INSERT INTO {fq_tombstone_table} ({})\n\
-             SELECT {}, {fq_table}.\"_mfd_order_token\", {fq_table}.\"_mfd_tie_seq\", {fq_table}.\"_mfd_tie_ordinal\", {fq_table}.\"_mfd_tie_row\"\n\
+             SELECT {}, {}\n\
              FROM {fq_table}\n\
              WHERE {delete_match}\n\
              ON CONFLICT ({conflict_cols}) DO UPDATE\n\
@@ -184,6 +173,7 @@ impl crate::cdc_apply::CdcApplyBackend for PostgresCdcBackend {
                 .map(|name| format!("{fq_table}.{name}"))
                 .collect::<Vec<_>>()
                 .join(", "),
+            crate::cdc_apply::p5_apply_qualified(fq_table),
             loses(fq_tombstone_table),
         )
     }

@@ -2,11 +2,6 @@ use crate::helpers::configuration::DataSinkPluginConfig;
 use async_trait::async_trait;
 use datafusion::execution::SendableRecordBatchStream;
 use futures::StreamExt;
-use object_store::gcp::GoogleCloudStorageBuilder;
-use object_store::path::Path as ObjectPath;
-use object_store::ObjectStore;
-use object_store::ObjectStoreExt;
-use serde_derive::Deserialize;
 use mfd_object_writer::backends::ObjectStoreBackend;
 use mfd_object_writer::{
     identity_put_bytes, ObjectWriteError, ObjectWriteReceipt, ObjectWriteRequest,
@@ -20,6 +15,11 @@ use mfd_runtime_sdk::sink_idempotency::{
     GroupedWriteReceipt, ObjectWriteManifest,
 };
 use mfd_runtime_sdk::ManifoldConfig;
+use object_store::gcp::GoogleCloudStorageBuilder;
+use object_store::path::Path as ObjectPath;
+use object_store::ObjectStore;
+use object_store::ObjectStoreExt;
+use serde_derive::Deserialize;
 use std::collections::BTreeMap;
 use std::io;
 use std::sync::Arc;
@@ -67,10 +67,8 @@ impl DataSink for DataSinkGcsPlugin {
         }
         ctx.validate_grouped::<mfd_runtime_sdk::plugins::DeterministicObjectOverwrite>()
             .map_err(|err| std::io::Error::new(std::io::ErrorKind::Unsupported, err))?;
-        let object_stem = mfd_runtime_sdk::sink_idempotency::deterministic_object_name(
-            &ctx.idempotency_key,
-            "",
-        )?;
+        let object_stem =
+            mfd_runtime_sdk::sink_idempotency::deterministic_object_name(&ctx.idempotency_key, "")?;
         let final_key =
             self.object_key_for_filename(ObjectBody::Grouped, &ctx.filename, &object_stem);
         let manifest_path = ObjectPath::from(manifest_object_name(&final_key));
@@ -131,10 +129,7 @@ impl DataSink for DataSinkGcsPlugin {
         let object_stem = if ctx.idempotency_key.is_empty() {
             hex::encode(md5::compute(&ctx.filename).0)
         } else {
-            mfd_runtime_sdk::sink_idempotency::deterministic_object_name(
-                &ctx.idempotency_key,
-                "",
-            )?
+            mfd_runtime_sdk::sink_idempotency::deterministic_object_name(&ctx.idempotency_key, "")?
         };
         let final_key =
             self.object_key_for_filename(ObjectBody::Grouped, &ctx.filename, &object_stem);
@@ -154,10 +149,8 @@ impl DataSink for DataSinkGcsPlugin {
         }
         ctx.validate_grouped::<mfd_runtime_sdk::plugins::DeterministicObjectOverwrite>()
             .map_err(|err| std::io::Error::new(std::io::ErrorKind::Unsupported, err))?;
-        let object_stem = mfd_runtime_sdk::sink_idempotency::deterministic_object_name(
-            &ctx.idempotency_key,
-            "",
-        )?;
+        let object_stem =
+            mfd_runtime_sdk::sink_idempotency::deterministic_object_name(&ctx.idempotency_key, "")?;
         let final_key =
             self.object_key_for_filename(ObjectBody::Grouped, &ctx.filename, &object_stem);
         let manifest_path = ObjectPath::from(manifest_object_name(&final_key));
@@ -188,10 +181,8 @@ impl DataSink for DataSinkGcsPlugin {
         reader: mfd_runtime_sdk::plugins::GroupedBatchReader,
         ctx: mfd_runtime_sdk::plugins::GroupedSinkWriteContext<'_>,
     ) -> Result<SinkWriteOutcome, std::io::Error> {
-        let object_stem = mfd_runtime_sdk::sink_idempotency::deterministic_object_name(
-            &ctx.idempotency_key,
-            "",
-        )?;
+        let object_stem =
+            mfd_runtime_sdk::sink_idempotency::deterministic_object_name(&ctx.idempotency_key, "")?;
         let final_key =
             self.object_key_for_filename(ObjectBody::Grouped, &ctx.filename, &object_stem);
         let manifest_path = ObjectPath::from(manifest_object_name(&final_key));
@@ -229,10 +220,8 @@ impl DataSink for DataSinkGcsPlugin {
         rows: u64,
         ctx: mfd_runtime_sdk::plugins::SinkWriteContext<'_>,
     ) -> Result<SinkWriteOutcome, std::io::Error> {
-        let object_stem = mfd_runtime_sdk::sink_idempotency::deterministic_object_name(
-            &ctx.idempotency_key,
-            "",
-        )?;
+        let object_stem =
+            mfd_runtime_sdk::sink_idempotency::deterministic_object_name(&ctx.idempotency_key, "")?;
         let final_key =
             self.object_key_for_filename(ObjectBody::Identity, &ctx.filename, &object_stem);
         self.write_copy_bytes(body, rows, &final_key).await?;
@@ -344,8 +333,7 @@ impl DataSinkGcsPlugin {
             mfd_runtime_sdk::converters::parquet_ordering::build_writer_properties(
                 &schema,
                 &order_fields,
-                mfd_runtime_sdk::converters::parquet_ordering::default_streaming_row_group_size(
-                ),
+                mfd_runtime_sdk::converters::parquet_ordering::default_streaming_row_group_size(),
             );
         let batches = stream.map(move |batch| {
             let batch = batch.map_err(ObjectWriteError::input)?;
@@ -459,12 +447,12 @@ mod tests {
     use datafusion::error::DataFusionError;
     use datafusion::physical_plan::RecordBatchStream;
     use futures::{Stream, TryStreamExt};
-    use object_store::memory::InMemory;
-    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
     use mfd_runtime_sdk::plugins::cdc::{MutationKind, SyncContext, WalPartMeta, WalRowMeta};
     use mfd_runtime_sdk::plugins::{
         GroupedBatchReader, GroupedBatchReaderConfig, GroupedSinkWriteContext, SinkWriteSemantics,
     };
+    use object_store::memory::InMemory;
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
     use super::*;
 
@@ -607,9 +595,8 @@ mod tests {
                 },
             ])
             .unwrap();
-            let key = mfd_runtime_sdk::plugins::GroupedWalPartitionKey::from_refs(
-                &refs, "schema", None,
-            );
+            let key =
+                mfd_runtime_sdk::plugins::GroupedWalPartitionKey::from_refs(&refs, "schema", None);
             GroupedBatchReader::new(
                 stream,
                 key,
@@ -622,8 +609,16 @@ mod tests {
         let cdc = SyncContext {
             part_meta: WalPartMeta::cdc(
                 vec![
-                    WalRowMeta::new(MutationKind::Insert, b"one".to_vec(), vec![1]),
-                    WalRowMeta::new(MutationKind::Delete, b"two".to_vec(), vec![2]),
+                    WalRowMeta::new(
+                        MutationKind::Insert,
+                        b"one".to_vec(),
+                        mfd_cdc::OrderToken::new(vec![1]).unwrap(),
+                    ),
+                    WalRowMeta::new(
+                        MutationKind::Delete,
+                        b"two".to_vec(),
+                        mfd_cdc::OrderToken::new(vec![2]).unwrap(),
+                    ),
                 ],
                 2,
             )
@@ -692,7 +687,7 @@ mod tests {
             .collect::<Result<Vec<_>, _>>()
             .unwrap();
         assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 2);
-        assert_eq!(batches[0].schema().field(1).name(), "_mfd_mutation");
+        assert_eq!(batches[0].schema().field(1).name(), "_mfd_cdc_mutation");
 
         assert_eq!(
             plugin

@@ -1,22 +1,42 @@
 #![allow(dead_code)]
 
-/// Replay-safe CDC apply logic for SQL-based exact-once sinks.
-///
-/// Sinks own their backend definitions by implementing `CdcApplyBackend`.
-/// This module owns the shared SQL generation algorithm.
-/// The winner is [`mfd_cdc::winner_of_set`] / [`mfd_cdc::beats`]. Callers
-/// do not compare tokens themselves.
-const ORDER_TOKEN_COL: &str = "_mfd_order_token";
-const TIE_SEQ_COL: &str = "_mfd_tie_seq";
-const TIE_ORD_COL: &str = "_mfd_tie_ordinal";
-const TIE_ROW_COL: &str = "_mfd_tie_row";
+//! Replay-safe CDC apply logic for SQL-based exact-once sinks.
+//!
+//! Sinks own their backend definitions by implementing `CdcApplyBackend`.
+//! This module owns the shared SQL generation algorithm.
+//! The winner is [`mfd_cdc::winner_of_set`] / [`mfd_cdc::beats`]. Callers
+//! do not compare tokens themselves.
+use mfd_cdc::{CDC_MUTATION_COL, CDC_ORDER_COL, CDC_ORD_COL, CDC_ROW_COL, CDC_SEQ_COL};
 
 fn sql_ident(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
-/// One SQL encoding of [`mfd_cdc::beats`]: greater token, or equal token and
-/// later `(seq, ordinal, row)`.
+pub(crate) fn p5_apply_quoted() -> Vec<String> {
+    mfd_cdc::p5_apply_columns().map(sql_ident).collect()
+}
+
+pub(crate) fn p5_apply_excluded_set() -> String {
+    p5_apply_quoted()
+        .iter()
+        .map(|q| format!("{q} = EXCLUDED.{q}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+pub(crate) fn quoted_is_p5(name: &str) -> bool {
+    mfd_cdc::is_p5_column(name.trim_matches('"'))
+}
+
+pub(crate) fn p5_apply_qualified(table: &str) -> String {
+    p5_apply_quoted()
+        .iter()
+        .map(|q| format!("{table}.{q}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// One SQL encoding of [`mfd_cdc::beats`]. The generator lives in `mfd-cdc`.
 pub(crate) fn sql_beats(
     cand_tok: &str,
     cand_seq: &str,
@@ -27,8 +47,8 @@ pub(crate) fn sql_beats(
     inc_ord: &str,
     inc_row: &str,
 ) -> String {
-    format!(
-        "({cand_tok} > {inc_tok} OR ({cand_tok} = {inc_tok} AND ({cand_seq} > {inc_seq} OR ({cand_seq} = {inc_seq} AND ({cand_ord} > {inc_ord} OR ({cand_ord} = {inc_ord} AND {cand_row} > {inc_row}))))))"
+    mfd_cdc::sql_beats(
+        cand_tok, cand_seq, cand_ord, cand_row, inc_tok, inc_seq, inc_ord, inc_row,
     )
 }
 
@@ -42,10 +62,10 @@ pub(crate) fn sql_incoming_beats_alias(
         &incoming.tie.seq.to_string(),
         &incoming.tie.ordinal.to_string(),
         &incoming.tie.row.to_string(),
-        &format!("{stored}.{}", sql_ident(ORDER_TOKEN_COL)),
-        &format!("{stored}.{}", sql_ident(TIE_SEQ_COL)),
-        &format!("{stored}.{}", sql_ident(TIE_ORD_COL)),
-        &format!("{stored}.{}", sql_ident(TIE_ROW_COL)),
+        &format!("{stored}.{}", sql_ident(CDC_ORDER_COL)),
+        &format!("{stored}.{}", sql_ident(CDC_SEQ_COL)),
+        &format!("{stored}.{}", sql_ident(CDC_ORD_COL)),
+        &format!("{stored}.{}", sql_ident(CDC_ROW_COL)),
     )
 }
 
@@ -56,7 +76,7 @@ pub(crate) fn sql_stored_loses_to_incoming(
 ) -> String {
     format!(
         "{stored}.{} IS NULL OR {}",
-        sql_ident(ORDER_TOKEN_COL),
+        sql_ident(CDC_ORDER_COL),
         sql_incoming_beats_alias(stored, incoming_token_sql, incoming)
     )
 }
@@ -68,7 +88,7 @@ pub(crate) fn sql_stored_beats_incoming(
 ) -> String {
     format!(
         "{stored}.{} IS NOT NULL AND NOT ({})",
-        sql_ident(ORDER_TOKEN_COL),
+        sql_ident(CDC_ORDER_COL),
         sql_incoming_beats_alias(stored, incoming_token_sql, incoming)
     )
 }
@@ -79,37 +99,37 @@ pub(crate) fn sql_unqualified_loses_to_incoming(
 ) -> String {
     format!(
         "{} IS NULL OR {}",
-        sql_ident(ORDER_TOKEN_COL),
+        sql_ident(CDC_ORDER_COL),
         sql_beats(
             incoming_token_sql,
             &incoming.tie.seq.to_string(),
             &incoming.tie.ordinal.to_string(),
             &incoming.tie.row.to_string(),
-            &sql_ident(ORDER_TOKEN_COL),
-            &sql_ident(TIE_SEQ_COL),
-            &sql_ident(TIE_ORD_COL),
-            &sql_ident(TIE_ROW_COL),
+            &sql_ident(CDC_ORDER_COL),
+            &sql_ident(CDC_SEQ_COL),
+            &sql_ident(CDC_ORD_COL),
+            &sql_ident(CDC_ROW_COL),
         )
     )
 }
 
 pub(crate) fn sql_stage_beats_stored(stage: &str, stored: &str) -> String {
     sql_beats(
-        &format!("{stage}.{}", sql_ident("_mfd_cdc_order_token")),
-        &format!("{stage}.{}", sql_ident("_mfd_cdc_tie_seq")),
-        &format!("{stage}.{}", sql_ident("_mfd_cdc_tie_ordinal")),
-        &format!("{stage}.{}", sql_ident("_mfd_cdc_tie_row")),
-        &format!("{stored}.{}", sql_ident(ORDER_TOKEN_COL)),
-        &format!("{stored}.{}", sql_ident(TIE_SEQ_COL)),
-        &format!("{stored}.{}", sql_ident(TIE_ORD_COL)),
-        &format!("{stored}.{}", sql_ident(TIE_ROW_COL)),
+        &format!("{stage}.{}", sql_ident(CDC_ORDER_COL)),
+        &format!("{stage}.{}", sql_ident(CDC_SEQ_COL)),
+        &format!("{stage}.{}", sql_ident(CDC_ORD_COL)),
+        &format!("{stage}.{}", sql_ident(CDC_ROW_COL)),
+        &format!("{stored}.{}", sql_ident(CDC_ORDER_COL)),
+        &format!("{stored}.{}", sql_ident(CDC_SEQ_COL)),
+        &format!("{stored}.{}", sql_ident(CDC_ORD_COL)),
+        &format!("{stored}.{}", sql_ident(CDC_ROW_COL)),
     )
 }
 
 pub(crate) fn sql_stored_loses_to_stage(stored: &str, stage: &str) -> String {
     format!(
         "{stored}.{} IS NULL OR {}",
-        sql_ident(ORDER_TOKEN_COL),
+        sql_ident(CDC_ORDER_COL),
         sql_stage_beats_stored(stage, stored)
     )
 }
@@ -117,57 +137,54 @@ pub(crate) fn sql_stored_loses_to_stage(stored: &str, stage: &str) -> String {
 pub(crate) fn sql_stored_beats_stage(stored: &str, stage: &str) -> String {
     format!(
         "{stored}.{} IS NOT NULL AND NOT ({})",
-        sql_ident(ORDER_TOKEN_COL),
+        sql_ident(CDC_ORDER_COL),
         sql_stage_beats_stored(stage, stored)
     )
 }
 
 pub(crate) fn sql_stored_beats_stored(cand: &str, other: &str) -> String {
     sql_beats(
-        &format!("{cand}.{}", sql_ident(ORDER_TOKEN_COL)),
-        &format!("{cand}.{}", sql_ident(TIE_SEQ_COL)),
-        &format!("{cand}.{}", sql_ident(TIE_ORD_COL)),
-        &format!("{cand}.{}", sql_ident(TIE_ROW_COL)),
-        &format!("{other}.{}", sql_ident(ORDER_TOKEN_COL)),
-        &format!("{other}.{}", sql_ident(TIE_SEQ_COL)),
-        &format!("{other}.{}", sql_ident(TIE_ORD_COL)),
-        &format!("{other}.{}", sql_ident(TIE_ROW_COL)),
+        &format!("{cand}.{}", sql_ident(CDC_ORDER_COL)),
+        &format!("{cand}.{}", sql_ident(CDC_SEQ_COL)),
+        &format!("{cand}.{}", sql_ident(CDC_ORD_COL)),
+        &format!("{cand}.{}", sql_ident(CDC_ROW_COL)),
+        &format!("{other}.{}", sql_ident(CDC_ORDER_COL)),
+        &format!("{other}.{}", sql_ident(CDC_SEQ_COL)),
+        &format!("{other}.{}", sql_ident(CDC_ORD_COL)),
+        &format!("{other}.{}", sql_ident(CDC_ROW_COL)),
     )
 }
 
 pub(crate) fn sql_winner_assignments(source: &str) -> String {
     format!(
         "{} = {source}.{}, {} = {source}.{}, {} = {source}.{}, {} = {source}.{}",
-        sql_ident(ORDER_TOKEN_COL),
-        sql_ident("_mfd_cdc_order_token"),
-        sql_ident(TIE_SEQ_COL),
-        sql_ident("_mfd_cdc_tie_seq"),
-        sql_ident(TIE_ORD_COL),
-        sql_ident("_mfd_cdc_tie_ordinal"),
-        sql_ident(TIE_ROW_COL),
-        sql_ident("_mfd_cdc_tie_row"),
+        sql_ident(CDC_ORDER_COL),
+        sql_ident(CDC_ORDER_COL),
+        sql_ident(CDC_SEQ_COL),
+        sql_ident(CDC_SEQ_COL),
+        sql_ident(CDC_ORD_COL),
+        sql_ident(CDC_ORD_COL),
+        sql_ident(CDC_ROW_COL),
+        sql_ident(CDC_ROW_COL),
     )
 }
 
 pub(crate) fn sql_winner_copy_from_target(source: &str) -> String {
     format!(
         "{} = {source}.{}, {} = {source}.{}, {} = {source}.{}, {} = {source}.{}",
-        sql_ident(ORDER_TOKEN_COL),
-        sql_ident(ORDER_TOKEN_COL),
-        sql_ident(TIE_SEQ_COL),
-        sql_ident(TIE_SEQ_COL),
-        sql_ident(TIE_ORD_COL),
-        sql_ident(TIE_ORD_COL),
-        sql_ident(TIE_ROW_COL),
-        sql_ident(TIE_ROW_COL),
+        sql_ident(CDC_ORDER_COL),
+        sql_ident(CDC_ORDER_COL),
+        sql_ident(CDC_SEQ_COL),
+        sql_ident(CDC_SEQ_COL),
+        sql_ident(CDC_ORD_COL),
+        sql_ident(CDC_ORD_COL),
+        sql_ident(CDC_ROW_COL),
+        sql_ident(CDC_ROW_COL),
     )
 }
 
-fn incoming_winner(order: &[u8], tie: mfd_cdc::Tie) -> mfd_cdc::StoredWinner {
-    mfd_cdc::StoredWinner {
-        order: order.to_vec(),
-        tie,
-    }
+fn incoming_winner(order: &mfd_cdc::OrderToken, tie: mfd_cdc::Tie) -> mfd_cdc::StoredWinner {
+    mfd_cdc::StoredWinner::new(order.clone(), tie)
 }
 
 fn row_winner(meta: &CdcApplyRowMetadata) -> mfd_cdc::StoredWinner {
@@ -244,11 +261,11 @@ pub trait CdcApplyBackend {
              ALTER TABLE {fq_table} ADD COLUMN IF NOT EXISTS {} BIGINT;\n\
              ALTER TABLE {fq_table} ADD COLUMN IF NOT EXISTS {} INTEGER;\n\
              ALTER TABLE {fq_table} ADD COLUMN IF NOT EXISTS {} BIGINT",
-            sql_ident(ORDER_TOKEN_COL),
+            sql_ident(CDC_ORDER_COL),
             Self::ORDER_TOKEN_TYPE,
-            sql_ident(TIE_SEQ_COL),
-            sql_ident(TIE_ORD_COL),
-            sql_ident(TIE_ROW_COL),
+            sql_ident(CDC_SEQ_COL),
+            sql_ident(CDC_ORD_COL),
+            sql_ident(CDC_ROW_COL),
         )
     }
 
@@ -262,12 +279,12 @@ pub trait CdcApplyBackend {
             .collect();
         col_defs.push(format!(
             "{} {} NOT NULL",
-            sql_ident(ORDER_TOKEN_COL),
+            sql_ident(CDC_ORDER_COL),
             Self::ORDER_TOKEN_TYPE
         ));
-        col_defs.push(format!("{} BIGINT NOT NULL", sql_ident(TIE_SEQ_COL)));
-        col_defs.push(format!("{} INTEGER NOT NULL", sql_ident(TIE_ORD_COL)));
-        col_defs.push(format!("{} BIGINT NOT NULL", sql_ident(TIE_ROW_COL)));
+        col_defs.push(format!("{} BIGINT NOT NULL", sql_ident(CDC_SEQ_COL)));
+        col_defs.push(format!("{} INTEGER NOT NULL", sql_ident(CDC_ORD_COL)));
+        col_defs.push(format!("{} BIGINT NOT NULL", sql_ident(CDC_ROW_COL)));
 
         let pk_cols: Vec<String> = business_key_cols
             .iter()
@@ -290,7 +307,7 @@ pub trait CdcApplyBackend {
         business_key_names: &[String],
         incoming: &mfd_cdc::StoredWinner,
     ) -> String {
-        let token = Self::binary_literal(&encode_hex_bytes(&incoming.order));
+        let token = Self::binary_literal(&encode_hex_bytes(incoming.order.as_bytes()));
         let tombstone_bk_match = tombstone_match_with_row_values(
             fq_tombstone_table,
             all_col_names,
@@ -364,7 +381,7 @@ pub trait CdcApplyBackend {
         _business_key_types: &[String],
         incoming: &mfd_cdc::StoredWinner,
     ) -> String {
-        let token = Self::binary_literal(&encode_hex_bytes(&incoming.order));
+        let token = Self::binary_literal(&encode_hex_bytes(incoming.order.as_bytes()));
         let delete_match = qualified_matches(business_key_names, business_key_values, None);
         let on_match = business_key_names
             .iter()
@@ -379,10 +396,10 @@ pub trait CdcApplyBackend {
             .zip(business_key_values.iter())
             .map(|(name, val)| format!("{val} AS {name}"))
             .chain([
-                format!("{token} AS {}", sql_ident(ORDER_TOKEN_COL)),
-                format!("{seq} AS {}", sql_ident(TIE_SEQ_COL)),
-                format!("{ord} AS {}", sql_ident(TIE_ORD_COL)),
-                format!("{row} AS {}", sql_ident(TIE_ROW_COL)),
+                format!("{token} AS {}", sql_ident(CDC_ORDER_COL)),
+                format!("{seq} AS {}", sql_ident(CDC_SEQ_COL)),
+                format!("{ord} AS {}", sql_ident(CDC_ORD_COL)),
+                format!("{row} AS {}", sql_ident(CDC_ROW_COL)),
             ])
             .collect::<Vec<_>>()
             .join(", ");
@@ -390,20 +407,20 @@ pub trait CdcApplyBackend {
             .iter()
             .cloned()
             .chain([
-                sql_ident(ORDER_TOKEN_COL),
-                sql_ident(TIE_SEQ_COL),
-                sql_ident(TIE_ORD_COL),
-                sql_ident(TIE_ROW_COL),
+                sql_ident(CDC_ORDER_COL),
+                sql_ident(CDC_SEQ_COL),
+                sql_ident(CDC_ORD_COL),
+                sql_ident(CDC_ROW_COL),
             ])
             .collect::<Vec<_>>();
         let insert_vals = business_key_names
             .iter()
             .map(|c| format!("s.{c}"))
             .chain([
-                format!("s.{}", sql_ident(ORDER_TOKEN_COL)),
-                format!("s.{}", sql_ident(TIE_SEQ_COL)),
-                format!("s.{}", sql_ident(TIE_ORD_COL)),
-                format!("s.{}", sql_ident(TIE_ROW_COL)),
+                format!("s.{}", sql_ident(CDC_ORDER_COL)),
+                format!("s.{}", sql_ident(CDC_SEQ_COL)),
+                format!("s.{}", sql_ident(CDC_ORD_COL)),
+                format!("s.{}", sql_ident(CDC_ROW_COL)),
             ])
             .collect::<Vec<_>>();
         let row_beats_incoming = format!(
@@ -430,10 +447,10 @@ pub trait CdcApplyBackend {
                 .iter()
                 .map(|c| format!("s.{c}"))
                 .chain([
-                    format!("s.{}", sql_ident(ORDER_TOKEN_COL)),
-                    format!("s.{}", sql_ident(TIE_SEQ_COL)),
-                    format!("s.{}", sql_ident(TIE_ORD_COL)),
-                    format!("s.{}", sql_ident(TIE_ROW_COL)),
+                    format!("s.{}", sql_ident(CDC_ORDER_COL)),
+                    format!("s.{}", sql_ident(CDC_SEQ_COL)),
+                    format!("s.{}", sql_ident(CDC_ORD_COL)),
+                    format!("s.{}", sql_ident(CDC_ROW_COL)),
                 ])
                 .collect::<Vec<_>>()
                 .join(", "),
@@ -566,8 +583,8 @@ pub enum CdcApplyMutation {
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct CdcApplyRowMetadata {
     pub mutation: CdcApplyMutation,
-    pub event_id: Vec<u8>,
-    pub order_token: Vec<u8>,
+    pub event_id: mfd_cdc::EventId,
+    pub order_token: mfd_cdc::OrderToken,
     pub tie: mfd_cdc::Tie,
 }
 
@@ -603,9 +620,6 @@ pub enum CdcApplyBatchError {
         row: usize,
         expected: usize,
         actual: usize,
-    },
-    EmptyOrderToken {
-        row: usize,
     },
     MissingRowMetadata {
         row: usize,
@@ -647,9 +661,6 @@ impl std::fmt::Display for CdcApplyBatchError {
                 expected,
                 actual,
             } => write!(f, "CDC row {row} has {actual} values; expected {expected}"),
-            Self::EmptyOrderToken { row } => {
-                write!(f, "CDC row {row} has an empty order token")
-            }
             Self::MissingRowMetadata { row, available } => write!(
                 f,
                 "CDC row metadata missing at index {row} (have {available})"
@@ -718,9 +729,6 @@ impl CdcApplyBatch {
                     expected: self.columns.len(),
                     actual: row.values.len(),
                 });
-            }
-            if row.metadata.order_token.is_empty() {
-                return Err(CdcApplyBatchError::EmptyOrderToken { row: row_idx });
             }
         }
 
@@ -1083,15 +1091,15 @@ pub fn warehouse_bulk_cdc_sql(
     let stage_name = dialect.temp_table_name(&format!("_mfd_cdc_stage_{suffix}"));
     let winners_name = dialect.temp_table_name(&format!("_mfd_cdc_winners_{suffix}"));
 
-    let mutation = dialect.quote_identifier("_mfd_cdc_mutation");
-    let stage_token = dialect.quote_identifier("_mfd_cdc_order_token");
-    let stage_tie_seq = dialect.quote_identifier("_mfd_cdc_tie_seq");
-    let stage_tie_ord = dialect.quote_identifier("_mfd_cdc_tie_ordinal");
-    let stage_tie_row = dialect.quote_identifier("_mfd_cdc_tie_row");
-    let target_token = dialect.quote_identifier(ORDER_TOKEN_COL);
-    let target_tie_seq = dialect.quote_identifier(TIE_SEQ_COL);
-    let target_tie_ord = dialect.quote_identifier(TIE_ORD_COL);
-    let target_tie_row = dialect.quote_identifier(TIE_ROW_COL);
+    let mutation = dialect.quote_identifier(CDC_MUTATION_COL);
+    let stage_token = dialect.quote_identifier(CDC_ORDER_COL);
+    let stage_tie_seq = dialect.quote_identifier(CDC_SEQ_COL);
+    let stage_tie_ord = dialect.quote_identifier(CDC_ORD_COL);
+    let stage_tie_row = dialect.quote_identifier(CDC_ROW_COL);
+    let target_token = dialect.quote_identifier(CDC_ORDER_COL);
+    let target_tie_seq = dialect.quote_identifier(CDC_SEQ_COL);
+    let target_tie_ord = dialect.quote_identifier(CDC_ORD_COL);
+    let target_tie_row = dialect.quote_identifier(CDC_ROW_COL);
     let target_columns = batch
         .columns
         .iter()
@@ -1139,10 +1147,10 @@ pub fn warehouse_bulk_cdc_sql(
     for row in &batch.rows {
         let mut values = vec![
             match row.metadata.mutation {
-                CdcApplyMutation::Upsert => "0".to_string(),
-                CdcApplyMutation::Delete => "1".to_string(),
+                CdcApplyMutation::Upsert => mfd_cdc::MUTATION_INSERT.to_string(),
+                CdcApplyMutation::Delete => mfd_cdc::MUTATION_DELETE.to_string(),
             },
-            dialect.binary_literal(&encode_hex_bytes(&row.metadata.order_token)),
+            dialect.binary_literal(&encode_hex_bytes(row.metadata.order_token.as_bytes())),
             row.metadata.tie.seq.to_string(),
             row.metadata.tie.ordinal.to_string(),
             row.metadata.tie.row.to_string(),
@@ -1277,7 +1285,7 @@ pub fn warehouse_bulk_cdc_sql(
     let upsert_source = format!(
         "SELECT winner.*\n\
          FROM {winners_name} AS winner\n\
-         WHERE winner.{mutation} = 0\n\
+         WHERE winner.{mutation} = 2\n\
          AND NOT EXISTS (\n\
            SELECT 1 FROM {fq_tombstone_table} AS tombstone\n\
            WHERE {tombstone_to_winner}\n\
@@ -1295,7 +1303,7 @@ pub fn warehouse_bulk_cdc_sql(
         stored_loses("target", "source")
     );
 
-    let delete_source = format!("SELECT * FROM {winners_name} WHERE {mutation} = 1");
+    let delete_source = format!("SELECT * FROM {winners_name} WHERE {mutation} = 4");
     let apply_deletes = format!(
         "MERGE INTO {fq_table} AS target\n\
          USING ({delete_source}) AS source\n\
@@ -1350,7 +1358,7 @@ pub fn warehouse_bulk_cdc_sql(
         stored_beats("target", "source"),
     );
 
-    let upsert_winners = format!("SELECT * FROM {winners_name} WHERE {mutation} = 0");
+    let upsert_winners = format!("SELECT * FROM {winners_name} WHERE {mutation} = 2");
     let target_slot_values = business_keys
         .iter()
         .map(|column| format!("source.{column}"))
@@ -1393,7 +1401,7 @@ pub fn warehouse_bulk_cdc_sql(
             "UPDATE {fq_table} AS target\n\
              SET {redshift_update_assignments}\n\
              FROM {winners_name} AS winner\n\
-             WHERE winner.{mutation} = 0\n\
+             WHERE winner.{mutation} = 2\n\
              AND {winner_to_target}\n\
              AND ({})\n\
              AND NOT EXISTS (\n\
@@ -1408,7 +1416,7 @@ pub fn warehouse_bulk_cdc_sql(
             "INSERT INTO {fq_table} ({target_insert_columns})\n\
              SELECT {target_insert_values}\n\
              FROM {winners_name} AS source\n\
-             WHERE source.{mutation} = 0\n\
+             WHERE source.{mutation} = 2\n\
              AND NOT EXISTS (\n\
                SELECT 1 FROM {fq_table} AS target\n\
                WHERE {target_to_source}\n\
@@ -1423,7 +1431,7 @@ pub fn warehouse_bulk_cdc_sql(
         let delete_targets = format!(
             "DELETE FROM {fq_table} AS target\n\
              USING {winners_name} AS winner\n\
-             WHERE winner.{mutation} = 1\n\
+             WHERE winner.{mutation} = 4\n\
              AND {winner_to_target}\n\
              AND ({});",
             stored_loses("target", "winner")
@@ -1432,7 +1440,7 @@ pub fn warehouse_bulk_cdc_sql(
             "UPDATE {fq_tombstone_table} AS tombstone\n\
              SET {}\n\
              FROM {winners_name} AS winner\n\
-             WHERE winner.{mutation} = 1\n\
+             WHERE winner.{mutation} = 4\n\
              AND {tombstone_to_winner}\n\
              AND ({})\n\
              AND NOT EXISTS (\n\
@@ -1448,7 +1456,7 @@ pub fn warehouse_bulk_cdc_sql(
             "INSERT INTO {fq_tombstone_table} ({tombstone_columns})\n\
              SELECT {tombstone_values}\n\
              FROM {winners_name} AS source\n\
-             WHERE source.{mutation} = 1\n\
+             WHERE source.{mutation} = 4\n\
              AND NOT EXISTS (\n\
                SELECT 1 FROM {fq_tombstone_table} AS tombstone\n\
                WHERE {tombstone_to_source}\n\
@@ -1480,7 +1488,7 @@ pub fn warehouse_bulk_cdc_sql(
         let clear_tombstones = format!(
             "DELETE FROM {fq_tombstone_table} AS tombstone\n\
              USING {winners_name} AS winner\n\
-             WHERE winner.{mutation} = 0\n\
+             WHERE winner.{mutation} = 2\n\
              AND {tombstone_to_winner}\n\
              AND ({});",
             stage_beats("winner", "tombstone")
@@ -1595,10 +1603,10 @@ pub fn guarded_warehouse_cdc_sql<B: CdcApplyBackend>(
         .iter()
         .map(|index| batch.columns[*index].target_type.clone())
         .collect::<Vec<_>>();
-    let target_order_token = dialect.quote_identifier(ORDER_TOKEN_COL);
-    let target_tie_seq = dialect.quote_identifier(TIE_SEQ_COL);
-    let target_tie_ord = dialect.quote_identifier(TIE_ORD_COL);
-    let target_tie_row = dialect.quote_identifier(TIE_ROW_COL);
+    let target_order_token = dialect.quote_identifier(CDC_ORDER_COL);
+    let target_tie_seq = dialect.quote_identifier(CDC_SEQ_COL);
+    let target_tie_ord = dialect.quote_identifier(CDC_ORD_COL);
+    let target_tie_row = dialect.quote_identifier(CDC_ROW_COL);
 
     Ok(batch
         .rows
@@ -1618,7 +1626,9 @@ pub fn guarded_warehouse_cdc_sql<B: CdcApplyBackend>(
                         .zip(batch.columns.iter())
                         .map(|(value, column)| dialect.value_literal(value, &column.target_type))
                         .collect::<Vec<_>>();
-                    values.push(B::binary_literal(&encode_hex_bytes(&incoming.order)));
+                    values.push(B::binary_literal(&encode_hex_bytes(
+                        incoming.order.as_bytes(),
+                    )));
                     values.push(incoming.tie.seq.to_string());
                     values.push(incoming.tie.ordinal.to_string());
                     values.push(incoming.tie.row.to_string());
@@ -1991,8 +2001,8 @@ pub fn warehouse_sql_test_batch() -> CdcApplyBatch {
             CdcApplyRow {
                 metadata: CdcApplyRowMetadata {
                     mutation: CdcApplyMutation::Upsert,
-                    event_id: b"upsert".to_vec(),
-                    order_token: vec![1],
+                    event_id: mfd_cdc::EventId::from(b"upsert".to_vec()),
+                    order_token: mfd_cdc::OrderToken::new(vec![1]).unwrap(),
                     tie: apply_tie(0),
                 },
                 values: vec![
@@ -2004,8 +2014,8 @@ pub fn warehouse_sql_test_batch() -> CdcApplyBatch {
             CdcApplyRow {
                 metadata: CdcApplyRowMetadata {
                     mutation: CdcApplyMutation::Delete,
-                    event_id: b"delete".to_vec(),
-                    order_token: vec![2],
+                    event_id: mfd_cdc::EventId::from(b"delete".to_vec()),
+                    order_token: mfd_cdc::OrderToken::new(vec![2]).unwrap(),
                     tie: apply_tie(1),
                 },
                 values: vec![
@@ -2030,8 +2040,9 @@ pub fn warehouse_sql_test_batch_with_rows(row_count: usize, value_bytes: usize) 
                 } else {
                     CdcApplyMutation::Upsert
                 },
-                event_id: format!("event-{ordinal}").into_bytes(),
-                order_token: (ordinal as u64).to_be_bytes().to_vec(),
+                event_id: mfd_cdc::EventId::from(format!("event-{ordinal}").into_bytes()),
+                order_token: mfd_cdc::OrderToken::new((ordinal as u64).to_be_bytes().to_vec())
+                    .unwrap(),
                 tie: apply_tie(ordinal as u64),
             },
             values: vec![
@@ -2074,8 +2085,8 @@ mod tests {
         CdcApplyRow {
             metadata: CdcApplyRowMetadata {
                 mutation,
-                event_id: format!("event-{ordinal}").into_bytes(),
-                order_token: vec![token],
+                event_id: mfd_cdc::EventId::from(format!("event-{ordinal}").into_bytes()),
+                order_token: mfd_cdc::OrderToken::new(vec![token]).unwrap(),
                 tie: apply_tie(ordinal),
             },
             values: vec![
@@ -2117,10 +2128,7 @@ mod tests {
 
     #[test]
     fn tombstone_table_name_without_schema() {
-        assert_eq!(
-            tombstone_table_name("users"),
-            "\"_mfd_tombstones_users\""
-        );
+        assert_eq!(tombstone_table_name("users"), "\"_mfd_tombstones_users\"");
     }
 
     #[test]
@@ -2140,8 +2148,8 @@ mod tests {
             rows: vec![CdcApplyRow {
                 metadata: CdcApplyRowMetadata {
                     mutation: CdcApplyMutation::Upsert,
-                    event_id: b"event-1".to_vec(),
-                    order_token: vec![1],
+                    event_id: mfd_cdc::EventId::from(b"event-1".to_vec()),
+                    order_token: mfd_cdc::OrderToken::new(vec![1]).unwrap(),
                     tie: apply_tie(0),
                 },
                 values: vec![CdcApplyValue::Signed(7), CdcApplyValue::Signed(42)],
@@ -2162,8 +2170,8 @@ mod tests {
             rows: vec![CdcApplyRow {
                 metadata: CdcApplyRowMetadata {
                     mutation: CdcApplyMutation::Delete,
-                    event_id: b"event-1".to_vec(),
-                    order_token: vec![1],
+                    event_id: mfd_cdc::EventId::from(b"event-1".to_vec()),
+                    order_token: mfd_cdc::OrderToken::new(vec![1]).unwrap(),
                     tie: apply_tie(0),
                 },
                 values: vec![],
@@ -2203,7 +2211,7 @@ mod tests {
                 )
             })
             .unwrap();
-        assert_eq!(primary.metadata.order_token, vec![4]);
+        assert_eq!(primary.metadata.order_token.as_bytes(), &[4]);
         assert_eq!(primary.metadata.mutation, CdcApplyMutation::Upsert);
         assert_eq!(
             primary.values[2],
@@ -2219,7 +2227,7 @@ mod tests {
                 )
             })
             .unwrap();
-        assert_eq!(other.metadata.order_token, vec![2]);
+        assert_eq!(other.metadata.order_token.as_bytes(), &[2]);
 
         let equal_only = super::collapse_apply_batch(&contract_batch(vec![
             contract_row(CdcApplyMutation::Delete, 8, 7, 30, 1, ""),
@@ -2256,15 +2264,15 @@ mod tests {
             let sql = warehouse_bulk_cdc_sql(dialect, "target", "tombstones", &batch).unwrap();
             let apply = sql.apply_statements.join("\n");
             let row = mfd_cdc::StoredWinner {
-                order: vec![10],
+                order: mfd_cdc::OrderToken::new(vec![10]).unwrap(),
                 tie: apply_tie(1),
             };
             let tomb = mfd_cdc::StoredWinner {
-                order: vec![4],
+                order: mfd_cdc::OrderToken::new(vec![4]).unwrap(),
                 tie: apply_tie(1),
             };
             let delete = mfd_cdc::StoredWinner {
-                order: vec![7],
+                order: mfd_cdc::OrderToken::new(vec![7]).unwrap(),
                 tie: apply_tie(0),
             };
             assert_eq!(
@@ -2272,7 +2280,7 @@ mod tests {
                 row
             );
             assert!(
-                apply.contains("_mfd_tie_seq"),
+                apply.contains("_mfd_cdc_seq"),
                 "{dialect:?} stores the tie on both slots"
             );
             assert!(
@@ -2280,7 +2288,7 @@ mod tests {
                 "{dialect:?} leaves a stronger live row in place"
             );
             assert!(
-                apply.contains("_mfd_order_token"),
+                apply.contains("_mfd_cdc_order"),
                 "{dialect:?} copies the winning row token onto the tombstone"
             );
         }
@@ -2334,7 +2342,7 @@ mod tests {
             let sql = warehouse_bulk_cdc_sql(dialect, "target", "tombstones", &batch).unwrap();
             let apply = sql.apply_statements.join("\n");
             assert!(
-                apply.contains("_mfd_tie_row"),
+                apply.contains("_mfd_cdc_row"),
                 "{dialect:?} writes nothing unless incoming beats the stored winner"
             );
         }
@@ -2359,8 +2367,8 @@ mod tests {
             let apply = sql.apply_statements.join("\n");
             let cleanup = sql.cleanup_statements.join("\n");
             assert!(!setup.contains("ROW_NUMBER() OVER"));
-            assert!(setup.contains("_mfd_cdc_order_token"));
-            assert!(setup.contains("_mfd_cdc_tie_seq"));
+            assert!(setup.contains("_mfd_cdc_order"));
+            assert!(setup.contains("_mfd_cdc_seq"));
             assert!(setup.contains("tenant_id"));
             assert!(setup.contains("id"));
             if dialect == CdcWarehouseDialect::Redshift {
@@ -2371,7 +2379,7 @@ mod tests {
                 assert_eq!(apply.matches("MERGE INTO").count(), 5);
             }
             assert!(apply.contains("tombstone"));
-            assert!(apply.contains("_mfd_tie_seq"));
+            assert!(apply.contains("_mfd_cdc_seq"));
             assert!(!apply.contains("ROW_NUMBER()"));
             assert_eq!(cleanup.matches("DROP TABLE IF EXISTS").count(), 2);
         }

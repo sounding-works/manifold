@@ -7,15 +7,15 @@ use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use futures::StreamExt;
+use mfd_runtime_sdk::ManifoldConfig;
 use reqwest::{Client, Url};
 use serde_derive::Deserialize;
-use mfd_runtime_sdk::ManifoldConfig;
 use tracing::{error, info};
 
 use crate::helpers::configuration::DataSinkPluginConfig;
 use crate::parquet_util::{coerce_timestamp_dates_to_date32, serialize_to_parquet_with_date32};
 use mfd_runtime_sdk::converters::mfd_arrow::EMPTY_STRUCT_MARKER_FIELD;
-use mfd_runtime_sdk::discover::{OutputMetadata, ManifoldDataType};
+use mfd_runtime_sdk::discover::{ManifoldDataType, OutputMetadata};
 use mfd_runtime_sdk::helpers::sql_ident::quote_ch_ident;
 use mfd_runtime_sdk::plugins::alter_ddl::{
     dest_table_name, reject_unpublished_batch_columns, DestPublishCache, InstalledDestSchema,
@@ -371,10 +371,7 @@ pub fn replacing_version(tie: mfd_cdc::Tie) -> Result<u64, std::io::Error> {
     if tie.ordinal > u32::from(u8::MAX) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            format!(
-                "ClickHouse _mfd_version ordinal {} exceeds u8",
-                tie.ordinal
-            ),
+            format!("ClickHouse _mfd_version ordinal {} exceeds u8", tie.ordinal),
         ));
     }
     if tie.row > (1u64 << 24) - 1 {
@@ -1127,8 +1124,16 @@ mod tests {
         )
         .unwrap();
         let metas = vec![
-            WalRowMeta::new(MutationKind::Insert, b"a".to_vec(), b"1".to_vec()),
-            WalRowMeta::new(MutationKind::Delete, b"b".to_vec(), b"2".to_vec()),
+            WalRowMeta::new(
+                MutationKind::Insert,
+                b"a".to_vec(),
+                mfd_cdc::OrderToken::new(b"1".to_vec()).unwrap(),
+            ),
+            WalRowMeta::new(
+                MutationKind::Delete,
+                b"b".to_vec(),
+                mfd_cdc::OrderToken::new(b"2".to_vec()).unwrap(),
+            ),
         ];
         let ties = vec![
             mfd_cdc::Tie {
@@ -1216,8 +1221,7 @@ mod tests {
         let cdc = cdc_create_sql("events", &metadata, &["id".to_string()]).unwrap();
         assert!(cdc.contains("`id` Int64"), "{cdc}");
         assert!(cdc.contains("`created` Nullable(Date32)"), "{cdc}");
-        let err =
-            cdc_create_sql("events", &metadata, &["_mfd_version".to_string()]).unwrap_err();
+        let err = cdc_create_sql("events", &metadata, &["_mfd_version".to_string()]).unwrap_err();
         assert!(err.to_string().contains("reserved"), "{err}");
     }
 

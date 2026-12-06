@@ -103,17 +103,17 @@ fn reference_path_wal_cdc_metadata_roundtrip() {
             WalRowMeta::new(
                 MutationKind::Insert,
                 b"pg:lsn:0/16B3748".to_vec(),
-                0x16B3748u64.to_be_bytes().to_vec(),
+                mfd_cdc::OrderToken::new(0x16B3748u64.to_be_bytes().to_vec()).unwrap(),
             ),
             WalRowMeta::new(
                 MutationKind::Update,
                 b"pg:lsn:0/16B3750".to_vec(),
-                0x16B3750u64.to_be_bytes().to_vec(),
+                mfd_cdc::OrderToken::new(0x16B3750u64.to_be_bytes().to_vec()).unwrap(),
             ),
             WalRowMeta::new(
                 MutationKind::Delete,
                 b"pg:lsn:0/16B3760".to_vec(),
-                0x16B3760u64.to_be_bytes().to_vec(),
+                mfd_cdc::OrderToken::new(0x16B3760u64.to_be_bytes().to_vec()).unwrap(),
             ),
         ],
     };
@@ -134,7 +134,7 @@ fn reference_path_wal_cdc_metadata_roundtrip() {
     let decoded: WalPartMeta = bincode::deserialize(read_blobs.get(&key).unwrap()).unwrap();
     assert_eq!(decoded.rows.len(), 3);
     assert_eq!(decoded.rows[2].mutation, MutationKind::Delete);
-    assert_eq!(decoded.rows[0].event_id, b"pg:lsn:0/16B3748");
+    assert_eq!(decoded.rows[0].event_id.as_bytes(), b"pg:lsn:0/16B3748");
 }
 
 #[test]
@@ -215,37 +215,6 @@ fn reference_path_bootstrap_anchor_checkpoint() {
 }
 
 #[test]
-fn reference_path_winner_of_set_keeps_row_when_delete_loses() {
-    let row = mfd_cdc::StoredWinner {
-        order: vec![10],
-        tie: mfd_cdc::Tie {
-            seq: 1,
-            ordinal: 0,
-            row: 0,
-        },
-    };
-    let tomb = mfd_cdc::StoredWinner {
-        order: vec![4],
-        tie: mfd_cdc::Tie {
-            seq: 1,
-            ordinal: 0,
-            row: 1,
-        },
-    };
-    let incoming = mfd_cdc::StoredWinner {
-        order: vec![7],
-        tie: mfd_cdc::Tie {
-            seq: 1,
-            ordinal: 0,
-            row: 2,
-        },
-    };
-    let winner = mfd_cdc::winner_of_set(Some(&row), Some(&tomb), &incoming);
-    assert_eq!(winner.order, vec![10]);
-    assert_eq!(winner.tie.row, 0);
-}
-
-#[test]
 fn reference_path_order_token_lexicographic_comparison() {
     let older: Vec<u8> = vec![0, 0, 0, 0, 0x16, 0xB3, 0x74, 0x80];
     let newer: Vec<u8> = vec![0, 0, 0, 0, 0x16, 0xB3, 0x74, 0x90];
@@ -314,7 +283,13 @@ fn reference_path_wal_preserves_all_four_mutation_kinds() {
         rows: kinds
             .iter()
             .enumerate()
-            .map(|(i, &kind)| WalRowMeta::new(kind, vec![i as u8], vec![0, 0, 0, i as u8]))
+            .map(|(i, &kind)| {
+                WalRowMeta::new(
+                    kind,
+                    vec![i as u8],
+                    mfd_cdc::OrderToken::new(vec![0, 0, 0, i as u8]).unwrap(),
+                )
+            })
             .collect(),
     };
 

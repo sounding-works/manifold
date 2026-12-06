@@ -23,6 +23,7 @@ tokio.workspace = true
 tracing.workspace = true
 mfd-object-writer.workspace = true
 mfd-runtime-sdk.workspace = true
+mfd-cdc.workspace = true
 
 [package.metadata.mfd-plugin]
 kind = "DataSink"

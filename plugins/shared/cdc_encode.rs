@@ -2,14 +2,14 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context as TaskContext, Poll as TaskPoll};
 
-use arrow::array::{Int32Array, Int64Array, RecordBatch, StringArray};
-use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use arrow::array::{BinaryArray, Int32Array, Int64Array, RecordBatch};
+use arrow::datatypes::{Field, Schema, SchemaRef};
 use datafusion::error::DataFusionError;
 use datafusion::physical_plan::RecordBatchStream;
 use datafusion::physical_plan::SendableRecordBatchStream;
 use futures::Stream;
 
-use mfd_runtime_sdk::plugins::cdc::{MutationKind, SyncContext, WalPartMeta};
+use mfd_runtime_sdk::plugins::cdc::{SyncContext, WalPartMeta};
 
 /// Augment a RecordBatch stream with CDC metadata columns.
 /// Returns a new stream that adds mutation, order token, and tie columns
@@ -39,41 +39,8 @@ pub fn augment_stream_with_cdc_columns(
 
 fn build_augmented_schema(original: &SchemaRef) -> SchemaRef {
     let mut fields: Vec<Arc<Field>> = original.fields().iter().cloned().collect();
-    fields.push(Arc::new(Field::new(
-        "_mfd_mutation",
-        DataType::Utf8,
-        false,
-    )));
-    fields.push(Arc::new(Field::new(
-        "_mfd_order_token",
-        DataType::Utf8,
-        false,
-    )));
-    fields.push(Arc::new(Field::new(
-        "_mfd_tie_seq",
-        DataType::Int64,
-        false,
-    )));
-    fields.push(Arc::new(Field::new(
-        "_mfd_tie_ordinal",
-        DataType::Int32,
-        false,
-    )));
-    fields.push(Arc::new(Field::new(
-        "_mfd_tie_row",
-        DataType::Int64,
-        false,
-    )));
+    fields.extend(mfd_cdc::p5_fields().into_iter().map(Arc::new));
     Arc::new(Schema::new(fields))
-}
-
-fn mutation_kind_str(kind: &MutationKind) -> &'static str {
-    match kind {
-        MutationKind::Snapshot => "snapshot",
-        MutationKind::Insert => "insert",
-        MutationKind::Update => "update",
-        MutationKind::Delete => "delete",
-    }
 }
 
 struct CdcEncodeStream {
@@ -106,9 +73,9 @@ impl Stream for CdcEncodeStream {
                 let slice = &this.rows[start..end];
                 this.row_offset = end;
 
-                let mutations: StringArray = slice
+                let mutations: Int32Array = slice
                     .iter()
-                    .map(|r| Some(mutation_kind_str(&r.mutation)))
+                    .map(|r| Some(r.mutation.to_arrow_i32()))
                     .collect();
 
                 if end > this.ties.len() {
@@ -118,21 +85,53 @@ impl Stream for CdcEncodeStream {
                         end,
                     )))));
                 }
-                let order_tokens: StringArray = slice
-                    .iter()
-                    .map(|r| Some(hex::encode(&r.order_token)))
-                    .collect();
+                let order_tokens: BinaryArray =
+                    BinaryArray::from_iter_values(slice.iter().map(|r| r.order_token.as_bytes()));
                 let tie_slice = &this.ties[start..end];
-                let tie_seq: Int64Array = tie_slice.iter().map(|tie| Some(tie.0 as i64)).collect();
-                let tie_ord: Int32Array = tie_slice.iter().map(|tie| Some(tie.1 as i32)).collect();
-                let tie_row: Int64Array = tie_slice.iter().map(|tie| Some(tie.2 as i64)).collect();
+                let mut seq = Vec::with_capacity(tie_slice.len());
+                let mut ord = Vec::with_capacity(tie_slice.len());
+                let mut row = Vec::with_capacity(tie_slice.len());
+                for tie in tie_slice {
+                    let seq_i = match mfd_cdc::p5_tie_seq(tie.0) {
+                        Ok(v) => v,
+                        Err(err) => {
+                            return TaskPoll::Ready(Some(Err(DataFusionError::Internal(
+                                err.to_string(),
+                            ))))
+                        }
+                    };
+                    let ord_i = match mfd_cdc::p5_tie_ord(tie.1) {
+                        Ok(v) => v,
+                        Err(err) => {
+                            return TaskPoll::Ready(Some(Err(DataFusionError::Internal(
+                                err.to_string(),
+                            ))))
+                        }
+                    };
+                    let row_i = match mfd_cdc::p5_tie_row(tie.2) {
+                        Ok(v) => v,
+                        Err(err) => {
+                            return TaskPoll::Ready(Some(Err(DataFusionError::Internal(
+                                err.to_string(),
+                            ))))
+                        }
+                    };
+                    seq.push(Some(seq_i));
+                    ord.push(Some(ord_i));
+                    row.push(Some(row_i));
+                }
+                let tie_seq = Int64Array::from(seq);
+                let tie_ord = Int32Array::from(ord);
+                let tie_row = Int64Array::from(row);
 
                 let mut columns: Vec<Arc<dyn arrow::array::Array>> = batch.columns().to_vec();
-                columns.push(Arc::new(mutations));
-                columns.push(Arc::new(order_tokens));
-                columns.push(Arc::new(tie_seq));
-                columns.push(Arc::new(tie_ord));
-                columns.push(Arc::new(tie_row));
+                columns.extend(mfd_cdc::p5_sidecar_columns(
+                    mutations,
+                    order_tokens,
+                    tie_seq,
+                    tie_ord,
+                    tie_row,
+                ));
 
                 match RecordBatch::try_new(this.schema.clone(), columns) {
                     Ok(augmented) => TaskPoll::Ready(Some(Ok(augmented))),
@@ -157,9 +156,10 @@ impl RecordBatchStream for CdcEncodeStream {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow::array::{Int32Array, Int64Array, StringArray as ArrowStringArray};
+    use arrow::array::{BinaryArray, Int32Array, Int64Array, StringArray as ArrowStringArray};
     use arrow::datatypes::{DataType, Field, Schema};
     use futures::StreamExt;
+    use mfd_runtime_sdk::plugins::cdc::MutationKind;
 
     struct VecBatchStream {
         schema: SchemaRef,
@@ -217,17 +217,20 @@ mod tests {
                 mfd_runtime_sdk::plugins::cdc::WalRowMeta::new(
                     MutationKind::Insert,
                     b"ev1".to_vec(),
-                    vec![0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01],
+                    mfd_cdc::OrderToken::new(vec![0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01])
+                        .unwrap(),
                 ),
                 mfd_runtime_sdk::plugins::cdc::WalRowMeta::new(
                     MutationKind::Update,
                     b"ev2".to_vec(),
-                    vec![0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02],
+                    mfd_cdc::OrderToken::new(vec![0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02])
+                        .unwrap(),
                 ),
                 mfd_runtime_sdk::plugins::cdc::WalRowMeta::new(
                     MutationKind::Delete,
                     b"ev3".to_vec(),
-                    vec![0xAB, 0xCD, 0xEF, 0x01, 0x23, 0x45, 0x67, 0x89],
+                    mfd_cdc::OrderToken::new(vec![0xAB, 0xCD, 0xEF, 0x01, 0x23, 0x45, 0x67, 0x89])
+                        .unwrap(),
                 ),
             ],
         }
@@ -244,13 +247,13 @@ mod tests {
 
         let schema = augmented.schema();
         assert_eq!(schema.fields().len(), 7);
-        assert_eq!(schema.field(2).name(), "_mfd_mutation");
-        assert_eq!(schema.field(2).data_type(), &DataType::Utf8);
-        assert_eq!(schema.field(3).name(), "_mfd_order_token");
-        assert_eq!(schema.field(3).data_type(), &DataType::Utf8);
-        assert_eq!(schema.field(4).name(), "_mfd_tie_seq");
-        assert_eq!(schema.field(5).name(), "_mfd_tie_ordinal");
-        assert_eq!(schema.field(6).name(), "_mfd_tie_row");
+        assert_eq!(schema.field(2).name(), mfd_cdc::CDC_MUTATION_COL);
+        assert_eq!(schema.field(2).data_type(), &DataType::Int32);
+        assert_eq!(schema.field(3).name(), mfd_cdc::CDC_ORDER_COL);
+        assert_eq!(schema.field(3).data_type(), &DataType::Binary);
+        assert_eq!(schema.field(4).name(), mfd_cdc::CDC_SEQ_COL);
+        assert_eq!(schema.field(5).name(), mfd_cdc::CDC_ORD_COL);
+        assert_eq!(schema.field(6).name(), mfd_cdc::CDC_ROW_COL);
 
         let result_batch = augmented.next().await.unwrap().unwrap();
         assert_eq!(result_batch.num_rows(), 3);
@@ -259,20 +262,29 @@ mod tests {
         let mutations = result_batch
             .column(2)
             .as_any()
-            .downcast_ref::<StringArray>()
+            .downcast_ref::<Int32Array>()
             .unwrap();
-        assert_eq!(mutations.value(0), "insert");
-        assert_eq!(mutations.value(1), "update");
-        assert_eq!(mutations.value(2), "delete");
+        assert_eq!(mutations.value(0), MutationKind::Insert.to_arrow_i32());
+        assert_eq!(mutations.value(1), MutationKind::Update.to_arrow_i32());
+        assert_eq!(mutations.value(2), MutationKind::Delete.to_arrow_i32());
 
         let tokens = result_batch
             .column(3)
             .as_any()
-            .downcast_ref::<StringArray>()
+            .downcast_ref::<BinaryArray>()
             .unwrap();
-        assert_eq!(tokens.value(0), "0000000000000001");
-        assert_eq!(tokens.value(1), "0000000000000002");
-        assert_eq!(tokens.value(2), "abcdef0123456789");
+        assert_eq!(
+            tokens.value(0),
+            &[0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01]
+        );
+        assert_eq!(
+            tokens.value(1),
+            &[0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02]
+        );
+        assert_eq!(
+            tokens.value(2),
+            &[0xAB, 0xCD, 0xEF, 0x01, 0x23, 0x45, 0x67, 0x89]
+        );
     }
 
     #[tokio::test]
@@ -292,16 +304,25 @@ mod tests {
         let first_tokens = first
             .column(3)
             .as_any()
-            .downcast_ref::<StringArray>()
+            .downcast_ref::<BinaryArray>()
             .unwrap();
         let second_tokens = second
             .column(3)
             .as_any()
-            .downcast_ref::<StringArray>()
+            .downcast_ref::<BinaryArray>()
             .unwrap();
-        assert_eq!(first_tokens.value(0), "0000000000000001");
-        assert_eq!(second_tokens.value(0), "0000000000000002");
-        assert_eq!(second_tokens.value(1), "abcdef0123456789");
+        assert_eq!(
+            first_tokens.value(0),
+            &[0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01]
+        );
+        assert_eq!(
+            second_tokens.value(0),
+            &[0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02]
+        );
+        assert_eq!(
+            second_tokens.value(1),
+            &[0xAB, 0xCD, 0xEF, 0x01, 0x23, 0x45, 0x67, 0x89]
+        );
         assert!(augmented.next().await.is_none());
     }
 
@@ -310,19 +331,36 @@ mod tests {
         let orig = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
         let augmented = build_augmented_schema(&orig);
         assert_eq!(augmented.fields().len(), 6);
-        assert_eq!(augmented.field(1).name(), "_mfd_mutation");
-        assert_eq!(augmented.field(2).name(), "_mfd_order_token");
-        assert_eq!(augmented.field(3).name(), "_mfd_tie_seq");
-        assert_eq!(augmented.field(4).name(), "_mfd_tie_ordinal");
-        assert_eq!(augmented.field(5).name(), "_mfd_tie_row");
+        assert_eq!(augmented.field(1).name(), mfd_cdc::CDC_MUTATION_COL);
+        assert_eq!(augmented.field(2).name(), mfd_cdc::CDC_ORDER_COL);
+        assert_eq!(augmented.field(3).name(), mfd_cdc::CDC_SEQ_COL);
+        assert_eq!(augmented.field(4).name(), mfd_cdc::CDC_ORD_COL);
+        assert_eq!(augmented.field(5).name(), mfd_cdc::CDC_ROW_COL);
     }
 
     #[test]
-    fn test_mutation_kind_str_all_variants() {
-        assert_eq!(mutation_kind_str(&MutationKind::Snapshot), "snapshot");
-        assert_eq!(mutation_kind_str(&MutationKind::Insert), "insert");
-        assert_eq!(mutation_kind_str(&MutationKind::Update), "update");
-        assert_eq!(mutation_kind_str(&MutationKind::Delete), "delete");
+    fn mutation_kind_arrow_i32_is_one_encoding() {
+        assert_eq!(
+            MutationKind::Snapshot.to_arrow_i32(),
+            mfd_cdc::MUTATION_SNAPSHOT
+        );
+        assert_eq!(
+            MutationKind::Insert.to_arrow_i32(),
+            mfd_cdc::MUTATION_INSERT
+        );
+        assert_eq!(
+            MutationKind::Update.to_arrow_i32(),
+            mfd_cdc::MUTATION_UPDATE
+        );
+        assert_eq!(
+            MutationKind::Delete.to_arrow_i32(),
+            mfd_cdc::MUTATION_DELETE
+        );
+        assert_eq!(
+            MutationKind::from_arrow_i32(mfd_cdc::MUTATION_DELETE).unwrap(),
+            MutationKind::Delete
+        );
+        assert!(MutationKind::from_arrow_i32(0).is_err());
     }
 
     #[tokio::test]
@@ -341,12 +379,12 @@ mod tests {
         let first = mfd_runtime_sdk::plugins::cdc::WalRowMeta::new(
             MutationKind::Insert,
             b"e1".to_vec(),
-            vec![1],
+            mfd_cdc::OrderToken::new(vec![1]).unwrap(),
         );
         let second = mfd_runtime_sdk::plugins::cdc::WalRowMeta::new(
             MutationKind::Update,
             b"e2".to_vec(),
-            vec![1],
+            mfd_cdc::OrderToken::new(vec![1]).unwrap(),
         );
         let meta = WalPartMeta {
             kind: mfd_runtime_sdk::plugins::cdc::WalPartKind::Cdc,
@@ -358,7 +396,7 @@ mod tests {
         let result = augmented.next().await.unwrap().unwrap();
         assert_eq!(result.num_rows(), 2);
         let seq = result
-            .column_by_name("_mfd_tie_seq")
+            .column_by_name(mfd_cdc::CDC_SEQ_COL)
             .unwrap()
             .as_any()
             .downcast_ref::<Int64Array>()
@@ -366,7 +404,7 @@ mod tests {
         assert_eq!(seq.value(0), 9);
         assert_eq!(seq.value(1), 9);
         let ord = result
-            .column_by_name("_mfd_tie_ordinal")
+            .column_by_name(mfd_cdc::CDC_ORD_COL)
             .unwrap()
             .as_any()
             .downcast_ref::<Int32Array>()
@@ -374,7 +412,7 @@ mod tests {
         assert_eq!(ord.value(0), 2);
         assert_eq!(ord.value(1), 2);
         let row = result
-            .column_by_name("_mfd_tie_row")
+            .column_by_name(mfd_cdc::CDC_ROW_COL)
             .unwrap()
             .as_any()
             .downcast_ref::<Int64Array>()
@@ -383,36 +421,8 @@ mod tests {
         assert_eq!(row.value(1), 1);
     }
 
-    #[tokio::test]
-    async fn empty_order_token_encodes_to_empty_hex() {
-        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
-        let batch = RecordBatch::try_new(
-            schema.clone(),
-            vec![Arc::new(Int64Array::from(vec![1i64])) as Arc<dyn arrow::array::Array>],
-        )
-        .unwrap();
-        let stream = Box::pin(VecBatchStream {
-            schema,
-            batches: vec![batch],
-            index: 0,
-        }) as SendableRecordBatchStream;
-        let meta = WalPartMeta {
-            kind: mfd_runtime_sdk::plugins::cdc::WalPartKind::Cdc,
-            row_count: 1,
-            rows: vec![mfd_runtime_sdk::plugins::cdc::WalRowMeta::new(
-                MutationKind::Snapshot,
-                b"snap".to_vec(),
-                vec![],
-            )],
-        };
-        let mut augmented = augment_stream_with_cdc_columns(stream, &meta, &[(1, 0, 0)]);
-        let result = augmented.next().await.unwrap().unwrap();
-        let tokens = result
-            .column_by_name("_mfd_order_token")
-            .unwrap()
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
-        assert_eq!(tokens.value(0), "");
+    #[test]
+    fn empty_order_token_is_unrepresentable() {
+        assert!(mfd_cdc::OrderToken::new(vec![]).is_err());
     }
 }

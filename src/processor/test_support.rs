@@ -135,12 +135,16 @@ pub fn insert_meta(id: &str) -> WalRowMeta {
     WalRowMeta::new(
         MutationKind::Insert,
         id.as_bytes().to_vec(),
-        id.as_bytes().to_vec(),
+        mfd_cdc::OrderToken::new(id.as_bytes().to_vec()).unwrap(),
     )
 }
 
 pub fn meta(kind: MutationKind, id: &str) -> WalRowMeta {
-    WalRowMeta::new(kind, id.as_bytes().to_vec(), id.as_bytes().to_vec())
+    WalRowMeta::new(
+        kind,
+        id.as_bytes().to_vec(),
+        mfd_cdc::OrderToken::new(id.as_bytes().to_vec()).unwrap(),
+    )
 }
 
 #[derive(Clone, Debug)]
@@ -219,7 +223,7 @@ impl Model {
         }
         let schema = event.batch().schema();
         if event.mutation == MutationKind::Update && event.before_row.is_none() {
-            return;
+            panic!("CDC update without before is rejected; dedicated tests call apply_events");
         }
         let new_row = event.row();
         let new_key = encode_key_ids(spec, schema.as_ref(), &new_row).unwrap();

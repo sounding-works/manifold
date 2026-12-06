@@ -7761,6 +7761,11 @@ dependencies = [
 [[package]]
 name = "mfd-cdc"
 version = "0.1.0"
+dependencies = [
+ "arrow 59.3.1",
+ "serde",
+ "serde_derive",
+]
 
 [[package]]
 name = "mfd-connect-gen"
@@ -8105,6 +8110,7 @@ dependencies = [
  "futures",
  "hex",
  "md5",
+ "mfd-cdc",
  "mfd-object-writer",
  "mfd-runtime-sdk",
  "parquet 59.3.1",

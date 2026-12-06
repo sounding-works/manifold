@@ -260,7 +260,7 @@ mod tests {
             vec![WalRowMeta::new(
                 MutationKind::Update,
                 b"1".to_vec(),
-                vec![2],
+                mfd_cdc::OrderToken::new(vec![2]).unwrap(),
             )],
             1,
         )
@@ -281,6 +281,6 @@ mod tests {
         let end = start + idx.part_meta_len as usize;
         let decoded: WalPartMeta = bincode::deserialize(&encoded.bytes[start..end]).unwrap();
         assert_eq!(decoded.kind, crate::plugins::cdc::WalPartKind::Cdc);
-        assert_eq!(decoded.rows[0].order_token, vec![2]);
+        assert_eq!(decoded.rows[0].order_token.as_bytes(), &[2]);
     }
 }

@@ -16,7 +16,7 @@ use crate::compute::{name_for_field_id, ComputeKind, Measure, MeasureKind};
 use crate::helpers::configuration::Config;
 use crate::plugins::cdc::{project_pk_change, CdcEvent, MutationKind, Tie, WalRowMeta};
 use mfd_wal_catalog::{
-    CatalogFence, KvOp, SegmentRow, ManifoldStore, ManifoldStoreRead, StoreFamily,
+    CatalogFence, KvOp, ManifoldStore, ManifoldStoreRead, SegmentRow, StoreFamily,
 };
 
 /// Next unconsumed catalog seq per pipeline. Missing key means no processor is holding reclaim (`u64::MAX`).
@@ -413,12 +413,18 @@ impl StreamState {
             let new_row = row_values(batch, row)?;
             let key = encode_key_ids(agg, batch.schema().as_ref(), &new_row)?;
             let mutation = meta.map(|m| m.mutation).unwrap_or(MutationKind::Insert);
-            let mut applied: Vec<(Vec<u8>, MutationKind, String, BTreeMap<String, Value>)> =
-                Vec::new();
+            let mut applied: Vec<(
+                crate::plugins::cdc::EventId,
+                MutationKind,
+                String,
+                BTreeMap<String, Value>,
+            )> = Vec::new();
             if let Some(meta) = meta {
                 if mutation == MutationKind::Update && meta.before.is_none() {
-                    next_cursor.row_index = (row as u64) + 1;
-                    continue;
+                    return Err(format!(
+                        "CDC update rejected: no before-image event_id={}",
+                        String::from_utf8_lossy(meta.event_id.as_bytes())
+                    ));
                 }
                 let event = CdcEvent::from_wal(
                     meta,
@@ -429,21 +435,16 @@ impl StreamState {
                     },
                 );
                 let halves = project_pk_change(event, key.as_bytes());
-                let candidate = crate::plugins::cdc::StoredWinner {
-                    order: meta.order_token.clone(),
-                    tie: halves[0].tie.unwrap_or(Tie {
-                        seq: next_cursor.seq,
-                        ordinal: next_cursor.slice_ordinal,
-                        row: row as u64,
-                    }),
-                };
+                let candidate = halves[0]
+                    .stored_winner()
+                    .ok_or_else(|| "CDC processor from_wal event is missing a tie".to_string())?;
                 let mut skip = false;
                 let mut retracts = Vec::new();
                 for half in &halves {
                     if half.event_id.is_empty() {
                         continue;
                     }
-                    let dkey = self.dedup_key(store_id(agg)?, &half.event_id);
+                    let dkey = self.dedup_key(store_id(agg)?, half.event_id.as_bytes());
                     let stored = load_applied_copy(self.get_raw(&dkey)?)?;
                     let pending = dedup
                         .iter()
@@ -473,10 +474,7 @@ impl StreamState {
                     )?;
                 }
                 if halves.len() == 2 {
-                    let Some(old) = parse_before_row(meta) else {
-                        next_cursor.row_index = (row as u64) + 1;
-                        continue;
-                    };
+                    let old = parse_before_row(meta)?;
                     let old_key = encode_key_ids(agg, batch.schema().as_ref(), &old)?;
                     apply_mutation(
                         agg,
@@ -513,9 +511,9 @@ impl StreamState {
                 } else {
                     let old_row = match mutation {
                         MutationKind::Insert | MutationKind::Snapshot => None,
-                        MutationKind::Update => parse_before_row(meta),
-                        MutationKind::Delete => match parse_before_row(meta) {
-                            Some(old) => Some(old),
+                        MutationKind::Update => Some(parse_before_row(meta)?),
+                        MutationKind::Delete => match meta.before {
+                            Some(_) => Some(parse_before_row(meta)?),
                             None => self.same_key_row(store_id(agg)?, &key, &last_rows)?,
                         },
                     };
@@ -552,12 +550,16 @@ impl StreamState {
                 if event_id.is_empty() {
                     continue;
                 }
-                let dkey = self.dedup_key(store_id(agg)?, &event_id);
+                let dkey = self.dedup_key(store_id(agg)?, event_id.as_bytes());
                 dedup.retain(|(key, _)| key != &dkey);
+                let order = meta
+                    .ok_or_else(|| "CDC applied copy requires WalRowMeta".to_string())?
+                    .order_token
+                    .clone();
                 dedup.push((
                     dkey,
                     AppliedCopy {
-                        order: meta.map(|m| m.order_token.clone()).unwrap_or_default(),
+                        order,
                         seq: next_cursor.seq,
                         ordinal: next_cursor.slice_ordinal,
                         row: row as u64,
@@ -696,7 +698,7 @@ impl StreamState {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct AppliedCopy {
-    order: Vec<u8>,
+    order: crate::plugins::cdc::OrderToken,
     seq: u64,
     ordinal: u32,
     row: u64,
@@ -707,14 +709,14 @@ struct AppliedCopy {
 
 impl AppliedCopy {
     fn winner(&self) -> crate::plugins::cdc::StoredWinner {
-        crate::plugins::cdc::StoredWinner {
-            order: self.order.clone(),
-            tie: crate::plugins::cdc::Tie {
+        crate::plugins::cdc::StoredWinner::new(
+            self.order.clone(),
+            crate::plugins::cdc::Tie {
                 seq: self.seq,
                 ordinal: self.ordinal,
                 row: self.row,
             },
-        }
+        )
     }
 }
 
@@ -755,10 +757,13 @@ fn retract_applied(
     )
 }
 
-fn parse_before_row(meta: &WalRowMeta) -> Option<BTreeMap<String, Value>> {
-    meta.before
+fn parse_before_row(meta: &WalRowMeta) -> Result<BTreeMap<String, Value>, String> {
+    let before = meta
+        .before
         .as_ref()
-        .and_then(|before| serde_json::from_slice(&before.row).ok())
+        .ok_or_else(|| "CDC update before-image is not a row".to_string())?;
+    serde_json::from_slice(&before.row)
+        .map_err(|_| "CDC update before-image is not a row".to_string())
 }
 
 fn apply_mutation(
@@ -1361,7 +1366,7 @@ mod tests {
         WalRowMeta::new(
             MutationKind::Insert,
             id.as_bytes().to_vec(),
-            id.as_bytes().to_vec(),
+            mfd_cdc::OrderToken::new(id.as_bytes().to_vec()).unwrap(),
         )
     }
 
@@ -1420,8 +1425,12 @@ mod tests {
             )
             .unwrap();
         let second = invoice_batch(&["A"], &[150], &["inv"]);
-        let update = WalRowMeta::new(MutationKind::Update, b"e2".to_vec(), b"e2".to_vec())
-            .with_before(super::test_support::invoice_before("A", 100, "inv"));
+        let update = WalRowMeta::new(
+            MutationKind::Update,
+            b"e2".to_vec(),
+            mfd_cdc::OrderToken::new(b"e2".to_vec()).unwrap(),
+        )
+        .with_before(super::test_support::invoice_before("A", 100, "inv"));
         state
             .apply_events(
                 &spec,
@@ -1465,7 +1474,11 @@ mod tests {
             )
             .unwrap();
         let del = invoice_batch(&["A"], &[80], &["inv"]);
-        let meta = WalRowMeta::new(MutationKind::Delete, b"e2".to_vec(), b"e2".to_vec());
+        let meta = WalRowMeta::new(
+            MutationKind::Delete,
+            b"e2".to_vec(),
+            mfd_cdc::OrderToken::new(b"e2".to_vec()).unwrap(),
+        );
         state
             .apply_events(
                 &spec,
@@ -1484,7 +1497,11 @@ mod tests {
                 .unwrap(),
             0.0
         );
-        let missing = WalRowMeta::new(MutationKind::Delete, b"e3".to_vec(), b"e3".to_vec());
+        let missing = WalRowMeta::new(
+            MutationKind::Delete,
+            b"e3".to_vec(),
+            mfd_cdc::OrderToken::new(b"e3".to_vec()).unwrap(),
+        );
         state
             .apply_events(
                 &spec,
@@ -1510,12 +1527,20 @@ mod tests {
         let state = state();
         let spec = agg();
         let first = invoice_batch(&["A"], &[40], &["inv"]);
-        let low = WalRowMeta::new(MutationKind::Insert, b"same".to_vec(), vec![1]);
+        let low = WalRowMeta::new(
+            MutationKind::Insert,
+            b"same".to_vec(),
+            mfd_cdc::OrderToken::new(vec![1]).unwrap(),
+        );
         state
             .apply_events(&spec, WalCursor::default(), &first, Some(&[low]), 0)
             .unwrap();
         let second = invoice_batch(&["A"], &[90], &["inv"]);
-        let high = WalRowMeta::new(MutationKind::Insert, b"same".to_vec(), vec![2]);
+        let high = WalRowMeta::new(
+            MutationKind::Insert,
+            b"same".to_vec(),
+            mfd_cdc::OrderToken::new(vec![2]).unwrap(),
+        );
         state
             .apply_events(
                 &spec,
@@ -1540,7 +1565,11 @@ mod tests {
                 .unwrap(),
             1.0
         );
-        let lower = WalRowMeta::new(MutationKind::Insert, b"same".to_vec(), vec![1]);
+        let lower = WalRowMeta::new(
+            MutationKind::Insert,
+            b"same".to_vec(),
+            mfd_cdc::OrderToken::new(vec![1]).unwrap(),
+        );
         let stale = invoice_batch(&["A"], &[5], &["inv"]);
         state
             .apply_events(
@@ -1612,8 +1641,12 @@ mod tests {
             )
             .unwrap();
         let moved = invoice_batch(&["B"], &[40], &["inv"]);
-        let update = WalRowMeta::new(MutationKind::Update, b"e2".to_vec(), b"e2".to_vec());
-        state
+        let update = WalRowMeta::new(
+            MutationKind::Update,
+            b"e2".to_vec(),
+            mfd_cdc::OrderToken::new(b"e2".to_vec()).unwrap(),
+        );
+        let err = state
             .apply_events(
                 &spec,
                 WalCursor {
@@ -1624,7 +1657,8 @@ mod tests {
                 Some(&[update]),
                 0,
             )
-            .unwrap();
+            .unwrap_err();
+        assert!(err.contains("no before-image"), "{err}");
         assert_eq!(
             state
                 .measure("customer_invoice_totals", "A", "invoice_total")
@@ -1636,6 +1670,51 @@ mod tests {
                 .measure("customer_invoice_totals", "B", "invoice_total")
                 .unwrap(),
             0.0
+        );
+    }
+
+    #[test]
+    fn cdc_update_unparseable_before_is_rejected() {
+        let state = state();
+        let spec = agg();
+        let first = invoice_batch(&["A"], &[25], &["inv"]);
+        state
+            .apply_events(
+                &spec,
+                WalCursor::default(),
+                &first,
+                Some(&[insert_meta("e1")]),
+                0,
+            )
+            .unwrap();
+        let same = invoice_batch(&["A"], &[40], &["inv"]);
+        let update = WalRowMeta::new(
+            MutationKind::Update,
+            b"e2".to_vec(),
+            mfd_cdc::OrderToken::new(b"e2".to_vec()).unwrap(),
+        )
+        .with_before(crate::plugins::cdc::BeforeImage {
+            key: b"A".to_vec(),
+            row: b"not-json".to_vec(),
+        });
+        let err = state
+            .apply_events(
+                &spec,
+                WalCursor {
+                    row_index: 1,
+                    ..WalCursor::default()
+                },
+                &same,
+                Some(&[update]),
+                0,
+            )
+            .unwrap_err();
+        assert!(err.contains("before-image is not a row"), "{err}");
+        assert_eq!(
+            state
+                .measure("customer_invoice_totals", "A", "invoice_total")
+                .unwrap(),
+            25.0
         );
     }
 
@@ -1654,16 +1733,20 @@ mod tests {
             )
             .unwrap();
         let moved = invoice_batch(&["B"], &[25], &["inv"]);
-        let update = WalRowMeta::new(MutationKind::Update, b"e2".to_vec(), b"e2".to_vec())
-            .with_before(crate::plugins::cdc::BeforeImage {
-                key: b"A".to_vec(),
-                row: serde_json::to_vec(&BTreeMap::from([
-                    ("customer_id".to_string(), Value::String("A".into())),
-                    ("amount".to_string(), Value::from(25)),
-                    ("invoice_id".to_string(), Value::String("inv".into())),
-                ]))
-                .unwrap(),
-            });
+        let update = WalRowMeta::new(
+            MutationKind::Update,
+            b"e2".to_vec(),
+            mfd_cdc::OrderToken::new(b"e2".to_vec()).unwrap(),
+        )
+        .with_before(crate::plugins::cdc::BeforeImage {
+            key: b"A".to_vec(),
+            row: serde_json::to_vec(&BTreeMap::from([
+                ("customer_id".to_string(), Value::String("A".into())),
+                ("amount".to_string(), Value::from(25)),
+                ("invoice_id".to_string(), Value::String("inv".into())),
+            ]))
+            .unwrap(),
+        });
         state
             .apply_events(
                 &spec,
@@ -1695,16 +1778,20 @@ mod tests {
         let state = state();
         let spec = agg();
         let batch = invoice_batch(&["A", "B"], &[25, 25], &["inv", "inv"]);
-        let update = WalRowMeta::new(MutationKind::Update, b"e2".to_vec(), b"e2".to_vec())
-            .with_before(crate::plugins::cdc::BeforeImage {
-                key: b"A".to_vec(),
-                row: serde_json::to_vec(&BTreeMap::from([
-                    ("customer_id".to_string(), Value::String("A".into())),
-                    ("amount".to_string(), Value::from(25)),
-                    ("invoice_id".to_string(), Value::String("inv".into())),
-                ]))
-                .unwrap(),
-            });
+        let update = WalRowMeta::new(
+            MutationKind::Update,
+            b"e2".to_vec(),
+            mfd_cdc::OrderToken::new(b"e2".to_vec()).unwrap(),
+        )
+        .with_before(crate::plugins::cdc::BeforeImage {
+            key: b"A".to_vec(),
+            row: serde_json::to_vec(&BTreeMap::from([
+                ("customer_id".to_string(), Value::String("A".into())),
+                ("amount".to_string(), Value::from(25)),
+                ("invoice_id".to_string(), Value::String("inv".into())),
+            ]))
+            .unwrap(),
+        });
         state
             .apply_events(
                 &spec,

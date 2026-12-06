@@ -40,19 +40,9 @@ pub fn dest_schema(
 }
 
 /// Drop rows whose event-time column is null or unparsable. Caller deadletters `dropped`.
+/// The YAML name and the Arrow field are the same identifier after clean.
 fn event_time_column_index(schema: &Schema, col: &str) -> Result<usize, String> {
-    let trimmed = col.trim();
-    let mut names = vec![trimmed.to_string()];
-    let stripped = trimmed.trim_matches('_');
-    if stripped != trimmed && !stripped.is_empty() {
-        names.push(stripped.to_string());
-    }
-    for name in &names {
-        if let Ok(idx) = schema.index_of(name) {
-            return Ok(idx);
-        }
-    }
-    schema.index_of(trimmed).map_err(|err| err.to_string())
+    schema.index_of(col.trim()).map_err(|err| err.to_string())
 }
 
 pub fn drop_invalid_event_times(
@@ -266,9 +256,21 @@ mod tests {
     fn filter_keeps_cdc_sidecar() {
         let batch = invoice_batch(&["a", "b", "c"], &[0, 5, 0]);
         let cdc = vec![
-            WalRowMeta::new(MutationKind::Insert, b"a".to_vec(), vec![1]),
-            WalRowMeta::new(MutationKind::Insert, b"b".to_vec(), vec![2]),
-            WalRowMeta::new(MutationKind::Insert, b"c".to_vec(), vec![3]),
+            WalRowMeta::new(
+                MutationKind::Insert,
+                b"a".to_vec(),
+                mfd_cdc::OrderToken::new(vec![1]).unwrap(),
+            ),
+            WalRowMeta::new(
+                MutationKind::Insert,
+                b"b".to_vec(),
+                mfd_cdc::OrderToken::new(vec![2]).unwrap(),
+            ),
+            WalRowMeta::new(
+                MutationKind::Insert,
+                b"c".to_vec(),
+                mfd_cdc::OrderToken::new(vec![3]).unwrap(),
+            ),
         ];
         let select = StatelessSelect {
             filter: Some("amount > 0".into()),
@@ -276,7 +278,7 @@ mod tests {
         };
         let aligned = apply_stateless(&[], Some(&select), batch, Some(cdc)).unwrap();
         assert_eq!(aligned.batch.num_rows(), 1);
-        assert_eq!(aligned.cdc.as_ref().unwrap()[0].event_id, b"b");
+        assert_eq!(aligned.cdc.as_ref().unwrap()[0].event_id.as_bytes(), b"b");
     }
 
     #[test]
@@ -344,14 +346,29 @@ mod tests {
     }
 
     #[test]
-    fn drop_invalid_event_times_resolves_cleaned_mfd_column() {
+    fn drop_invalid_event_times_requires_the_configured_name() {
         let batch = RecordBatch::try_from_iter(vec![(
             "mfd_event_time",
             Arc::new(Int64Array::from(vec![1_794_063_845i64])) as arrow::array::ArrayRef,
         )])
         .unwrap();
-        let (aligned, dropped) =
-            drop_invalid_event_times(batch, None, "_mfd_event_time").unwrap();
+        let err = drop_invalid_event_times(batch, None, "_mfd_event_time").unwrap_err();
+        assert!(
+            err.contains("Unable to get field")
+                || err.contains("not found")
+                || err.contains("_mfd_event_time"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn drop_invalid_event_times_hits_the_exact_name() {
+        let batch = RecordBatch::try_from_iter(vec![(
+            "_mfd_event_time",
+            Arc::new(Int64Array::from(vec![1_794_063_845i64])) as arrow::array::ArrayRef,
+        )])
+        .unwrap();
+        let (aligned, dropped) = drop_invalid_event_times(batch, None, "_mfd_event_time").unwrap();
         assert_eq!(dropped, 0);
         assert_eq!(aligned.batch.num_rows(), 1);
     }

@@ -373,19 +373,22 @@ mod tests {
 
     #[test]
     fn pin_catalog_range_rewinds_start_and_keeps_the_tip() {
-        use mfd_cdc::RangeBoundary;
+        use mfd_cdc::{IngestBatchId, RangeBoundary};
         let entries = vec![
             CatalogEntry {
                 seq: 1,
-                boundaries: vec![RangeBoundary::Ingest(7)],
+                boundaries: vec![RangeBoundary::Ingest(IngestBatchId::new(7).unwrap())],
             },
             CatalogEntry {
                 seq: 2,
-                boundaries: vec![RangeBoundary::Ingest(8)],
+                boundaries: vec![RangeBoundary::Ingest(IngestBatchId::new(8).unwrap())],
             },
             CatalogEntry {
                 seq: 3,
-                boundaries: vec![RangeBoundary::Ingest(7), RangeBoundary::Ingest(8)],
+                boundaries: vec![
+                    RangeBoundary::Ingest(IngestBatchId::new(7).unwrap()),
+                    RangeBoundary::Ingest(IngestBatchId::new(8).unwrap()),
+                ],
             },
         ];
         assert_eq!(pin_catalog_range(&entries, 3), (1, 3));

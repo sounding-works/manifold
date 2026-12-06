@@ -1,7 +1,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use mfd::plugins::cdc::MutationKind;
+use mfd::plugins::cdc::{MutationKind, OrderToken};
 use mfd::sqlrt::cdc_reconcile::{attach_cdc_sidecar, reconcile_cdc};
 use mfd::sqlrt::dst::{batch_from_row, UserRow};
 
@@ -26,7 +26,7 @@ fuzz_target!(|data: &[u8]| {
         if let Ok(batch) = attach_cdc_sidecar(
             batch_from_row(&row),
             &[mutation],
-            &[vec![*b]],
+            &[OrderToken::new(vec![*b]).unwrap()],
             i as u64 + 1,
             0,
             0,

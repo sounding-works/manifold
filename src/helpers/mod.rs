@@ -587,14 +587,6 @@ impl Helpers {
         if flattened != trimmed {
             names.push(flattened);
         }
-        let stripped = trimmed.trim_matches('_');
-        if stripped != trimmed && !stripped.is_empty() {
-            names.push(stripped.to_string());
-            let stripped_flat = stripped.replace('.', "_");
-            if stripped_flat != stripped {
-                names.push(stripped_flat);
-            }
-        }
         names
     }
 

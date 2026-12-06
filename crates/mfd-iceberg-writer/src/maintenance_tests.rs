@@ -2,7 +2,7 @@
 
 use super::grouped_tests::{scanned_ids, Harness, NAMESPACE};
 use super::*;
-use arrow::array::Int64Array;
+use arrow::array::{Array, BinaryArray, Int64Array, LargeBinaryArray};
 use mfd_runtime_sdk::plugins::cdc::{
     EffectiveGuarantee, MutationKind, NamespaceContract, SyncContext, WalPartMeta, WalRowMeta,
 };
@@ -59,7 +59,11 @@ async fn cdc_write(harness: &Harness, key: &str, events: &[(i64, MutationKind, u
     let rows = events
         .iter()
         .map(|(id, mutation, token)| {
-            WalRowMeta::new(*mutation, vec![*id as u8, *token], vec![0, *token])
+            WalRowMeta::new(
+                *mutation,
+                vec![*id as u8, *token],
+                mfd_cdc::OrderToken::new(vec![0, *token]).unwrap(),
+            )
         })
         .collect::<Vec<_>>();
     let cdc = SyncContext {
@@ -160,6 +164,19 @@ fn data_dir_files(harness: &Harness) -> usize {
     .count()
 }
 
+fn order_token_hex(column: &dyn Array, row: usize) -> String {
+    if let Some(arr) = column.as_any().downcast_ref::<BinaryArray>() {
+        return hex::encode(arr.value(row));
+    }
+    if let Some(arr) = column.as_any().downcast_ref::<LargeBinaryArray>() {
+        return hex::encode(arr.value(row));
+    }
+    panic!(
+        "P5 order column must be Binary or LargeBinary, got {:?}",
+        column.data_type()
+    );
+}
+
 async fn rows_with_tokens(table: &iceberg::table::Table) -> Vec<(i64, String)> {
     let batches: Vec<RecordBatch> = table
         .scan()
@@ -180,14 +197,9 @@ async fn rows_with_tokens(table: &iceberg::table::Table) -> Vec<(i64, String)> {
             .as_any()
             .downcast_ref::<Int64Array>()
             .unwrap();
-        let tokens = batch
-            .column_by_name("_mfd_order_token")
-            .unwrap()
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap();
+        let tokens = batch.column_by_name("_mfd_cdc_order").unwrap();
         for row in 0..batch.num_rows() {
-            rows.push((ids.value(row), tokens.value(row).to_string()));
+            rows.push((ids.value(row), order_token_hex(tokens, row)));
         }
     }
     rows.sort();
@@ -448,9 +460,14 @@ async fn try_cdc_write_tokens(
     let rows = events
         .iter()
         .map(|(id, mutation, token)| {
-            WalRowMeta::new(*mutation, id.to_be_bytes().to_vec(), token.clone())
+            Ok(WalRowMeta::new(
+                *mutation,
+                id.to_be_bytes().to_vec(),
+                mfd_cdc::OrderToken::new(token.clone())
+                    .map_err(|err| std::io::Error::other(err.to_string()))?,
+            ))
         })
-        .collect::<Vec<_>>();
+        .collect::<Result<Vec<_>, std::io::Error>>()?;
     let cdc = SyncContext {
         part_meta: WalPartMeta::cdc(rows, events.len() as u64)
             .map_err(|err| std::io::Error::other(err.to_string()))?,

@@ -1,21 +1,343 @@
 //! One winner test. Callers do not compare tokens themselves.
+//!
+//! Newtypes live here. `WalRowMeta` / `CdcEvent` in `cdc.rs` use them.
+//! Empty [`OrderToken`] is unrepresentable.
+
+use arrow::array::{Array, ArrayRef, BinaryArray, Int32Array, Int64Array, LargeBinaryArray};
+use arrow::datatypes::{DataType, Field};
+use serde::de::{self, Deserializer, Visitor};
+use serde::{Deserialize, Serialize};
+use std::fmt;
+use std::sync::Arc;
 
 /// Iceberg side-file shard count. Query and the writer share this bound.
 pub const ICEBERG_CDC_STATE_SHARDS: u8 = 64;
 
+/// One Arrow / SQL spelling of `(MutationKind, OrderToken, Tie)`.
+pub const CDC_MUTATION_COL: &str = "_mfd_cdc_mutation";
+pub const CDC_ORDER_COL: &str = "_mfd_cdc_order";
+pub const CDC_SEQ_COL: &str = "_mfd_cdc_seq";
+pub const CDC_ORD_COL: &str = "_mfd_cdc_ord";
+pub const CDC_ROW_COL: &str = "_mfd_cdc_row";
+
+/// Physical type of one P5 column. Arrow `Field` builders and SQL DDL map this.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum P5PhysicalType {
+    Int32,
+    Int64,
+    Binary,
+}
+
+/// The only P5 column list. Query sidecar and changelog encode iterate this.
+pub const P5_COLUMNS: [(&str, P5PhysicalType); 5] = [
+    (CDC_MUTATION_COL, P5PhysicalType::Int32),
+    (CDC_ORDER_COL, P5PhysicalType::Binary),
+    (CDC_SEQ_COL, P5PhysicalType::Int64),
+    (CDC_ORD_COL, P5PhysicalType::Int32),
+    (CDC_ROW_COL, P5PhysicalType::Int64),
+];
+
+/// Arrow type of one P5 physical type. Iceberg Binary may scan as LargeBinary.
+pub fn p5_arrow_type(ty: P5PhysicalType) -> DataType {
+    match ty {
+        P5PhysicalType::Int32 => DataType::Int32,
+        P5PhysicalType::Int64 => DataType::Int64,
+        P5PhysicalType::Binary => DataType::Binary,
+    }
+}
+
+/// The only P5 Field list. Query sidecar and changelog encode use this.
+pub fn p5_fields() -> Vec<Field> {
+    P5_COLUMNS
+        .iter()
+        .map(|(name, ty)| Field::new(*name, p5_arrow_type(*ty), false))
+        .collect()
+}
+
+/// True when `name` is one of [`P5_COLUMNS`].
+pub fn is_p5_column(name: &str) -> bool {
+    P5_COLUMNS.iter().any(|(col, _)| *col == name)
+}
+
+/// Order + tie names warehouse apply writes. Mutation is the apply projection, not these columns.
+pub fn p5_apply_columns() -> impl Iterator<Item = &'static str> {
+    P5_COLUMNS
+        .iter()
+        .map(|(name, _)| *name)
+        .filter(|name| *name != CDC_MUTATION_COL)
+}
+
+/// P5 sidecar arrays in [`P5_COLUMNS`] order.
+pub fn p5_sidecar_columns(
+    mutation: Int32Array,
+    order: BinaryArray,
+    seq: Int64Array,
+    ord: Int32Array,
+    row: Int64Array,
+) -> [ArrayRef; 5] {
+    [
+        Arc::new(mutation),
+        Arc::new(order),
+        Arc::new(seq),
+        Arc::new(ord),
+        Arc::new(row),
+    ]
+}
+
+/// Order-token bytes from P5 Binary, or Iceberg-scan LargeBinary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct P5OrderDecodeError;
+
+impl fmt::Display for P5OrderDecodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{CDC_ORDER_COL} must be Binary or LargeBinary")
+    }
+}
+
+impl std::error::Error for P5OrderDecodeError {}
+
+/// P5 signed integers. Ties that do not fit fail closed at encode, not wrap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct P5TieOverflow;
+
+impl fmt::Display for P5TieOverflow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "CDC tie does not fit the P5 signed integer columns")
+    }
+}
+
+impl std::error::Error for P5TieOverflow {}
+
+pub fn p5_tie_seq(seq: u64) -> Result<i64, P5TieOverflow> {
+    i64::try_from(seq).map_err(|_| P5TieOverflow)
+}
+
+pub fn p5_tie_ord(ordinal: u32) -> Result<i32, P5TieOverflow> {
+    i32::try_from(ordinal).map_err(|_| P5TieOverflow)
+}
+
+pub fn p5_tie_row(row: u64) -> Result<i64, P5TieOverflow> {
+    i64::try_from(row).map_err(|_| P5TieOverflow)
+}
+
+pub fn p5_order_bytes(col: &dyn Array, row: usize) -> Result<&[u8], P5OrderDecodeError> {
+    if let Some(arr) = col.as_any().downcast_ref::<BinaryArray>() {
+        return Ok(arr.value(row));
+    }
+    if let Some(arr) = col.as_any().downcast_ref::<LargeBinaryArray>() {
+        return Ok(arr.value(row));
+    }
+    Err(P5OrderDecodeError)
+}
+
+/// `MutationKind` Arrow / SQL integer. Not an apply-projection 0/1.
+pub const MUTATION_SNAPSHOT: i32 = 1;
+pub const MUTATION_INSERT: i32 = 2;
+pub const MUTATION_UPDATE: i32 = 3;
+pub const MUTATION_DELETE: i32 = 4;
+
 /// WAL address tie. A later `(seq, ordinal, row)` wins when tokens are equal.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct Tie {
     pub seq: u64,
     pub ordinal: u32,
     pub row: u64,
 }
 
-/// Committed winner. The tie is kept.
+/// Non-empty order token. Bytewise [`Ord`]. Width is checked at `WalPartMeta::cdc`.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(transparent)]
+pub struct OrderToken(Vec<u8>);
+
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmptyOrderToken;
+
+impl fmt::Display for EmptyOrderToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "CDC order token must be non-empty")
+    }
+}
+
+impl std::error::Error for EmptyOrderToken {}
+
+impl OrderToken {
+    pub fn new(bytes: Vec<u8>) -> Result<Self, EmptyOrderToken> {
+        if bytes.is_empty() {
+            Err(EmptyOrderToken)
+        } else {
+            Ok(Self(bytes))
+        }
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.0
+    }
+}
+
+impl TryFrom<Vec<u8>> for OrderToken {
+    type Error = EmptyOrderToken;
+
+    fn try_from(bytes: Vec<u8>) -> Result<Self, Self::Error> {
+        Self::new(bytes)
+    }
+}
+
+impl TryFrom<&[u8]> for OrderToken {
+    type Error = EmptyOrderToken;
+
+    fn try_from(bytes: &[u8]) -> Result<Self, Self::Error> {
+        Self::new(bytes.to_vec())
+    }
+}
+
+impl AsRef<[u8]> for OrderToken {
+    fn as_ref(&self) -> &[u8] {
+        self.as_bytes()
+    }
+}
+
+impl<'de> Deserialize<'de> for OrderToken {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct BytesVisitor;
+        impl<'de> Visitor<'de> for BytesVisitor {
+            type Value = OrderToken;
+
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a non-empty CDC order token")
+            }
+
+            fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+                OrderToken::new(v.to_vec()).map_err(E::custom)
+            }
+
+            fn visit_byte_buf<E: de::Error>(self, v: Vec<u8>) -> Result<Self::Value, E> {
+                OrderToken::new(v).map_err(E::custom)
+            }
+
+            fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut bytes = Vec::new();
+                while let Some(b) = seq.next_element::<u8>()? {
+                    bytes.push(b);
+                }
+                OrderToken::new(bytes).map_err(de::Error::custom)
+            }
+        }
+        deserializer.deserialize_byte_buf(BytesVisitor)
+    }
+}
+
+/// Source-defined equality token. Empty is allowed; it is not an order token.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct EventId(Vec<u8>);
+
+impl EventId {
+    pub fn new(bytes: Vec<u8>) -> Self {
+        Self(bytes)
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.0
+    }
+}
+
+impl From<Vec<u8>> for EventId {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self::new(bytes)
+    }
+}
+
+impl From<&[u8]> for EventId {
+    fn from(bytes: &[u8]) -> Self {
+        Self::new(bytes.to_vec())
+    }
+}
+
+impl AsRef<[u8]> for EventId {
+    fn as_ref(&self) -> &[u8] {
+        self.as_bytes()
+    }
+}
+
+/// Ingest batch id. None on `WalRowMeta` means unstamped. Zero is not a value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct IngestBatchId(u64);
+
+impl IngestBatchId {
+    pub fn new(id: u64) -> Option<Self> {
+        (id != 0).then_some(Self(id))
+    }
+
+    pub fn get(self) -> u64 {
+        self.0
+    }
+}
+
+/// Source transaction id, when the plugin sent one.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SourceTransactionId(Vec<u8>);
+
+impl SourceTransactionId {
+    pub fn new(bytes: Vec<u8>) -> Self {
+        Self(bytes)
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.0
+    }
+}
+
+impl From<Vec<u8>> for SourceTransactionId {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self::new(bytes)
+    }
+}
+
+impl From<&[u8]> for SourceTransactionId {
+    fn from(bytes: &[u8]) -> Self {
+        Self::new(bytes.to_vec())
+    }
+}
+
+impl AsRef<[u8]> for SourceTransactionId {
+    fn as_ref(&self) -> &[u8] {
+        self.as_bytes()
+    }
+}
+
+/// Committed winner. The tie is kept.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredWinner {
-    pub order: Vec<u8>,
+    pub order: OrderToken,
     pub tie: Tie,
+}
+
+impl StoredWinner {
+    pub fn new(order: OrderToken, tie: Tie) -> Self {
+        Self { order, tie }
+    }
 }
 
 /// Length-prefixed column name then value. Query and Iceberg share this.
@@ -80,6 +402,41 @@ pub fn beats(candidate: &StoredWinner, incumbent: &StoredWinner) -> bool {
     }
 }
 
+/// SQL text of [`beats`] on P5 column expressions. This is the only generator.
+/// [`beats_as_sql`] evaluates these operators in Rust.
+pub fn sql_beats(
+    cand_tok: &str,
+    cand_seq: &str,
+    cand_ord: &str,
+    cand_row: &str,
+    inc_tok: &str,
+    inc_seq: &str,
+    inc_ord: &str,
+    inc_row: &str,
+) -> String {
+    format!(
+        "({cand_tok} > {inc_tok} OR ({cand_tok} = {inc_tok} AND ({cand_seq} > {inc_seq} OR ({cand_seq} = {inc_seq} AND ({cand_ord} > {inc_ord} OR ({cand_ord} = {inc_ord} AND {cand_row} > {inc_row}))))))"
+    )
+}
+
+/// Rust evaluation of the [`sql_beats`] operators on P5 physical types.
+/// Ties that do not fit signed SQL are not compared here; stamp must reject them.
+pub fn beats_as_sql(candidate: &StoredWinner, incumbent: &StoredWinner) -> bool {
+    let cand_tok = candidate.order.as_bytes();
+    let inc_tok = incumbent.order.as_bytes();
+    let cand_seq = candidate.tie.seq as i64;
+    let inc_seq = incumbent.tie.seq as i64;
+    let cand_ord = candidate.tie.ordinal as i32;
+    let inc_ord = incumbent.tie.ordinal as i32;
+    let cand_row = candidate.tie.row as i64;
+    let inc_row = incumbent.tie.row as i64;
+    cand_tok > inc_tok
+        || (cand_tok == inc_tok
+            && (cand_seq > inc_seq
+                || (cand_seq == inc_seq
+                    && (cand_ord > inc_ord || (cand_ord == inc_ord && cand_row > inc_row)))))
+}
+
 /// Row slot vs tombstone slot with no incoming event. A strictly stronger
 /// tombstone is the incumbent. Equal winners keep the row.
 pub fn stored_incumbent(
@@ -122,48 +479,26 @@ pub fn winner_of_set(
 }
 
 /// Insert half of a primary-key split. The delete half keeps `parent`.
-pub fn derived_insert_event_id(parent: &[u8]) -> Vec<u8> {
-    let mut id = parent.to_vec();
+pub fn derived_insert_event_id(parent: &EventId) -> EventId {
+    let mut id = parent.as_bytes().to_vec();
     id.extend_from_slice(b"\0insert");
-    id
-}
-
-/// Fixed-width hex tokens. Equal width is required. The incoming token replaces
-/// the seen token only when [`beats`] says so. Ties are equal here because the
-/// Iceberg shard does not yet store one; an equal token does not replace.
-pub fn incoming_replaces_fixed_width(seen: &str, incoming: &str) -> Result<bool, String> {
-    validate_fixed_width_hex(seen)?;
-    validate_fixed_width_hex(incoming)?;
-    if seen.len() != incoming.len() {
-        return Err(format!(
-            "CDC order token width changed from {} to {}",
-            seen.len(),
-            incoming.len()
-        ));
-    }
-    let seen = stored(seen.as_bytes(), 0);
-    let incoming = stored(incoming.as_bytes(), 0);
-    Ok(beats(&incoming, &seen))
-}
-
-fn validate_fixed_width_hex(token: &str) -> Result<(), String> {
-    if token.is_empty() || token.len() % 2 != 0 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(format!("CDC order token '{token}' is not fixed-width hex"));
-    }
-    Ok(())
+    EventId::new(id)
 }
 
 /// Which id a range pin must not split. A source transaction id wins when the
 /// plugin sent one. Otherwise the ingest batch id is the boundary.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum RangeBoundary {
-    Source(Vec<u8>),
-    Ingest(u64),
+    Source(SourceTransactionId),
+    Ingest(IngestBatchId),
 }
 
-pub fn range_boundary(source_transaction_id: Option<&[u8]>, ingest_batch_id: u64) -> RangeBoundary {
+pub fn range_boundary(
+    source_transaction_id: Option<&SourceTransactionId>,
+    ingest_batch_id: IngestBatchId,
+) -> RangeBoundary {
     match source_transaction_id {
-        Some(id) => RangeBoundary::Source(id.to_vec()),
+        Some(id) => RangeBoundary::Source(id.clone()),
         None => RangeBoundary::Ingest(ingest_batch_id),
     }
 }
@@ -219,7 +554,7 @@ pub fn compaction_may_remove(minimum: Option<u64>, segment_seq: u64) -> bool {
 
 fn stored(order: &[u8], row: u64) -> StoredWinner {
     StoredWinner {
-        order: order.to_vec(),
+        order: OrderToken::new(order.to_vec()).expect("test token"),
         tie: Tie {
             seq: 1,
             ordinal: 0,
@@ -263,46 +598,49 @@ pub fn prove_matrix() -> Result<(), String> {
         Some((winner, true)) if winner == tomb_high => {}
         _ => return Err("a tombstone with no row is the stored incumbent".into()),
     }
-    let parent = b"pg:1";
-    let insert = derived_insert_event_id(parent);
-    if insert == parent || !insert.starts_with(parent) || derived_insert_event_id(parent) != insert
+    let parent = EventId::from(&b"pg:1"[..]);
+    let insert = derived_insert_event_id(&parent);
+    if insert == parent
+        || !insert.as_bytes().starts_with(parent.as_bytes())
+        || derived_insert_event_id(&parent) != insert
     {
         return Err("insert event id is a stable suffix of the parent".into());
     }
-    if incoming_replaces_fixed_width("0002", "0001").map_err(|e| e)? {
-        return Err("a lesser hex token must not replace".into());
+    if OrderToken::new(Vec::new()).is_ok() {
+        return Err("empty order token must be unrepresentable".into());
     }
-    if !incoming_replaces_fixed_width("0001", "0002").map_err(|e| e)? {
-        return Err("a greater hex token must replace".into());
+    if OrderToken::new(b"\x00".to_vec()).is_err() {
+        return Err("a one-byte token is valid".into());
     }
-    if incoming_replaces_fixed_width("0001", "0001").map_err(|e| e)? {
-        return Err("an equal hex token must not replace".into());
+    if IngestBatchId::new(0).is_some() {
+        return Err("ingest batch id 0 is unstamped, not a value".into());
     }
-    if incoming_replaces_fixed_width("02", "0001").is_ok()
-        || incoming_replaces_fixed_width("", "00").is_ok()
-        || incoming_replaces_fixed_width("zz", "00").is_ok()
-    {
-        return Err("width, empty, and non-hex tokens are rejected".into());
+    if IngestBatchId::new(7).map(|id| id.get()) != Some(7) {
+        return Err("a non-zero ingest batch id is stamped".into());
     }
-    if range_boundary(Some(b"tx"), 9) != RangeBoundary::Source(b"tx".to_vec())
-        || range_boundary(None, 9) != RangeBoundary::Ingest(9)
+    if range_boundary(
+        Some(&SourceTransactionId::from(&b"tx"[..])),
+        IngestBatchId::new(9).unwrap(),
+    ) != RangeBoundary::Source(SourceTransactionId::from(&b"tx"[..]))
+        || range_boundary(None, IngestBatchId::new(9).unwrap())
+            != RangeBoundary::Ingest(IngestBatchId::new(9).unwrap())
     {
         return Err("source transaction id is the boundary when present".into());
     }
     let entries = vec![
         CatalogEntry {
             seq: 1,
-            boundaries: vec![RangeBoundary::Source(b"A".to_vec())],
+            boundaries: vec![RangeBoundary::Source(SourceTransactionId::from(&b"A"[..]))],
         },
         CatalogEntry {
             seq: 2,
-            boundaries: vec![RangeBoundary::Source(b"B".to_vec())],
+            boundaries: vec![RangeBoundary::Source(SourceTransactionId::from(&b"B"[..]))],
         },
         CatalogEntry {
             seq: 3,
             boundaries: vec![
-                RangeBoundary::Source(b"A".to_vec()),
-                RangeBoundary::Source(b"B".to_vec()),
+                RangeBoundary::Source(SourceTransactionId::from(&b"A"[..])),
+                RangeBoundary::Source(SourceTransactionId::from(&b"B"[..])),
             ],
         },
     ];
@@ -313,8 +651,14 @@ pub fn prove_matrix() -> Result<(), String> {
         return Err("a start on the first entry stays".into());
     }
     let mut published = Vec::new();
-    let first = append_entry(&mut published, vec![RangeBoundary::Ingest(1)]);
-    let second = append_entry(&mut published, vec![RangeBoundary::Ingest(2)]);
+    let first = append_entry(
+        &mut published,
+        vec![RangeBoundary::Ingest(IngestBatchId::new(1).unwrap())],
+    );
+    let second = append_entry(
+        &mut published,
+        vec![RangeBoundary::Ingest(IngestBatchId::new(2).unwrap())],
+    );
     if first != 1 || second != 2 || published.len() != 2 {
         return Err("catalog append assigns distinct increasing sequence numbers".into());
     }
@@ -350,6 +694,12 @@ pub fn prove_matrix() -> Result<(), String> {
         Collapse::Upsert(winner) if winner == high => {}
         _ => return Err("newer upsert beats a tombstone incumbent".into()),
     }
+    if beats_as_sql(&later, &earlier) != beats(&later, &earlier)
+        || beats_as_sql(&earlier, &later) != beats(&earlier, &later)
+        || beats_as_sql(&high, &low) != beats(&high, &low)
+    {
+        return Err("SQL operators on P5 physical types match beats".into());
+    }
     Ok(())
 }
 
@@ -360,5 +710,122 @@ mod tests {
     #[test]
     fn matrix_covers_the_model() {
         prove_matrix().unwrap();
+    }
+
+    #[test]
+    fn order_token_rejects_empty() {
+        assert_eq!(OrderToken::new(Vec::new()).unwrap_err(), EmptyOrderToken);
+        assert!(OrderToken::new(vec![0]).is_ok());
+    }
+
+    #[test]
+    fn ingest_batch_id_zero_is_not_stamped() {
+        assert_eq!(IngestBatchId::new(0), None);
+        assert_eq!(IngestBatchId::new(1).unwrap().get(), 1);
+    }
+
+    #[test]
+    fn sql_beats_is_the_sql_text_of_beats() {
+        assert_eq!(
+            sql_beats("c.t", "c.s", "c.o", "c.r", "i.t", "i.s", "i.o", "i.r"),
+            "(c.t > i.t OR (c.t = i.t AND (c.s > i.s OR (c.s = i.s AND (c.o > i.o OR (c.o = i.o AND c.r > i.r))))))"
+        );
+    }
+
+    #[test]
+    fn is_p5_column_matches_p5_columns() {
+        for (name, _) in P5_COLUMNS {
+            assert!(is_p5_column(name));
+        }
+        assert!(!is_p5_column("_mfd_order_token"));
+        assert_eq!(
+            p5_apply_columns().collect::<Vec<_>>(),
+            vec![CDC_ORDER_COL, CDC_SEQ_COL, CDC_ORD_COL, CDC_ROW_COL]
+        );
+        assert_eq!(p5_fields().len(), P5_COLUMNS.len());
+    }
+
+    #[test]
+    fn p5_order_bytes_accepts_binary_and_large_binary() {
+        let binary = BinaryArray::from_iter_values([b"ab".as_slice()]);
+        let large = LargeBinaryArray::from_iter_values([b"cd".as_slice()]);
+        assert_eq!(p5_order_bytes(&binary, 0).unwrap(), b"ab");
+        assert_eq!(p5_order_bytes(&large, 0).unwrap(), b"cd");
+        let wrong = Int32Array::from(vec![1]);
+        assert_eq!(p5_order_bytes(&wrong, 0).unwrap_err(), P5OrderDecodeError);
+    }
+
+    #[test]
+    fn p5_tie_integers_fail_closed_on_overflow() {
+        assert_eq!(p5_tie_seq(i64::MAX as u64).unwrap(), i64::MAX);
+        assert_eq!(
+            p5_tie_seq((i64::MAX as u64) + 1).unwrap_err(),
+            P5TieOverflow
+        );
+        assert_eq!(p5_tie_ord(i32::MAX as u32).unwrap(), i32::MAX);
+        assert_eq!(
+            p5_tie_ord((i32::MAX as u32) + 1).unwrap_err(),
+            P5TieOverflow
+        );
+        assert_eq!(p5_tie_row(i64::MAX as u64).unwrap(), i64::MAX);
+        assert_eq!(
+            p5_tie_row((i64::MAX as u64) + 1).unwrap_err(),
+            P5TieOverflow
+        );
+    }
+
+    #[test]
+    fn p5_columns_are_the_locked_spelling() {
+        assert_eq!(
+            P5_COLUMNS,
+            [
+                (CDC_MUTATION_COL, P5PhysicalType::Int32),
+                (CDC_ORDER_COL, P5PhysicalType::Binary),
+                (CDC_SEQ_COL, P5PhysicalType::Int64),
+                (CDC_ORD_COL, P5PhysicalType::Int32),
+                (CDC_ROW_COL, P5PhysicalType::Int64),
+            ]
+        );
+    }
+
+    #[test]
+    fn beats_as_sql_matches_beats_on_random_pairs() {
+        let mut x = 0x9E3779B97F4A7C15u64;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        for i in 0..256 {
+            let width = (next() % 8 + 1) as usize;
+            let cand_tok: Vec<u8> = (0..width).map(|_| next() as u8).collect();
+            let inc_tok: Vec<u8> = if i % 4 == 0 {
+                cand_tok.clone()
+            } else {
+                (0..width).map(|_| next() as u8).collect()
+            };
+            let candidate = StoredWinner::new(
+                OrderToken::new(cand_tok).unwrap(),
+                Tie {
+                    seq: next() % (i64::MAX as u64),
+                    ordinal: (next() % (i32::MAX as u64)) as u32,
+                    row: next() % (i64::MAX as u64),
+                },
+            );
+            let incumbent = StoredWinner::new(
+                OrderToken::new(inc_tok).unwrap(),
+                Tie {
+                    seq: next() % (i64::MAX as u64),
+                    ordinal: (next() % (i32::MAX as u64)) as u32,
+                    row: next() % (i64::MAX as u64),
+                },
+            );
+            assert_eq!(
+                beats_as_sql(&candidate, &incumbent),
+                beats(&candidate, &incumbent),
+                "SQL operators on P5 physical types must match beats"
+            );
+        }
     }
 }

@@ -29,7 +29,13 @@ fn arb_script() -> impl Strategy<Value = Vec<SimEvent>> {
             rows.into_iter()
                 .enumerate()
                 .map(|(i, (mutation, customer, amount, invoice))| {
-                    SimEvent::new(mutation, customer, amount, invoice, format!("e{i}"))
+                    let event = SimEvent::new(mutation, customer, amount, invoice, format!("e{i}"));
+                    if mutation == MutationKind::Update {
+                        let before = event.row();
+                        event.with_before_row(before)
+                    } else {
+                        event
+                    }
                 })
                 .collect()
         })

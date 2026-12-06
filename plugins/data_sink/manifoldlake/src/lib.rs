@@ -163,7 +163,7 @@ mod tests {
         let created = catalog.load_table(&ident).await.unwrap();
         let created_schema = created.metadata().current_schema();
         assert!(
-            created_schema.field_by_name("_mfd_mutation").is_some(),
+            created_schema.field_by_name("_mfd_cdc_mutation").is_some(),
             "ManifoldLake publishes Iceberg CDC columns"
         );
         let field_id = created_schema.field_by_name("region").unwrap().id;

@@ -1,6 +1,6 @@
 use crate::serdes::output_format::OutputFormat;
-use serde_derive::{Deserialize, Serialize};
 use mfd_lease::PipelineKey;
+use serde_derive::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::{Arc, RwLock};
@@ -361,6 +361,64 @@ pub enum MutationKind {
 }
 
 impl MutationKind {
+    /// One integer encoding of this kind for the P5 Arrow / SQL column.
+    pub fn to_arrow_i32(self) -> i32 {
+        match self {
+            Self::Snapshot => mfd_cdc::MUTATION_SNAPSHOT,
+            Self::Insert => mfd_cdc::MUTATION_INSERT,
+            Self::Update => mfd_cdc::MUTATION_UPDATE,
+            Self::Delete => mfd_cdc::MUTATION_DELETE,
+        }
+    }
+
+    /// Inverse of [`Self::to_arrow_i32`]. Unknown codes fail closed.
+    pub fn from_arrow_i32(code: i32) -> Result<Self, String> {
+        match code {
+            mfd_cdc::MUTATION_SNAPSHOT => Ok(Self::Snapshot),
+            mfd_cdc::MUTATION_INSERT => Ok(Self::Insert),
+            mfd_cdc::MUTATION_UPDATE => Ok(Self::Update),
+            mfd_cdc::MUTATION_DELETE => Ok(Self::Delete),
+            other => Err(format!("unknown CDC mutation code {other}")),
+        }
+    }
+
+    pub fn is_delete(self) -> bool {
+        matches!(self, Self::Delete)
+    }
+
+    /// Lossless P5 Arrow decode of `(MutationKind, StoredWinner)`.
+    /// Query and Iceberg call this instead of inventing a third sidecar parser.
+    pub fn decode_p5_sidecar(
+        mutation: i32,
+        order: &[u8],
+        seq: i64,
+        ordinal: i32,
+        row: i64,
+    ) -> Result<(Self, mfd_cdc::StoredWinner), String> {
+        let kind = Self::from_arrow_i32(mutation)?;
+        if order.is_empty() {
+            return Err("CDC order token must be non-empty".into());
+        }
+        if seq < 0 {
+            return Err("CDC seq does not fit the stored tie".into());
+        }
+        if ordinal < 0 {
+            return Err("CDC ordinal does not fit the stored tie".into());
+        }
+        if row < 0 {
+            return Err("CDC row does not fit the stored tie".into());
+        }
+        let winner = mfd_cdc::StoredWinner::new(
+            mfd_cdc::OrderToken::new(order.to_vec()).map_err(|err| err.to_string())?,
+            mfd_cdc::Tie {
+                seq: seq as u64,
+                ordinal: ordinal as u32,
+                row: row as u64,
+            },
+        );
+        Ok((kind, winner))
+    }
+
     /// Debezium envelope `op` (`c`/`u`/`d`/`r`). Unknown codes fail closed.
     pub fn try_from_debezium_op(op: &str) -> Result<Self, String> {
         match op {
@@ -491,6 +549,28 @@ pub fn before_image(parts: &[(&[u8], &[u8])], row: Vec<u8>) -> BeforeImage {
     }
 }
 
+fn deserialize_ingest_batch_id<'de, D>(
+    deserializer: D,
+) -> Result<Option<mfd_cdc::IngestBatchId>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    serde::Deserialize::deserialize(deserializer).map(mfd_cdc::IngestBatchId::new)
+}
+
+fn serialize_ingest_batch_id<S>(
+    id: &Option<mfd_cdc::IngestBatchId>,
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    serde::Serialize::serialize(
+        &id.map(mfd_cdc::IngestBatchId::get).unwrap_or(0),
+        serializer,
+    )
+}
+
 /// Per-row CDC metadata carried as a sidecar blob in each WAL `PART`.
 /// Aligned 1:1 with the Arrow IPC row order in the same partition.
 /// The source builds this with [`WalRowMeta::new`]. It cannot stamp
@@ -500,39 +580,50 @@ pub struct WalRowMeta {
     pub mutation: MutationKind,
     /// Source-defined equality token for intake exact-once identity.
     /// Two events with the same `event_id` are the same source event.
-    pub event_id: Vec<u8>,
+    pub event_id: mfd_cdc::EventId,
     /// Source-defined comparable token for stale-write rejection.
     /// Must be lexicographically sortable within the source's declared
     /// `SourceOrderModel` scope.
-    pub order_token: Vec<u8>,
+    pub order_token: mfd_cdc::OrderToken,
     /// Source transaction id, when the plugin sent one.
     #[serde(default)]
-    pub source_transaction_id: Option<Vec<u8>>,
+    pub source_transaction_id: Option<mfd_cdc::SourceTransactionId>,
     /// Old row, when the source sent one.
     #[serde(default)]
     pub before: Option<BeforeImage>,
     /// Assigned by the WAL write. Sources leave this unset.
-    #[serde(default)]
-    ingest_batch_id: u64,
+    #[serde(
+        default,
+        serialize_with = "serialize_ingest_batch_id",
+        deserialize_with = "deserialize_ingest_batch_id"
+    )]
+    ingest_batch_id: Option<mfd_cdc::IngestBatchId>,
 }
 
 impl WalRowMeta {
-    pub fn new(mutation: MutationKind, event_id: Vec<u8>, order_token: Vec<u8>) -> Self {
+    pub fn new(
+        mutation: MutationKind,
+        event_id: impl Into<mfd_cdc::EventId>,
+        order_token: mfd_cdc::OrderToken,
+    ) -> Self {
         Self {
             mutation,
-            event_id,
+            event_id: event_id.into(),
             order_token,
             source_transaction_id: None,
             before: None,
-            ingest_batch_id: 0,
+            ingest_batch_id: None,
         }
     }
 
-    pub fn stamp_source_transaction_id(&mut self, id: Vec<u8>) {
-        self.source_transaction_id = Some(id);
+    pub fn stamp_source_transaction_id(&mut self, id: impl Into<mfd_cdc::SourceTransactionId>) {
+        self.source_transaction_id = Some(id.into());
     }
 
-    pub fn with_source_transaction_id(mut self, id: Vec<u8>) -> Self {
+    pub fn with_source_transaction_id(
+        mut self,
+        id: impl Into<mfd_cdc::SourceTransactionId>,
+    ) -> Self {
         self.stamp_source_transaction_id(id);
         self
     }
@@ -542,24 +633,27 @@ impl WalRowMeta {
         self
     }
 
-    pub fn ingest_batch_id(&self) -> u64 {
+    pub fn ingest_batch_id(&self) -> Option<mfd_cdc::IngestBatchId> {
         self.ingest_batch_id
     }
 
-    pub(crate) fn stamp_ingest_batch_id(&mut self, id: u64) {
-        self.ingest_batch_id = id;
+    pub(crate) fn stamp_ingest_batch_id(&mut self, id: mfd_cdc::IngestBatchId) {
+        self.ingest_batch_id = Some(id);
     }
 }
 
 /// `WalRowMeta` once the row has a WAL address.
+///
+/// `ingest_batch_id` is `None` when the part was not yet `cdc_stamped`.
+/// `from_wal` assigns the tie; it does not invent a stamp.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CdcEvent {
     pub mutation: MutationKind,
-    pub event_id: Vec<u8>,
-    pub order: Vec<u8>,
+    pub event_id: mfd_cdc::EventId,
+    pub order: mfd_cdc::OrderToken,
     pub tie: Option<mfd_cdc::Tie>,
-    pub ingest_batch_id: u64,
-    pub source_transaction_id: Option<Vec<u8>>,
+    pub ingest_batch_id: Option<mfd_cdc::IngestBatchId>,
+    pub source_transaction_id: Option<mfd_cdc::SourceTransactionId>,
     pub before: Option<BeforeImage>,
 }
 
@@ -571,17 +665,14 @@ impl CdcEvent {
             event_id: meta.event_id.clone(),
             order: meta.order_token.clone(),
             tie: Some(tie),
-            ingest_batch_id: meta.ingest_batch_id,
+            ingest_batch_id: meta.ingest_batch_id(),
             source_transaction_id: meta.source_transaction_id.clone(),
             before: meta.before.clone(),
         }
     }
 
     pub fn stored_winner(&self) -> Option<mfd_cdc::StoredWinner> {
-        Some(mfd_cdc::StoredWinner {
-            order: self.order.clone(),
-            tie: self.tie?,
-        })
+        Some(mfd_cdc::StoredWinner::new(self.order.clone(), self.tie?))
     }
 }
 
@@ -621,7 +712,7 @@ pub fn log_update_without_before(new_key: &[u8], event_id: &[u8]) {
 
 pub fn admit_wal_row(meta: &WalRowMeta, new_key: &[u8]) -> Result<(), WalPartMetaError> {
     if meta.mutation == MutationKind::Update && meta.before.is_none() {
-        log_update_without_before(new_key, &meta.event_id);
+        log_update_without_before(new_key, meta.event_id.as_bytes());
         return Err(WalPartMetaError::UpdateMissingBefore {
             event_id: meta.event_id.clone(),
         });
@@ -642,9 +733,8 @@ pub enum WalPartMetaError {
     EmptyCdcRows,
     RowCountMismatch { expected: u64, actual: u64 },
     CdcRowsOnAppend,
-    EmptyOrderToken,
     OrderTokenWidthChanged { expected: usize, actual: usize },
-    UpdateMissingBefore { event_id: Vec<u8> },
+    UpdateMissingBefore { event_id: mfd_cdc::EventId },
 }
 
 impl fmt::Display for WalPartMetaError {
@@ -656,7 +746,6 @@ impl fmt::Display for WalPartMetaError {
                 "CDC WAL metadata row count mismatch: expected {expected}, got {actual}"
             ),
             Self::CdcRowsOnAppend => write!(f, "append WAL partition must not carry CDC rows"),
-            Self::EmptyOrderToken => write!(f, "CDC order token must be non-empty"),
             Self::OrderTokenWidthChanged { expected, actual } => write!(
                 f,
                 "CDC order token width changed from {expected} to {actual}"
@@ -664,7 +753,7 @@ impl fmt::Display for WalPartMetaError {
             Self::UpdateMissingBefore { event_id } => write!(
                 f,
                 "CDC update rejected: no before-image event_id={}",
-                hex::encode(event_id)
+                hex::encode(event_id.as_bytes())
             ),
         }
     }
@@ -685,13 +774,7 @@ impl WalPartMeta {
             });
         }
         let width = rows[0].order_token.len();
-        if width == 0 {
-            return Err(WalPartMetaError::EmptyOrderToken);
-        }
         for row in &rows {
-            if row.order_token.is_empty() {
-                return Err(WalPartMetaError::EmptyOrderToken);
-            }
             if row.order_token.len() != width {
                 return Err(WalPartMetaError::OrderTokenWidthChanged {
                     expected: width,
@@ -709,7 +792,7 @@ impl WalPartMeta {
     pub fn cdc_stamped(
         mut rows: Vec<WalRowMeta>,
         arrow_row_count: u64,
-        ingest_batch_id: u64,
+        ingest_batch_id: mfd_cdc::IngestBatchId,
     ) -> Result<Self, WalPartMetaError> {
         for row in &mut rows {
             row.stamp_ingest_batch_id(ingest_batch_id);
@@ -1098,27 +1181,9 @@ pub fn derive_sync_phase_from_ctx(
 
 pub use mfd_cdc::{
     beats, collapse, derived_insert_event_id, encode_business_key, stored_incumbent, winner_of_set,
-    Collapse, StoredWinner, Tie,
+    Collapse, EventId, IngestBatchId, OrderToken, SourceTransactionId, StoredWinner, Tie,
+    CDC_MUTATION_COL, CDC_ORDER_COL, CDC_ORD_COL, CDC_ROW_COL, CDC_SEQ_COL,
 };
-
-/// Fold a `from_wal` event against a stored incumbent.
-pub fn collapse_event(
-    event: CdcEvent,
-    incumbent: Option<&StoredWinner>,
-    incumbent_tombstone: bool,
-    key: Vec<u8>,
-) -> Collapse {
-    let incoming = event
-        .stored_winner()
-        .expect("from_wal assigns a tie before collapse");
-    collapse(
-        &incoming,
-        event.mutation == MutationKind::Delete,
-        incumbent,
-        incumbent_tombstone,
-        key,
-    )
-}
 
 // ---------------------------------------------------------------------------
 // Per-connector capability declarations
@@ -1805,53 +1870,54 @@ mod tests {
     use super::*;
 
     fn row_meta(order: u8) -> WalRowMeta {
-        WalRowMeta::new(MutationKind::Update, vec![order], vec![order])
-    }
-
-    fn winner(order: u8, row: u64) -> StoredWinner {
-        StoredWinner {
-            order: vec![order],
-            tie: Tie {
-                seq: 1,
-                ordinal: 0,
-                row,
-            },
-        }
-    }
-
-    #[test]
-    fn later_tie_beats_committed_equal_token() {
-        let earlier = winner(7, 1);
-        let later = winner(7, 2);
-        assert!(beats(&later, &earlier));
-        assert!(!beats(&earlier, &later));
-        assert!(!beats(&earlier, &earlier));
-    }
-
-    #[test]
-    fn greater_token_beats_any_tie() {
-        let low = winner(4, 99);
-        let high = winner(10, 0);
-        assert!(beats(&high, &low));
-        assert!(!beats(&low, &high));
-    }
-
-    #[test]
-    fn row_ten_tombstone_four_delete_seven_keeps_the_row() {
-        let row = winner(10, 1);
-        let tombstone = winner(4, 1);
-        let delete = winner(7, 1);
-        let kept = winner_of_set(Some(&row), Some(&tombstone), &delete);
-        assert_eq!(kept, row);
+        WalRowMeta::new(
+            MutationKind::Update,
+            vec![order],
+            mfd_cdc::OrderToken::new(vec![order]).unwrap(),
+        )
     }
 
     #[test]
     fn insert_event_id_is_parent_plus_suffix() {
-        let parent = b"pg:1".to_vec();
+        let parent = EventId::from(&b"pg:1"[..]);
         let insert = derived_insert_event_id(&parent);
         assert_ne!(insert, parent);
-        assert!(insert.starts_with(&parent));
+        assert!(insert.as_bytes().starts_with(parent.as_bytes()));
         assert_eq!(derived_insert_event_id(&parent), insert);
+    }
+
+    #[test]
+    fn decode_p5_sidecar_round_trips_mutation_order_and_tie() {
+        let (kind, winner) = MutationKind::decode_p5_sidecar(
+            MutationKind::Update.to_arrow_i32(),
+            &[0xab, 0xcd],
+            9,
+            3,
+            7,
+        )
+        .unwrap();
+        assert_eq!(kind, MutationKind::Update);
+        assert_eq!(winner.order.as_bytes(), &[0xab, 0xcd]);
+        assert_eq!(
+            winner.tie,
+            Tie {
+                seq: 9,
+                ordinal: 3,
+                row: 7,
+            }
+        );
+        assert!(MutationKind::decode_p5_sidecar(0, &[1], 0, 0, 0).is_err());
+        assert!(MutationKind::decode_p5_sidecar(2, &[], 0, 0, 0).is_err());
+    }
+
+    #[test]
+    fn collapse_event_is_deleted() {
+        let src = include_str!("cdc.rs");
+        let prod = src.split("#[cfg(test)]").next().unwrap();
+        assert!(
+            !prod.contains("fn collapse_event"),
+            "P4: collapse is the only reduction; collapse_event must not sit beside it"
+        );
     }
 
     fn tie(row: u64) -> Tie {
@@ -1864,47 +1930,82 @@ mod tests {
 
     #[test]
     fn from_wal_copies_before_batch_and_source_txn_and_sets_tie() {
-        let meta = WalRowMeta::new(MutationKind::Update, b"e".to_vec(), vec![1, 2])
-            .with_source_transaction_id(b"tx".to_vec())
-            .with_before(BeforeImage {
-                key: b"old".to_vec(),
-                row: b"row".to_vec(),
-            });
+        let meta = WalRowMeta::new(
+            MutationKind::Update,
+            b"e".to_vec(),
+            mfd_cdc::OrderToken::new(vec![1, 2]).unwrap(),
+        )
+        .with_source_transaction_id(b"tx".to_vec())
+        .with_before(BeforeImage {
+            key: b"old".to_vec(),
+            row: b"row".to_vec(),
+        });
+        let unstamped = CdcEvent::from_wal(&meta, tie(7));
+        assert_eq!(unstamped.ingest_batch_id, None);
         let mut stamped = meta;
-        stamped.stamp_ingest_batch_id(42);
+        stamped.stamp_ingest_batch_id(IngestBatchId::new(42).unwrap());
         let event = CdcEvent::from_wal(&stamped, tie(7));
         assert_eq!(event.before.unwrap().key, b"old");
-        assert_eq!(event.ingest_batch_id, 42);
-        assert_eq!(event.source_transaction_id.as_deref(), Some(b"tx".as_ref()));
+        assert_eq!(event.ingest_batch_id, Some(IngestBatchId::new(42).unwrap()));
+        assert_eq!(
+            event.source_transaction_id.as_ref().map(|id| id.as_bytes()),
+            Some(b"tx".as_ref())
+        );
         assert_eq!(event.tie, Some(tie(7)));
     }
 
     #[test]
     fn wal_write_stamps_one_ingest_batch_id_and_sources_cannot_set_it() {
-        let a = WalRowMeta::new(MutationKind::Insert, vec![1], vec![1]);
-        let b = WalRowMeta::new(MutationKind::Insert, vec![2], vec![1]);
-        assert_eq!(a.ingest_batch_id(), 0);
-        let part = WalPartMeta::cdc_stamped(vec![a, b], 2, 7).unwrap();
-        assert!(part.rows.iter().all(|row| row.ingest_batch_id() == 7));
+        let a = WalRowMeta::new(
+            MutationKind::Insert,
+            vec![1],
+            mfd_cdc::OrderToken::new(vec![1]).unwrap(),
+        );
+        let b = WalRowMeta::new(
+            MutationKind::Insert,
+            vec![2],
+            mfd_cdc::OrderToken::new(vec![1]).unwrap(),
+        );
+        assert_eq!(a.ingest_batch_id(), None);
+        let part = WalPartMeta::cdc_stamped(vec![a, b], 2, IngestBatchId::new(7).unwrap()).unwrap();
+        assert!(part
+            .rows
+            .iter()
+            .all(|row| row.ingest_batch_id() == IngestBatchId::new(7)));
         let next = WalPartMeta::cdc_stamped(
-            vec![WalRowMeta::new(MutationKind::Insert, vec![3], vec![1])],
+            vec![WalRowMeta::new(
+                MutationKind::Insert,
+                vec![3],
+                mfd_cdc::OrderToken::new(vec![1]).unwrap(),
+            )],
             1,
-            8,
+            IngestBatchId::new(8).unwrap(),
         )
         .unwrap();
-        assert_eq!(next.rows[0].ingest_batch_id(), 8);
+        assert_eq!(next.rows[0].ingest_batch_id(), IngestBatchId::new(8));
     }
 
     #[test]
-    fn wal_part_cdc_rejects_empty_token_and_width_change() {
-        let empty = WalRowMeta::new(MutationKind::Insert, vec![1], vec![]);
+    fn order_token_rejects_empty_before_wal_write() {
         assert_eq!(
-            WalPartMeta::cdc(vec![empty], 1).unwrap_err(),
-            WalPartMetaError::EmptyOrderToken
+            mfd_cdc::OrderToken::new(vec![]).unwrap_err(),
+            mfd_cdc::EmptyOrderToken
         );
+    }
+
+    #[test]
+    fn wal_part_cdc_rejects_width_change() {
         let mixed = vec![
-            WalRowMeta::new(MutationKind::Insert, vec![1], vec![1]),
-            WalRowMeta::new(MutationKind::Insert, vec![2], vec![1, 2]),
+            WalRowMeta::new(
+                MutationKind::Insert,
+                vec![1],
+                mfd_cdc::OrderToken::new(vec![1]).unwrap(),
+            ),
+            WalRowMeta::new(
+                MutationKind::Insert,
+                vec![2],
+                mfd_cdc::OrderToken::new(vec![1, 2]).unwrap(),
+            ),
         ];
         assert_eq!(
             WalPartMeta::cdc(mixed, 2).unwrap_err(),
@@ -1917,7 +2018,11 @@ mod tests {
 
     #[test]
     fn update_without_before_is_rejected_and_log_names_key_event_and_reason() {
-        let meta = WalRowMeta::new(MutationKind::Update, b"eid".to_vec(), vec![1]);
+        let meta = WalRowMeta::new(
+            MutationKind::Update,
+            b"eid".to_vec(),
+            mfd_cdc::OrderToken::new(vec![1]).unwrap(),
+        );
         let err = admit_wal_row(&meta, b"new-key").unwrap_err();
         assert!(matches!(err, WalPartMetaError::UpdateMissingBefore { .. }));
         let msg = err.to_string();
@@ -1925,17 +2030,29 @@ mod tests {
         assert!(msg.contains("eid") || msg.contains(&hex::encode(b"eid")));
         assert!(!msg.contains("entity"));
         assert!(admit_wal_row(
-            &WalRowMeta::new(MutationKind::Insert, b"e".to_vec(), vec![1]),
+            &WalRowMeta::new(
+                MutationKind::Insert,
+                b"e".to_vec(),
+                mfd_cdc::OrderToken::new(vec![1]).unwrap()
+            ),
             b"k"
         )
         .is_ok());
         assert!(admit_wal_row(
-            &WalRowMeta::new(MutationKind::Snapshot, b"e".to_vec(), vec![1]),
+            &WalRowMeta::new(
+                MutationKind::Snapshot,
+                b"e".to_vec(),
+                mfd_cdc::OrderToken::new(vec![1]).unwrap()
+            ),
             b"k"
         )
         .is_ok());
-        let with_before = WalRowMeta::new(MutationKind::Update, b"e".to_vec(), vec![1])
-            .with_before(before_image(&[(b"id", b"1")], b"{\"id\":1}".to_vec()));
+        let with_before = WalRowMeta::new(
+            MutationKind::Update,
+            b"e".to_vec(),
+            mfd_cdc::OrderToken::new(vec![1]).unwrap(),
+        )
+        .with_before(before_image(&[(b"id", b"1")], b"{\"id\":1}".to_vec()));
         assert!(admit_wal_row(&with_before, b"id=1").is_ok());
     }
 
@@ -1951,27 +2068,39 @@ mod tests {
 
     #[test]
     fn pk_projection_copies_update_tie_and_derives_insert_id() {
-        let meta = WalRowMeta::new(MutationKind::Update, b"parent".to_vec(), vec![9]).with_before(
-            BeforeImage {
-                key: b"old".to_vec(),
-                row: vec![],
-            },
-        );
+        let meta = WalRowMeta::new(
+            MutationKind::Update,
+            b"parent".to_vec(),
+            mfd_cdc::OrderToken::new(vec![9]).unwrap(),
+        )
+        .with_before(BeforeImage {
+            key: b"old".to_vec(),
+            row: vec![],
+        });
         let mut stamped = meta;
-        stamped.stamp_ingest_batch_id(3);
+        stamped.stamp_ingest_batch_id(IngestBatchId::new(3).unwrap());
         let event = CdcEvent::from_wal(&stamped, tie(1));
         let halves = project_pk_change(event, b"new");
         assert_eq!(halves.len(), 2);
         assert_eq!(halves[0].mutation, MutationKind::Delete);
         assert_eq!(halves[1].mutation, MutationKind::Insert);
-        assert_eq!(halves[0].event_id, b"parent");
-        assert_eq!(halves[1].event_id, derived_insert_event_id(b"parent"));
+        assert_eq!(halves[0].event_id.as_bytes(), b"parent");
+        assert_eq!(
+            halves[1].event_id,
+            derived_insert_event_id(&EventId::from(&b"parent"[..]))
+        );
         assert_eq!(halves[0].tie, Some(tie(1)));
         assert_eq!(halves[1].tie, Some(tie(1)));
-        assert_eq!(halves[0].order, vec![9]);
-        assert_eq!(halves[1].order, vec![9]);
-        assert_eq!(halves[0].ingest_batch_id, 3);
-        assert_eq!(halves[1].ingest_batch_id, 3);
+        assert_eq!(halves[0].order.as_bytes(), &[9]);
+        assert_eq!(halves[1].order.as_bytes(), &[9]);
+        assert_eq!(
+            halves[0].ingest_batch_id,
+            Some(IngestBatchId::new(3).unwrap())
+        );
+        assert_eq!(
+            halves[1].ingest_batch_id,
+            Some(IngestBatchId::new(3).unwrap())
+        );
         assert_ne!(halves[0].event_id, halves[1].event_id);
     }
 
@@ -2556,8 +2685,16 @@ mod tests {
             kind: WalPartKind::Cdc,
             row_count: 2,
             rows: vec![
-                WalRowMeta::new(MutationKind::Insert, vec![1, 2, 3], vec![0, 0, 0, 1]),
-                WalRowMeta::new(MutationKind::Delete, vec![4, 5, 6], vec![0, 0, 0, 2]),
+                WalRowMeta::new(
+                    MutationKind::Insert,
+                    vec![1, 2, 3],
+                    mfd_cdc::OrderToken::new(vec![0, 0, 0, 1]).unwrap(),
+                ),
+                WalRowMeta::new(
+                    MutationKind::Delete,
+                    vec![4, 5, 6],
+                    mfd_cdc::OrderToken::new(vec![0, 0, 0, 2]).unwrap(),
+                ),
             ],
         };
         let bytes = bincode::serialize(&meta).unwrap();
@@ -2702,7 +2839,9 @@ mod tests {
         match kind {
             S3 | Gcs | AzureBlob | File | Sftp => true,
             Amqp | Athena | AthenaIceberg | Bigquery | Clickhouse | Databricks | Duckdb | Kafka
-            | Motherduck | Postgres | Redshift | ManifoldLake | Snowflake | Stdout | Synapse => false,
+            | Motherduck | Postgres | Redshift | ManifoldLake | Snowflake | Stdout | Synapse => {
+                false
+            }
         }
     }
 
@@ -2930,7 +3069,11 @@ mod tests {
     }
 
     fn apply_ctx(contract: Option<NamespaceContract>) -> SyncContext {
-        let rows = vec![WalRowMeta::new(MutationKind::Insert, vec![1], vec![1])];
+        let rows = vec![WalRowMeta::new(
+            MutationKind::Insert,
+            vec![1],
+            mfd_cdc::OrderToken::new(vec![1]).unwrap(),
+        )];
         SyncContext {
             part_meta: WalPartMeta::cdc(rows, 1).unwrap(),
             contract,

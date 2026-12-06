@@ -7,10 +7,7 @@ use async_trait::async_trait;
 use dashmap::DashSet;
 use datafusion::execution::SendableRecordBatchStream;
 use futures::StreamExt;
-use once_cell::sync::Lazy;
-use reqwest::Client;
-use serde_derive::Deserialize;
-use mfd_runtime_sdk::discover::{OutputMetadata, ManifoldDataType};
+use mfd_runtime_sdk::discover::{ManifoldDataType, OutputMetadata};
 use mfd_runtime_sdk::plugins::alter_ddl::{
     dest_table_name, missing_published_columns, published_columns_folded,
     require_published_columns_live, DestPublishCache, IdentCase, InstalledDestSchema,
@@ -18,6 +15,9 @@ use mfd_runtime_sdk::plugins::alter_ddl::{
 };
 use mfd_runtime_sdk::plugins::DataSink;
 use mfd_runtime_sdk::sink_compat::BufferChunker;
+use once_cell::sync::Lazy;
+use reqwest::Client;
+use serde_derive::Deserialize;
 use tracing::{error, info};
 
 static CDC_DDL_ENSURED: Lazy<DashSet<String>> = Lazy::new(DashSet::new);
@@ -704,10 +704,7 @@ impl DataSinkDatabricksPlugin {
             match row.metadata.mutation {
                 CdcApplyMutation::Upsert => {
                     let mut all_names = col_names_quoted.clone();
-                    all_names.push("\"_mfd_order_token\"".to_string());
-                    all_names.push("\"_mfd_tie_seq\"".to_string());
-                    all_names.push("\"_mfd_tie_ordinal\"".to_string());
-                    all_names.push("\"_mfd_tie_row\"".to_string());
+                    all_names.extend(crate::cdc_apply::p5_apply_quoted());
                     let mut all_values: Vec<String> = row
                         .values
                         .iter()
