@@ -246,6 +246,8 @@ class RustCiTests(unittest.TestCase):
         self.assertIn("slatedb-file", slatedb_script)
         self.assertIn("slatedb-r2", slatedb_script)
         self.assertIn("type: slatedb", slatedb_script)
+        self.assertIn("inject_mfd_store.py", slatedb_script)
+        self.assertNotIn("python3 - ", slatedb_script)
         self.assertIn("manifold-e2e-sample-data-output/mfd-store/", slatedb_script)
         self.assertIn("hold_before_compaction_sink", slatedb_script)
         self.assertIn("unsafe_enable_version_guessing", slatedb_script)
@@ -828,6 +830,30 @@ class RustCiTests(unittest.TestCase):
         self.assertIn("query time", skill_text.lower())
         self.assertIn("ingest-a-duckdb", skill_text)
         self.assertNotIn("q-wal-count-file", skill_text)
+
+    def test_slatedb_store_inject_keeps_pipelines_when_block_has_no_trailing_newline(
+        self,
+    ) -> None:
+        import sys
+
+        sys.path.insert(0, str(ROOT / ".github" / "scripts"))
+        from inject_mfd_store import inject_store_block
+        from local_runtime_plugins import parse_pipeline_refs
+
+        template = (
+            ROOT / ".github" / "actions" / "e2e" / "file_duckdb_append" / "mfd.yml"
+        ).read_text(encoding="utf-8")
+        glued = template.replace(
+            "  mfd_el_storage_mode: local\n",
+            "  mfd_el_storage_mode: local\n  store:\n    type: slatedb\n    uri: file:///tmp/slatedb",
+            1,
+        )
+        self.assertEqual(parse_pipeline_refs(glued.splitlines()), {})
+        fixed = inject_store_block(
+            template, "  store:\n    type: slatedb\n    uri: file:///tmp/slatedb"
+        )
+        self.assertIn("file_duckdb_append", parse_pipeline_refs(fixed.splitlines()))
+        self.assertIn("\npipelines:\n", fixed)
 
 
 def _github_yaml_files() -> list[Path]:

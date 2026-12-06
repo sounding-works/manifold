@@ -23,17 +23,23 @@ mkdir -p "${work}/source" "${work}/warehouse" "${work}/data" "${work}/manifests"
 cp tests/fixtures/formats/people.csv "${work}/source/people.csv"
 warehouse_uri="file://${work}/warehouse"
 
-store_yaml=""
+sed \
+  -e "s|SOURCE_DIR|${work}/source|" \
+  -e "s|WAREHOUSE_URI|${warehouse_uri}|" \
+  .github/actions/e2e/file_duckdb_append/mfd.yml \
+  > "${work}/mfd.yml"
 case "${STORE_KIND}" in
   slatedb-file)
-    store_yaml="$(printf '  store:\n    type: slatedb\n    uri: file://%s/slatedb\n' "${work}")"
+    printf '  store:\n    type: slatedb\n    uri: file://%s/slatedb\n' "${work}" \
+      | python3 .github/scripts/inject_mfd_store.py "${work}/mfd.yml"
     ;;
   slatedb-r2)
     : "${R2_ACCOUNT_ID:?}" "${R2_ACCESS_KEY_ID:?}" "${R2_SECRET_ACCESS_KEY:?}"
     run_id="${GITHUB_RUN_ID:-local}-$(python3 -c 'import uuid; print(uuid.uuid4().hex[:8])')"
     uri="s3://manifold-e2e-sample-data-output/mfd-store/${run_id}"
     endpoint="https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
-    store_yaml="$(printf '  store:\n    type: slatedb\n    uri: %s\n    endpoint: %s\n    region: auto\n    path_style: true\n' "${uri}" "${endpoint}")"
+    printf '  store:\n    type: slatedb\n    uri: %s\n    endpoint: %s\n    region: auto\n    path_style: true\n' "${uri}" "${endpoint}" \
+      | python3 .github/scripts/inject_mfd_store.py "${work}/mfd.yml"
     export AWS_ACCESS_KEY_ID="${R2_ACCESS_KEY_ID}"
     export AWS_SECRET_ACCESS_KEY="${R2_SECRET_ACCESS_KEY}"
     export AWS_DEFAULT_REGION="${AWS_DEFAULT_REGION:-auto}"
@@ -43,25 +49,6 @@ case "${STORE_KIND}" in
     exit 1
     ;;
 esac
-
-sed \
-  -e "s|SOURCE_DIR|${work}/source|" \
-  -e "s|WAREHOUSE_URI|${warehouse_uri}|" \
-  .github/actions/e2e/file_duckdb_append/mfd.yml \
-  > "${work}/mfd.yml"
-if [[ -n "${store_yaml}" ]]; then
-  python3 - "${work}/mfd.yml" "${store_yaml}" <<'PY'
-from pathlib import Path
-import sys
-path = Path(sys.argv[1])
-block = sys.argv[2]
-text = path.read_text()
-needle = "  mfd_el_storage_mode: local\n"
-if needle not in text:
-    raise SystemExit("mfd.yml missing mfd_el_storage_mode to inject store")
-path.write_text(text.replace(needle, needle + block, 1))
-PY
-fi
 
 python3 .github/scripts/local_runtime_plugins.py \
   --config "${work}/mfd.yml" \
