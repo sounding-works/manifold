@@ -21,6 +21,7 @@ use crate::discover::{
     DateParserKind, ManifoldDataType, Metadata, OutputMetadata, PipelineMetadata,
 };
 use crate::helpers::configuration::Config;
+use crate::helpers::Helpers;
 use crate::ingest::fast_ingest::{fast_set_date, validate_required_fields};
 use crate::metrics::ingest_profile;
 
@@ -548,23 +549,31 @@ fn append_float(
     Err(ExactArrowFallbackReason::TypeMismatch)
 }
 
+fn json_timestamp_millis(value: &Value) -> Option<i64> {
+    if let Some(i) = value.as_i64() {
+        return Some(if i < 10_000_000_000 { i * 1000 } else { i });
+    }
+    let s = value.as_str()?;
+    if let Ok(i) = s.parse::<i64>() {
+        return Some(if i < 10_000_000_000 { i * 1000 } else { i });
+    }
+    Helpers::fast_parse_z_no_millis(s, 'T')
+        .or_else(|| Helpers::fast_parse_z_no_millis(s, ' '))
+        .map(|dt| dt.timestamp() * 1000)
+        .or_else(|| {
+            Helpers::fast_parse_offset_no_millis(s, 'T')
+                .or_else(|| Helpers::fast_parse_offset_no_millis(s, ' '))
+                .map(|dt| dt.timestamp() * 1000)
+        })
+}
+
 fn append_timestamp_millis(
     builder: &mut TimestampMillisecondBuilder,
     value: &Value,
 ) -> Result<(), ExactArrowFallbackReason> {
-    if let Some(i) = value.as_i64() {
-        let millis = if i < 10_000_000_000 { i * 1000 } else { i };
-        builder.append_value(millis);
-        return Ok(());
-    }
-    if let Some(s) = value.as_str() {
-        if let Ok(i) = s.parse::<i64>() {
-            let millis = if i < 10_000_000_000 { i * 1000 } else { i };
-            builder.append_value(millis);
-            return Ok(());
-        }
-    }
-    Err(ExactArrowFallbackReason::TypeMismatch)
+    let millis = json_timestamp_millis(value).ok_or(ExactArrowFallbackReason::TypeMismatch)?;
+    builder.append_value(millis);
+    Ok(())
 }
 
 fn append_date_column(
@@ -817,6 +826,36 @@ mod tests {
             plan_for_namespace(&fields, true, schema).is_some(),
             "flatten_events is a source transform; a flat dest schema must still Exact Arrow"
         );
+    }
+
+    #[test]
+    fn iso8601_event_time_string_appends_to_timestamp_dest() {
+        let mut fields = HashMap::new();
+        fields.insert("id".to_string(), int_field("id"));
+        fields.insert(
+            "occurred_at".to_string(),
+            Metadata::new_with_type(ManifoldDataType::Timestamp, "occurred_at"),
+        );
+        let schema = schema_for_fields("event_time_iso", &fields);
+        let plan = plan_for_namespace(&fields, false, schema)
+            .expect("timestamp dest from batch_time_fields is Exact Arrow");
+        let row = json!({"id": 1, "occurred_at": "2024-01-15T12:34:56Z"});
+        let mut builders = ExactArrowBuilders::new(&plan, 1).expect("builders");
+        try_append_row(&plan, &row, UnknownJsonKeys::Miss, &mut builders)
+            .expect("ISO-8601 event-time strings must Exact Arrow after dest timestamp inject");
+        assert_eq!(builders.len(), 1);
+        let batch = builders.finish().expect("batch");
+        let idx = batch.schema().index_of("occurred_at").unwrap();
+        let col = batch
+            .column(idx)
+            .as_any()
+            .downcast_ref::<arrow::array::TimestampMillisecondArray>()
+            .expect("timestamp millis");
+        let expected = crate::helpers::Helpers::fast_parse_z_no_millis("2024-01-15T12:34:56Z", 'T')
+            .unwrap()
+            .timestamp()
+            * 1000;
+        assert_eq!(col.value(0), expected);
     }
 
     #[test]
