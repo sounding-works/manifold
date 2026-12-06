@@ -1084,6 +1084,7 @@ mod tests {
             time: Some(1_700_000_000),
             schema_fingerprint: "fp".to_string(),
             cdc_meta_hash: None,
+            ordinal: 0,
         }
     }
 

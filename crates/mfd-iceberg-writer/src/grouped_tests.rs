@@ -330,6 +330,7 @@ impl Harness {
             time: None,
             schema_fingerprint: "fp".to_string(),
             cdc_meta_hash: None,
+            ordinal: 0,
         }];
         let ctx = GroupedSinkWriteContext::try_from(SinkWriteContext {
             filename: format!("namespace={NAMESPACE}"),

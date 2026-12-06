@@ -755,7 +755,7 @@ async fn execute_live_wal_ticket(
     let mut pinned = Vec::with_capacity(ticket.slices.len());
     for slice in &ticket.slices {
         let got = reader
-            .pinned_slice(&slice.segment_id, slice.start)
+            .pinned_slice(&slice.segment_id, slice.ordinal)
             .map_err(|err| match err {
                 crate::buffer::wal_reader::PinReadError::Lost(lost) => {
                     Status::failed_precondition(lost.to_string())
@@ -767,7 +767,7 @@ async fn execute_live_wal_ticket(
         if got.entry.namespace != target.namespace {
             return Err(Status::invalid_argument(format!(
                 "LiveWalTicket slice {}@{} namespace does not match target",
-                slice.segment_id, slice.start
+                slice.segment_id, slice.ordinal
             )));
         }
         pinned.push(got);

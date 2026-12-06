@@ -302,3 +302,34 @@ fn a_compaction_sent_fence() {
         "Sent compaction must fence overlapping slices"
     );
 }
+
+#[test]
+fn a_compaction_sent_fence_survives_payload_rewrite() {
+    let original = tiny_slice("seg-a", 0, 500);
+    let mut txn = CompactionTransaction::new(
+        "sink.a".into(),
+        "ns".into(),
+        "v1".into(),
+        WritePolicy::Append,
+        SinkWriteSemantics::AtLeastOnce,
+        vec![original.wal_ref.clone()],
+        "out.parquet".into(),
+    );
+    txn.state = CompactionTransactionState::Sent;
+    let mut index = CompactionIndex::default();
+    index.install_manifests(vec![txn]);
+    let mut rewritten = tiny_slice("seg-a", 0, 200);
+    rewritten.wal_ref.source = SegmentSourceDescriptor::Disk {
+        path: PathBuf::from("/tmp/alter-0/seg-a.seg"),
+    };
+    rewritten.wal_ref.len = 200;
+    rewritten.wal_ref.key.schema_fingerprint = "v2".into();
+    rewritten.group_key.schema_fingerprint = "v2".into();
+    rewritten.id = CompactionSliceId::from_wal_ref(&rewritten.wal_ref);
+    index.register_segment("seg-a", vec![rewritten], 100, 10_000, 1_000);
+    assert_eq!(
+        plan_group(&mut index, 1_000, 10_000),
+        0,
+        "Sent fence is (segment_id, ordinal); payload path/len/schema are not identity"
+    );
+}

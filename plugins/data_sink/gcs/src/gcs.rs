@@ -592,6 +592,7 @@ mod tests {
                     time: None,
                     schema_fingerprint: "schema".to_string(),
                     cdc_meta_hash: Some([7; 32]),
+                    ordinal: 0,
                 },
             ])
             .unwrap();
@@ -642,6 +643,7 @@ mod tests {
                     time: None,
                     schema_fingerprint: "schema".to_string(),
                     cdc_meta_hash: Some([7; 32]),
+                    ordinal: 0,
                 }],
                 write_semantics: SinkWriteSemantics::IdempotentAtLeastOnce,
                 schema_fingerprint: "schema".to_string(),

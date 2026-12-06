@@ -34,18 +34,14 @@ impl CompactionGroupKey {
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub(crate) struct CompactionSliceId {
     pub segment_id: String,
-    pub source_id: String,
-    pub start: u64,
-    pub len: u64,
+    pub ordinal: u32,
 }
 
 impl CompactionSliceId {
     pub(crate) fn from_wal_ref(wal_ref: &WalPartRef) -> Self {
         Self {
             segment_id: wal_ref.segment_id.clone(),
-            source_id: wal_ref.source.stable_id(),
-            start: wal_ref.start,
-            len: wal_ref.len,
+            ordinal: wal_ref.ordinal,
         }
     }
 }
@@ -63,7 +59,7 @@ impl IndexedCompactionSlice {
     fn segment_key(&self) -> SegmentKey {
         SegmentKey {
             segment_id: self.id.segment_id.clone(),
-            source_id: self.id.source_id.clone(),
+            source_id: self.wal_ref.source.stable_id(),
         }
     }
 }

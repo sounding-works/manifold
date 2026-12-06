@@ -11,7 +11,6 @@ use async_trait::async_trait;
 use clap::Parser;
 use datafusion::execution::SendableRecordBatchStream;
 use futures::StreamExt;
-use serde_derive::{Deserialize, Serialize};
 use mfd_object_writer::backends::AtomicFileBackend;
 use mfd_object_writer::{
     identity_put_bytes, ObjectWriteError, ObjectWriteReceipt, ObjectWriteRequest,
@@ -26,6 +25,7 @@ use mfd_runtime_sdk::sink_idempotency::{
     GroupedWriteReceipt, ObjectWriteManifest,
 };
 use mfd_runtime_sdk::sink_runtime_entry::run_runtime_data_sink_plugin;
+use serde_derive::{Deserialize, Serialize};
 use tracing::error;
 
 #[derive(Debug, Parser)]
@@ -62,10 +62,8 @@ impl DataSink for FileSinkRuntimePlugin {
         }
         ctx.validate_grouped::<mfd_runtime_sdk::plugins::DeterministicObjectOverwrite>()
             .map_err(|err| io::Error::new(io::ErrorKind::Unsupported, err))?;
-        let object_stem = mfd_runtime_sdk::sink_idempotency::deterministic_object_name(
-            &ctx.idempotency_key,
-            "",
-        )?;
+        let object_stem =
+            mfd_runtime_sdk::sink_idempotency::deterministic_object_name(&ctx.idempotency_key, "")?;
         let output_file = output_file_path(
             &self.data_dir,
             self.config.output_dir.as_deref(),
@@ -169,10 +167,8 @@ impl DataSink for FileSinkRuntimePlugin {
         }
         ctx.validate_grouped::<mfd_runtime_sdk::plugins::DeterministicObjectOverwrite>()
             .map_err(|err| io::Error::new(io::ErrorKind::Unsupported, err))?;
-        let object_stem = mfd_runtime_sdk::sink_idempotency::deterministic_object_name(
-            &ctx.idempotency_key,
-            "",
-        )?;
+        let object_stem =
+            mfd_runtime_sdk::sink_idempotency::deterministic_object_name(&ctx.idempotency_key, "")?;
         let output_file = output_file_path(
             &self.data_dir,
             self.config.output_dir.as_deref(),
@@ -223,10 +219,8 @@ impl DataSink for FileSinkRuntimePlugin {
         reader: mfd_runtime_sdk::plugins::GroupedBatchReader,
         ctx: mfd_runtime_sdk::plugins::GroupedSinkWriteContext<'_>,
     ) -> Result<SinkWriteOutcome, io::Error> {
-        let object_stem = mfd_runtime_sdk::sink_idempotency::deterministic_object_name(
-            &ctx.idempotency_key,
-            "",
-        )?;
+        let object_stem =
+            mfd_runtime_sdk::sink_idempotency::deterministic_object_name(&ctx.idempotency_key, "")?;
         let output_file = output_file_path(
             &self.data_dir,
             self.config.output_dir.as_deref(),
@@ -288,10 +282,8 @@ impl DataSink for FileSinkRuntimePlugin {
         rows: u64,
         ctx: SinkWriteContext<'_>,
     ) -> Result<SinkWriteOutcome, io::Error> {
-        let object_stem = mfd_runtime_sdk::sink_idempotency::deterministic_object_name(
-            &ctx.idempotency_key,
-            "",
-        )?;
+        let object_stem =
+            mfd_runtime_sdk::sink_idempotency::deterministic_object_name(&ctx.idempotency_key, "")?;
         let output_file = output_file_path(
             &self.data_dir,
             self.config.output_dir.as_deref(),
@@ -386,12 +378,11 @@ async fn sync_file_sink(
             &schema,
             order_fields,
         );
-    let writer_properties =
-        mfd_runtime_sdk::converters::parquet_ordering::build_writer_properties(
-            &schema,
-            &effective_order,
-            mfd_runtime_sdk::converters::parquet_ordering::default_streaming_row_group_size(),
-        );
+    let writer_properties = mfd_runtime_sdk::converters::parquet_ordering::build_writer_properties(
+        &schema,
+        &effective_order,
+        mfd_runtime_sdk::converters::parquet_ordering::default_streaming_row_group_size(),
+    );
     let batches = stream.map(move |batch| {
         let batch = batch.map_err(ObjectWriteError::input)?;
         mfd_runtime_sdk::converters::parquet_ordering::sort_batch(&batch, &effective_order)
@@ -703,6 +694,7 @@ mod tests {
             time: None,
             schema_fingerprint: "fp".to_string(),
             cdc_meta_hash: None,
+            ordinal: 0,
         }];
         let ctx = GroupedSinkWriteContext::try_from(SinkWriteContext {
             filename: "namespace=events".to_string(),

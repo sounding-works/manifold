@@ -15,7 +15,7 @@ use mfd_identity::{DurableError, PipelineKey, SegmentId};
 #[derive(Debug)]
 pub struct WalPinLost {
     pub segment_id: SegmentId,
-    pub start: u64,
+    pub ordinal: u64,
 }
 
 impl std::fmt::Display for WalPinLost {
@@ -24,7 +24,7 @@ impl std::fmt::Display for WalPinLost {
             f,
             "WAL slice {}@{} was reclaimed after the query pinned it; retry the query",
             self.segment_id.as_str(),
-            self.start
+            self.ordinal
         )
     }
 }
@@ -114,7 +114,7 @@ pub struct PinnedSlice {
 
 impl PinnedSlice {
     pub fn slice_ref(&self) -> WalSliceRef {
-        WalSliceRef::new(self.segment_id.clone(), self.entry.start)
+        WalSliceRef::new(self.segment_id.clone(), self.entry.ordinal as u64)
     }
 }
 
@@ -167,7 +167,11 @@ impl WalCatalogReader {
     }
 
     /// Exact Index + Segment lookup. A miss is pin-lost, not a skip.
-    pub fn pinned_slice(&self, segment_id: &str, start: u64) -> Result<PinnedSlice, PinReadError> {
+    pub fn pinned_slice(
+        &self,
+        segment_id: &str,
+        ordinal: u32,
+    ) -> Result<PinnedSlice, PinReadError> {
         let segment_id = SegmentId::new(segment_id)
             .map_err(|err| DurableError::ProtocolMismatch(err.to_string()))?;
         let index = match self
@@ -182,7 +186,7 @@ impl WalCatalogReader {
                 )
                 .into());
             }
-            None => return Err(pin_lost(&segment_id, start)),
+            None => return Err(pin_lost(&segment_id, ordinal)),
         };
         let seg = match self
             .catalog
@@ -196,13 +200,13 @@ impl WalCatalogReader {
                 )
                 .into());
             }
-            None => return Err(pin_lost(&segment_id, start)),
+            None => return Err(pin_lost(&segment_id, ordinal)),
         };
         let entry = index
             .entries
             .into_iter()
-            .find(|entry| entry.start == start)
-            .ok_or_else(|| pin_lost(&segment_id, start))?;
+            .find(|entry| entry.ordinal == ordinal)
+            .ok_or_else(|| pin_lost(&segment_id, ordinal))?;
         Ok(PinnedSlice {
             seq: seg.seq,
             segment_id,
@@ -258,10 +262,10 @@ fn catalog_err(err: CatalogError) -> DurableError {
     }
 }
 
-fn pin_lost(segment_id: &SegmentId, start: u64) -> PinReadError {
+fn pin_lost(segment_id: &SegmentId, ordinal: u32) -> PinReadError {
     PinReadError::Lost(WalPinLost {
         segment_id: segment_id.clone(),
-        start,
+        ordinal: u64::from(ordinal),
     })
 }
 
@@ -573,13 +577,14 @@ mod tests {
         store.set_writer_fence(f.owner, f.epoch);
         put_segment(&store, f, "seg-a", 4, vec![entry("ns", "p0", 0, 10)]);
         let reader = reader(store);
-        let slice = reader.pinned_slice("seg-a", 10).unwrap();
+        let slice = reader.pinned_slice("seg-a", 0).unwrap();
         assert_eq!(slice.segment_id.as_str(), "seg-a");
+        assert_eq!(slice.entry.ordinal, 0);
         assert_eq!(slice.entry.start, 10);
         assert_eq!(slice.seq.get(), 4);
         let miss = reader.pinned_slice("seg-a", 99).unwrap_err();
         assert!(
-            matches!(&miss, PinReadError::Lost(lost) if lost.start == 99),
+            matches!(&miss, PinReadError::Lost(lost) if lost.ordinal == 99),
             "{miss}"
         );
         let gone = reader.pinned_slice("missing", 0).unwrap_err();

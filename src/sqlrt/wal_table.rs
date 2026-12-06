@@ -172,7 +172,7 @@ fn payload_err(err: std::io::Error, slice: &PinnedSlice) -> DataFusionError {
     if err.kind() == std::io::ErrorKind::NotFound {
         DataFusionError::External(Box::new(WalPinLost {
             segment_id: slice.segment_id.clone(),
-            start: slice.entry.start,
+            ordinal: u64::from(slice.entry.ordinal),
         }))
     } else {
         DataFusionError::Execution(err.to_string())
@@ -530,7 +530,7 @@ mod tests {
         assert_eq!(QUERY_PIN_RETRY_CEILING, 3);
         let lost = DataFusionError::External(Box::new(WalPinLost {
             segment_id: SegmentId::new("gone-seg").unwrap(),
-            start: 0,
+            ordinal: 0,
         }));
         assert!(is_wal_pin_lost(&lost));
         assert!(is_wal_pin_lost_text(&lost.to_string()));

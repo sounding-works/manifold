@@ -292,6 +292,44 @@ fn e_exact_arrow_miss_fast_ingest_then_slow() {
     );
 }
 
+#[test]
+fn e_wal_slice_ref_is_segment_ordinal() {
+    let wal_slice = include_str!("../../wal_slice_ref.rs");
+    assert!(
+        wal_slice.contains("pub ordinal: u64"),
+        "Iceberg E identity is (segment_id, ordinal)"
+    );
+    assert!(
+        !wal_slice.contains("pub start: u64"),
+        "payload start is catalog layout, not WalSliceRef identity"
+    );
+    let compact = include_str!("../../buffer/compaction_index.rs");
+    let id = compact
+        .split("pub(crate) struct CompactionSliceId")
+        .nth(1)
+        .and_then(|rest| rest.split("impl CompactionSliceId").next())
+        .expect("CompactionSliceId");
+    assert!(
+        id.contains("pub ordinal: u32"),
+        "compact slice id is (segment_id, ordinal)"
+    );
+    assert!(
+        !id.contains("source_id") && !id.contains("pub start:") && !id.contains("pub len:"),
+        "payload path/start/len are not compact identity"
+    );
+    let resume = include_str!("../../buffer/ingest_buffer.rs");
+    assert!(
+        resume.contains("idx.slice_ordinal == wal_ref.ordinal"),
+        "manifest resume finds the slice by ordinal after rewrite"
+    );
+    assert!(
+        !resume.contains(
+            "idx.start == wal_ref.start && idx.len == wal_ref.len && idx.key == wal_ref.key"
+        ),
+        "start/len/key change on ALTER rewrite; they are not resume identity"
+    );
+}
+
 fn wal_handle(
     dir: &std::path::Path,
     pipeline: &str,

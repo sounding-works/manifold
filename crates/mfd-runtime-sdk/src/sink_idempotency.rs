@@ -46,7 +46,9 @@ impl ObjectWriteManifest {
             .any(|wal_ref| wal_ref.cdc_meta_hash.is_some());
         let wal_slices = wal_refs
             .iter()
-            .map(|wal_ref| WalSliceRef::try_from_parts(&wal_ref.segment_id, wal_ref.start))
+            .map(|wal_ref| {
+                WalSliceRef::try_from_parts(&wal_ref.segment_id, u64::from(wal_ref.ordinal))
+            })
             .collect::<Result<BTreeSet<_>, _>>()
             .map_err(|err| io::Error::other(err.to_string()))?;
         Ok(Self {
@@ -370,6 +372,7 @@ mod tests {
             time: Some(1),
             schema_fingerprint: "schema".to_string(),
             cdc_meta_hash: None,
+            ordinal: start as u32,
         }
     }
 

@@ -295,6 +295,7 @@ mod tests {
             time: Some(1),
             schema_fingerprint: "schema".to_string(),
             cdc_meta_hash,
+            ordinal: 0,
         }
     }
 

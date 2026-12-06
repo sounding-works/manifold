@@ -17,6 +17,7 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- Iceberg∪WAL slice identity is `(segment_id, ordinal)`. ALTER rewrite keeps that key; payload `start`/`len`/`path` are catalog layout. Runtime protocol 31.
 - Grouped Iceberg compact splits Arrow IPC under the 128 MiB mux cap and slices an oversized first RecordBatch. Snapshot WAL groups target 64 MiB (min 32 MiB).
 - Runtime sink retries mint a new multiplex `request_id` and recycle the child. A leftover plugin route is transport collision, not Iceberg `AlreadyApplied`; WAL identity stays `compaction_id`.
 - CI checks out `sounding-works/cloud` (private copy of skipprd/cloud). `mfd/cloud` does not exist.

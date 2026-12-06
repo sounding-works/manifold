@@ -230,6 +230,7 @@ Fail-closed messages are **short and operator-facing** (path + “not supported;
 
 - Exact Arrow path. **One dest schema:** `published_output_metadata` → `convert_mfd_to_arrow` (cached as `ARROW_SCHEMA`). Exact Arrow plans from that published dest; WAL RecordBatch schema **is** that Arrow schema; compact `project_batch`s onto it. `PipelineMetadata::output` is the alter fold that published dest already uses — MUST NOT flatten `output()` a second time into a parallel Metadata map. JSON flatten still reads the nested `output()` tree (`out_field_name` after flatten, else `source_field_name`). Unknown JSON keys miss on the first pass (evolution) and are ignored after the dest fold is current (DROP leftovers). Do not restore `enqueue_legacy_record`.
 - Fast ingest coerce (`fast_path_ingest` / published sibling dest). Exact Arrow miss → fast coerce → Exact Arrow retry. Fast miss → slow evolution → Exact Arrow retry on the evolved JSON. Fast ingest is not a second WAL encoder.
+- Iceberg `mfd.wal-slices`, `WalSliceRef`, and compaction slice id are `(segment_id, ordinal)`. Payload `start`/`len`/`path` are catalog layout; `replace_payload` already requires ordinals unchanged. ALTER rewrite MUST NOT mint a second slice identity.
 - Slow-ingest worker + `EVOLUTION_LOCKS` (schema evolution, not a second encoder)
 - Deadletter records on evolution failure
 

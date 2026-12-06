@@ -1908,7 +1908,6 @@ impl Buffers {
         meta: SegmentFileMetadata,
     ) -> io::Result<()> {
         let id = catalog_id.to_string();
-        let source_id = source.display_name();
         let source_descriptor = Self::source_descriptor(&source);
         let seq = crate::buffer::wal_store::ingest_wal_handle()
             .and_then(|handle| handle.segment_seq(&id).ok().flatten())
@@ -1932,12 +1931,7 @@ impl Buffers {
                 ordinal: idx.slice_ordinal,
             };
             indexed_slices.push(IndexedCompactionSlice {
-                id: crate::buffer::compaction_index::CompactionSliceId {
-                    segment_id: id.clone(),
-                    source_id: source_id.clone(),
-                    start: idx.start,
-                    len: idx.len,
-                },
+                id: crate::buffer::compaction_index::CompactionSliceId::from_wal_ref(&wal_ref),
                 group_key: Self::grouping_key(idx, &schema_fingerprint),
                 index_entry: idx.clone(),
                 wal_ref,
@@ -2423,7 +2417,7 @@ impl Buffers {
         let mut entries = Vec::with_capacity(planned.slices.len());
         for slice in planned.slices {
             let cached = SEGMENT_CACHE.get(&slice.id.segment_id)?;
-            if cached.source.display_name() != slice.id.source_id {
+            if cached.source.display_name() != slice.wal_ref.source.stable_id() {
                 return None;
             }
             if cached.source.disk_payload_missing() {
@@ -2571,12 +2565,16 @@ impl Buffers {
                 );
                 return None;
             }
-            let Some((ordinal, idx)) = cached.meta.index.iter().enumerate().find(|(_, idx)| {
-                idx.start == wal_ref.start && idx.len == wal_ref.len && idx.key == wal_ref.key
-            }) else {
+            let Some((ordinal, idx)) = cached
+                .meta
+                .index
+                .iter()
+                .enumerate()
+                .find(|(_, idx)| idx.slice_ordinal == wal_ref.ordinal)
+            else {
                 warn!(
-                    "Compactor: manifest resume skipped missing slice in cache segment_id={} start={} len={} compaction_id={}; catalog row kept",
-                    wal_ref.segment_id, wal_ref.start, wal_ref.len, txn.id
+                    "Compactor: manifest resume skipped missing slice in cache segment_id={} ordinal={} compaction_id={}; catalog row kept",
+                    wal_ref.segment_id, wal_ref.ordinal, txn.id
                 );
                 return None;
             };

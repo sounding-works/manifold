@@ -80,7 +80,7 @@ fn h_ticket_slices_minus_excluded() {
         },
         PinnedSliceRef {
             segment_id: "gone".into(),
-            start: 1,
+            start: 99,
             seq: 2,
             ordinal: 1,
         },
@@ -92,7 +92,7 @@ fn h_ticket_slices_minus_excluded() {
         },
     ];
     let slices = minus_excluded(live, &excluded, |slice| {
-        WalSliceRef::try_from_parts(&slice.segment_id, slice.start).unwrap()
+        WalSliceRef::try_from_parts(&slice.segment_id, u64::from(slice.ordinal)).unwrap()
     });
     assert_eq!(slices.len(), 2);
     assert_eq!(slices[0].segment_id, "keep");
@@ -128,7 +128,7 @@ fn h_query_pin_retry_ceiling() {
     assert_eq!(QUERY_PIN_RETRY_CEILING, 3);
     let lost = DataFusionError::External(Box::new(WalPinLost {
         segment_id: SegmentId::new("gone").unwrap(),
-        start: 0,
+        ordinal: 0,
     }));
     assert!(is_wal_pin_lost(&lost));
     assert!(!is_wal_pin_lost(&DataFusionError::Plan(

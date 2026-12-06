@@ -1,7 +1,7 @@
 //! Query-local Iceberg∪WAL read boundary. Pin at plan time; reuse at execute.
 //!
 //! `(S, E, W)` is a query-local ordinal list, not a reclaim lease. Slice-done
-//! bits do not hide an ordinal until its `(segment_id, start)` is in Iceberg
+//! bits do not hide an ordinal until its `(segment_id, ordinal)` is in Iceberg
 //! `E` or the `SegmentRow` is reclaimed. Missing payloads fail at execute.
 
 use std::collections::HashSet;
