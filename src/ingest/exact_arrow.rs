@@ -1,7 +1,8 @@
 //! Direct Arrow builder path for flat, metadata-stable namespaces.
 //!
-//! Bypasses normalized JSON allocation and Arrow JSON re-encoding when every enabled
-//! field is a flat scalar and incoming rows match metadata without evolution.
+//! One SoT: source `Metadata` (dest fold via `PipelineMetadata::output`). Arrow
+//! columns are `out_field_name`, sorted the same way as `convert_mfd_to_arrow`.
+//! JSON is read from `out_field_name` after flatten, else `source_field_name`.
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -15,7 +16,7 @@ use arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use arrow::error::ArrowError;
 use serde_json::Value;
 
-use crate::discover::{DateParserKind, ManifoldDataType, Metadata};
+use crate::discover::{DateParserKind, ManifoldDataType, Metadata, PipelineMetadata};
 use crate::ingest::fast_ingest::{fast_set_date, validate_required_fields};
 use crate::metrics::ingest_profile;
 
@@ -60,8 +61,16 @@ pub struct ExactColumnSpec {
 pub struct ExactArrowPlan {
     pub schema: SchemaRef,
     pub columns: Vec<ExactColumnSpec>,
-    /// Enabled source field names for fast unknown-field rejection.
+    /// JSON keys Exact Arrow reads (out names after flatten, else source names).
     pub allowed_source_fields: HashSet<String>,
+}
+
+/// Unknown JSON keys on append: miss so evolution can add a field; ignore after
+/// the dest fold is current (DROP leftovers are not columns).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnknownJsonKeys {
+    Miss,
+    Ignore,
 }
 
 fn scalar_type_supported(dt: &ManifoldDataType) -> bool {
@@ -83,8 +92,8 @@ fn scalar_type_supported(dt: &ManifoldDataType) -> bool {
 
 /// True when every enabled field is a flat scalar with no nested children.
 ///
-/// `flatten_events` is a source-JSON transform (`type: py` requires it even for
-/// already-flat rows). Eligibility is the dest schema shape, not that flag.
+/// `flatten_events` reshapes source JSON onto `out_field_name`. It does not
+/// change whether the metadata tree is Exact Arrow.
 pub fn is_exact_arrow_eligible(fields: &HashMap<String, Metadata>, _flatten: bool) -> bool {
     for meta in fields.values() {
         if !meta.enabled {
@@ -103,24 +112,22 @@ pub fn is_exact_arrow_eligible(fields: &HashMap<String, Metadata>, _flatten: boo
     true
 }
 
-fn bind_source_field<'a>(
-    fields: &'a HashMap<String, Metadata>,
-    dest: &arrow::datatypes::Field,
-) -> Option<(&'a String, &'a Metadata)> {
-    if let Some(id) = crate::compute::field_id_of(dest).map(|id| id.get()) {
-        if id != 0 {
-            if let Some(found) = fields
-                .iter()
-                .find(|(_, meta)| meta.enabled && meta.field_id == id)
-            {
-                return Some(found);
-            }
-        }
+fn metadata_out_name(meta: &Metadata) -> &str {
+    if meta.out_field_name.is_empty() {
+        meta.source_field_name.as_str()
+    } else {
+        meta.out_field_name.as_str()
     }
-    let out_name = dest.name();
-    fields.iter().find(|(_, meta)| {
-        meta.enabled && (meta.out_field_name == *out_name || meta.source_field_name == *out_name)
-    })
+}
+
+fn json_field_name(meta: &Metadata, flatten: bool) -> String {
+    if flatten {
+        metadata_out_name(meta).to_string()
+    } else if meta.source_field_name.is_empty() {
+        metadata_out_name(meta).to_string()
+    } else {
+        meta.source_field_name.clone()
+    }
 }
 
 pub fn plan_for_namespace(
@@ -132,18 +139,23 @@ pub fn plan_for_namespace(
         return None;
     }
 
-    let mut columns = Vec::with_capacity(schema.fields().len());
-    for field in schema.fields() {
-        let out_name = field.name();
-        if out_name == crate::converters::mfd_arrow::EMPTY_STRUCT_MARKER_FIELD {
+    let mut metas: Vec<&Metadata> = fields.values().filter(|meta| meta.enabled).collect();
+    metas.sort_by(|a, b| metadata_out_name(a).cmp(metadata_out_name(b)));
+
+    let mut columns = Vec::with_capacity(metas.len());
+    let mut dest_fields = Vec::with_capacity(metas.len());
+    for meta in metas {
+        let out_name = metadata_out_name(meta);
+        if out_name.is_empty()
+            || out_name == crate::converters::mfd_arrow::EMPTY_STRUCT_MARKER_FIELD
+        {
             continue;
         }
-        let Some((source_field, meta)) = bind_source_field(fields, field) else {
-            continue;
-        };
+        dest_fields.push(schema.field_with_name(out_name).ok()?.clone());
+        let json_key = json_field_name(meta, flatten);
         columns.push(ExactColumnSpec {
-            source_field: source_field.clone(),
-            out_field_name: out_name.clone(),
+            source_field: json_key.clone(),
+            out_field_name: out_name.to_string(),
             data_type: meta.determined_type.clone(),
             nullable: meta.nullable(),
             default_value: meta.default_value().cloned(),
@@ -152,7 +164,7 @@ pub fn plan_for_namespace(
             timezone: meta.timezone,
             date_parse_map: if matches!(meta.determined_type, ManifoldDataType::Date) {
                 let mut field_map = HashMap::new();
-                field_map.insert(source_field.clone(), meta.clone());
+                field_map.insert(json_key, meta.clone());
                 Some(Arc::new(field_map))
             } else {
                 None
@@ -165,10 +177,6 @@ pub fn plan_for_namespace(
     }
 
     let allowed_source_fields = columns.iter().map(|col| col.source_field.clone()).collect();
-    let mut dest_fields = Vec::with_capacity(columns.len());
-    for col in &columns {
-        dest_fields.push(schema.field_with_name(&col.out_field_name).ok()?.clone());
-    }
     let schema = Arc::new(Schema::new(dest_fields));
 
     Some(ExactArrowPlan {
@@ -178,30 +186,32 @@ pub fn plan_for_namespace(
     })
 }
 
-/// Flatten nested source JSON when `flatten_events` is on so Exact Arrow sees
-/// dest leaf names (`detail.site` → `detail_site`). No-op when flatten is off.
+/// Flatten nested source JSON onto metadata `out_field_name`. Fail closed.
 pub fn prepare_exact_arrow_source<'a>(
     source: &'a Value,
     fields: &HashMap<String, Metadata>,
     flatten: bool,
-) -> Cow<'a, Value> {
+) -> Result<Cow<'a, Value>, ExactArrowFallbackReason> {
     if !flatten {
-        return Cow::Borrowed(source);
+        return Ok(Cow::Borrowed(source));
     }
-    match crate::helpers::Helpers::flatten(source, fields) {
-        Ok(flat) => Cow::Owned(flat),
-        Err(_) => Cow::Borrowed(source),
-    }
+    crate::helpers::Helpers::flatten(source, fields)
+        .map(Cow::Owned)
+        .map_err(|_| ExactArrowFallbackReason::TypeMismatch)
 }
 
 /// Per-batch cache keyed by `(namespace, schema_version)`. Schema version is the
 /// monotonic `ARROW_SCHEMA_VERSION` string so evolution mid-batch routes rows to
 /// a new partition without reusing a stale plan.
+///
+/// Cache miss folds `pipeline.output(namespace)` (source + committed alters)
+/// and plans from those `out_field_name`s. Source `pipeline.metadata` is not
+/// the dest schema.
 pub fn resolve_cached_exact_plan(
     cache: &mut HashMap<(String, String), Arc<ExactArrowPlan>>,
     namespace: &str,
     schema_version: &str,
-    fields: &HashMap<String, Metadata>,
+    pipeline: &PipelineMetadata,
     flatten: bool,
     schema: SchemaRef,
 ) -> Option<Arc<ExactArrowPlan>> {
@@ -209,8 +219,9 @@ pub fn resolve_cached_exact_plan(
     if let Some(plan) = cache.get(&key) {
         return Some(Arc::clone(plan));
     }
+    let dest = pipeline.output(namespace).ok()?;
     let started = std::time::Instant::now();
-    let plan = plan_for_namespace(fields, flatten, schema)?;
+    let plan = plan_for_namespace(dest.fields.as_ref(), flatten, schema)?;
     ingest_profile::add_exact_plan_ns(started.elapsed().as_nanos() as u64);
     let plan = Arc::new(plan);
     cache.insert(key, Arc::clone(&plan));
@@ -582,7 +593,7 @@ pub fn append_row_to_exact_partition<K>(
     key: &K,
     plan: Arc<ExactArrowPlan>,
     source: &Value,
-    fields: &HashMap<String, Metadata>,
+    unknown: UnknownJsonKeys,
     capacity_hint: usize,
 ) -> Result<(), ExactArrowFallbackReason>
 where
@@ -590,12 +601,12 @@ where
 {
     if let Some(entry) = partitions.get_mut(key) {
         debug_assert!(Arc::ptr_eq(&entry.plan.schema, &plan.schema));
-        return try_append_row(&plan, source, fields, &mut entry.builders);
+        return try_append_row(&plan, source, unknown, &mut entry.builders);
     }
 
     let mut builders = ExactArrowBuilders::new(plan.as_ref(), capacity_hint)
         .map_err(|_| ExactArrowFallbackReason::BuilderError)?;
-    try_append_row(plan.as_ref(), source, fields, &mut builders)?;
+    try_append_row(plan.as_ref(), source, unknown, &mut builders)?;
     partitions.insert(key.clone(), ExactArrowPartition { plan, builders });
     Ok(())
 }
@@ -603,7 +614,7 @@ where
 pub fn try_append_row(
     plan: &ExactArrowPlan,
     source: &Value,
-    fields: &HashMap<String, Metadata>,
+    unknown: UnknownJsonKeys,
     builders: &mut ExactArrowBuilders,
 ) -> Result<(), ExactArrowFallbackReason> {
     let obj = source
@@ -617,12 +628,10 @@ pub fn try_append_row(
         if plan.allowed_source_fields.contains(field) {
             continue;
         }
-        // Known source keys missing from the dest plan are DROP / dest-only
-        // (SQL compose). Unknown keys miss Exact Arrow so evolution can add them.
-        if fields.contains_key(field) {
-            continue;
+        match unknown {
+            UnknownJsonKeys::Ignore => continue,
+            UnknownJsonKeys::Miss => return Err(ExactArrowFallbackReason::TypeMismatch),
         }
-        return Err(ExactArrowFallbackReason::TypeMismatch);
     }
 
     if builders.builders.len() != plan.columns.len() {
@@ -773,7 +782,7 @@ mod tests {
     #[test]
     fn exact_arrow_matches_legacy_fast_path_for_flat_rows() {
         let namespace = "bench_flat";
-        let mut fields = flat_metadata();
+        let fields = flat_metadata();
         install_template(namespace, &fields);
 
         let mut pipeline = crate::discover::PipelineMetadata::new(&Config::new());
@@ -794,7 +803,7 @@ mod tests {
 
         let mut legacy_values = Vec::new();
         for row in &rows {
-            try_append_row(&plan, row, &fields, &mut builders).expect("append");
+            try_append_row(&plan, row, UnknownJsonKeys::Miss, &mut builders).expect("append");
             legacy_values.push(
                 fast_path_ingest(
                     &Config::new(),
@@ -820,7 +829,7 @@ mod tests {
 
     #[test]
     fn unknown_field_falls_back() {
-        let mut fields = flat_metadata();
+        let fields = flat_metadata();
         let namespace = "bench_fallback";
         install_template(namespace, &fields);
         let mut pipeline = crate::discover::PipelineMetadata::new(&Config::new());
@@ -834,7 +843,7 @@ mod tests {
         let mut builders = ExactArrowBuilders::new(&plan, 1).expect("builders");
         let row =
             json!({"id":"a","count":1,"active":true,"fetch_time":"2026-01-01T00:00:00Z","extra":1});
-        let err = try_append_row(&plan, &row, &fields, &mut builders).unwrap_err();
+        let err = try_append_row(&plan, &row, UnknownJsonKeys::Miss, &mut builders).unwrap_err();
         assert_eq!(err, ExactArrowFallbackReason::TypeMismatch);
         assert_eq!(builders.len(), 0);
     }
@@ -854,12 +863,14 @@ mod tests {
             "detail": {"site": "plant-a"},
             "mapped": true
         });
-        let flat = prepare_exact_arrow_source(&nested, &fields, true).into_owned();
+        let flat = prepare_exact_arrow_source(&nested, &fields, true)
+            .expect("flatten")
+            .into_owned();
         assert_eq!(flat["detail_site"], "plant-a");
         assert_eq!(flat["mapped"], true);
 
         let mut builders = ExactArrowBuilders::new(&plan, 1).expect("builders");
-        let err = try_append_row(&plan, &flat, &fields, &mut builders).unwrap_err();
+        let err = try_append_row(&plan, &flat, UnknownJsonKeys::Miss, &mut builders).unwrap_err();
         assert_eq!(err, ExactArrowFallbackReason::TypeMismatch);
         assert_eq!(builders.len(), 0);
 
@@ -867,20 +878,18 @@ mod tests {
         let schema_v2 = schema_for_fields("py_site_mapped_v2", &fields);
         let plan_v2 = plan_for_namespace(&fields, true, schema_v2).expect("evolved plan");
         let mut builders = ExactArrowBuilders::new(&plan_v2, 1).expect("builders");
-        try_append_row(&plan_v2, &flat, &fields, &mut builders)
+        try_append_row(&plan_v2, &flat, UnknownJsonKeys::Miss, &mut builders)
             .expect("Exact Arrow must append nested site + mapped:true after evolution");
         assert_eq!(builders.len(), 1);
     }
 
     #[test]
     fn dropped_source_column_is_ignored_on_append() {
-        let mut name = string_field("name");
-        name.field_id = 2;
+        // DROP removes the field from output(); source JSON may still carry it.
         let mut id = int_field("id");
         id.field_id = 1;
         let mut fields = HashMap::new();
         fields.insert("id".to_string(), id);
-        fields.insert("name".to_string(), name);
         let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, true)
             .with_metadata(HashMap::from([(
                 crate::compute::PARQUET_FIELD_ID.to_string(),
@@ -888,17 +897,104 @@ mod tests {
             )]))]));
         let plan = plan_for_namespace(&fields, false, schema).expect("plan after DROP name");
         assert!(!plan.allowed_source_fields.contains("name"));
-        let mut builders = ExactArrowBuilders::new(&plan, 1).expect("builders");
         let row = json!({"id": 50001, "name": "user_50001"});
-        try_append_row(&plan, &row, &fields, &mut builders)
-            .expect("DROP leaves the source key in the row; Exact Arrow must ignore it");
+        let mut builders = ExactArrowBuilders::new(&plan, 1).expect("builders");
+        let err = try_append_row(&plan, &row, UnknownJsonKeys::Miss, &mut builders).unwrap_err();
+        assert_eq!(err, ExactArrowFallbackReason::TypeMismatch);
+        try_append_row(&plan, &row, UnknownJsonKeys::Ignore, &mut builders)
+            .expect("DROP leftovers ignored after dest fold is current");
         assert_eq!(builders.len(), 1);
+    }
+
+    #[test]
+    fn plan_from_output_fold_drops_removed_field() {
+        use crate::discover::schema_alter::{
+            AlterColumn, AlterOrigin, CanonicalAlter, CommittedAlter, FlattenMode,
+            MigrationDirection, MigrationId, OutputName,
+        };
+
+        let namespace = "drop_fold";
+        let mut id = int_field("id");
+        id.field_id = 1;
+        let mut name = string_field("name");
+        name.field_id = 2;
+        let mut fields = HashMap::new();
+        fields.insert("id".to_string(), id);
+        fields.insert("name".to_string(), name);
+        let mut pipeline = crate::discover::PipelineMetadata::new(&Config::new());
+        pipeline.flattened = false;
+        let mut ns_meta = Metadata::new_with_type(ManifoldDataType::Record, namespace);
+        ns_meta.fields = Box::new(fields);
+        pipeline.metadata.insert(namespace.to_string(), ns_meta);
+        pipeline.alters.insert(
+            namespace.to_string(),
+            vec![CommittedAlter {
+                origin: AlterOrigin {
+                    migration: MigrationId::new("m"),
+                    direction: MigrationDirection::Up,
+                },
+                seq: 0,
+                alter: CanonicalAlter::Drop {
+                    column: AlterColumn {
+                        name: OutputName::parse_sql(FlattenMode::Nested, "name").unwrap(),
+                        id: 2,
+                        ty: ManifoldDataType::String,
+                    },
+                },
+            }],
+        );
+        assert!(pipeline.metadata[namespace].fields.contains_key("name"));
+        assert!(!pipeline
+            .output(namespace)
+            .expect("fold")
+            .fields
+            .contains_key("name"));
+
+        install_template(
+            namespace,
+            pipeline.output(namespace).unwrap().fields.as_ref(),
+        );
+        let schema =
+            Ingest::prepare_arrow_schema_with_metadata(&Config::new(), namespace, &pipeline)
+                .expect("schema");
+        let mut cache = HashMap::new();
+        let plan = resolve_cached_exact_plan(&mut cache, namespace, "1", &pipeline, false, schema)
+            .expect("plan from output()");
+        assert!(!plan.allowed_source_fields.contains("name"));
+        assert_eq!(
+            plan.columns
+                .iter()
+                .map(|col| col.out_field_name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["id"]
+        );
+    }
+
+    #[test]
+    fn flatten_plan_reads_out_field_name() {
+        let mut name = string_field("name");
+        name.source_field_name = "name".to_string();
+        name.out_field_name = "display_name".to_string();
+        let mut fields = HashMap::new();
+        fields.insert("id".to_string(), int_field("id"));
+        fields.insert("name".to_string(), name);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("display_name", DataType::Utf8, true),
+            Field::new("id", DataType::Int32, true),
+        ]));
+        let plan = plan_for_namespace(&fields, true, schema).expect("plan");
+        let display = plan
+            .columns
+            .iter()
+            .find(|col| col.out_field_name == "display_name")
+            .expect("display_name");
+        assert_eq!(display.source_field, "display_name");
     }
 
     #[test]
     fn cached_plan_hits_after_first_miss() {
         let namespace = "cache_hit";
-        let mut fields = flat_metadata();
+        let fields = flat_metadata();
         install_template(namespace, &fields);
         let mut pipeline = crate::discover::PipelineMetadata::new(&Config::new());
         let mut ns_meta = Metadata::new_with_type(ManifoldDataType::Record, namespace);
@@ -911,9 +1007,9 @@ mod tests {
         ingest_profile::reset_profile_counters();
         let mut cache = HashMap::new();
         let p1 =
-            resolve_cached_exact_plan(&mut cache, namespace, "1", &fields, false, schema.clone())
+            resolve_cached_exact_plan(&mut cache, namespace, "1", &pipeline, false, schema.clone())
                 .expect("plan");
-        let p2 = resolve_cached_exact_plan(&mut cache, namespace, "1", &fields, false, schema)
+        let p2 = resolve_cached_exact_plan(&mut cache, namespace, "1", &pipeline, false, schema)
             .expect("plan");
         assert!(Arc::ptr_eq(&p1, &p2));
         let snap = ingest_profile::snapshot();
@@ -939,7 +1035,7 @@ mod tests {
             &mut cache,
             namespace,
             "1",
-            &fields,
+            &pipeline,
             false,
             schema_v1.clone(),
         )
@@ -957,16 +1053,19 @@ mod tests {
             Ingest::prepare_arrow_schema_with_metadata(&Config::new(), namespace, &pipeline2)
                 .expect("schema v2");
 
-        let p2 = resolve_cached_exact_plan(&mut cache, namespace, "2", &fields, false, schema_v2)
-            .expect("plan v2");
+        let p2 =
+            resolve_cached_exact_plan(&mut cache, namespace, "2", &pipeline2, false, schema_v2)
+                .expect("plan v2");
         assert!(!Arc::ptr_eq(&p1, &p2));
         assert_eq!(cache.len(), 2);
         assert!(p2.columns.iter().any(|c| c.source_field == "new_col"));
     }
 
     #[test]
-    fn plan_binds_renamed_dest_field_by_field_id() {
+    fn plan_binds_renamed_dest_field_from_out_field_name() {
         let mut name = Metadata::new_with_type(ManifoldDataType::String, "name");
+        name.source_field_name = "name".to_string();
+        name.out_field_name = "display_name".to_string();
         name.field_id = 4;
         let mut id = Metadata::new_with_type(ManifoldDataType::Integer, "id");
         id.field_id = 1;
@@ -991,6 +1090,25 @@ mod tests {
             .expect("display_name");
         assert_eq!(display.source_field, "name");
         assert!(plan.allowed_source_fields.contains("name"));
+        assert_eq!(
+            plan.columns
+                .iter()
+                .map(|col| col.out_field_name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["display_name", "id"]
+        );
+    }
+
+    #[test]
+    fn plan_none_when_dest_schema_missing_out_name() {
+        let mut fields = HashMap::new();
+        fields.insert("id".to_string(), int_field("id"));
+        fields.insert("name".to_string(), string_field("name"));
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, true)]));
+        assert!(
+            plan_for_namespace(&fields, false, schema).is_none(),
+            "planning from source metadata that still has a DROPped field must fail closed"
+        );
     }
 
     #[test]
@@ -1044,9 +1162,9 @@ mod tests {
             Ingest::prepare_arrow_schema_with_metadata(&Config::new(), ns_b, &pipeline).unwrap();
 
         let mut cache = HashMap::new();
-        let plan_a = resolve_cached_exact_plan(&mut cache, ns_a, "1", &fields_a, false, schema_a)
+        let plan_a = resolve_cached_exact_plan(&mut cache, ns_a, "1", &pipeline, false, schema_a)
             .expect("plan a");
-        let plan_b = resolve_cached_exact_plan(&mut cache, ns_b, "1", &fields_b, false, schema_b)
+        let plan_b = resolve_cached_exact_plan(&mut cache, ns_b, "1", &pipeline, false, schema_b)
             .expect("plan b");
         assert!(!Arc::ptr_eq(&plan_a, &plan_b));
         assert_eq!(cache.len(), 2);
@@ -1066,14 +1184,14 @@ mod tests {
             Ingest::prepare_arrow_schema_with_metadata(&Config::new(), ns, &pipeline).unwrap();
         let mut cache = HashMap::new();
         let plan_v1 =
-            resolve_cached_exact_plan(&mut cache, ns, "1", &fields, false, schema_v1).unwrap();
+            resolve_cached_exact_plan(&mut cache, ns, "1", &pipeline, false, schema_v1).unwrap();
         let row = json!({"id":"a","count":1,"active":true,"fetch_time":"2026-01-01T00:00:00Z"});
         append_row_to_exact_partition(
             &mut partitions,
             &("sink".to_string(), "1".to_string()),
             Arc::clone(&plan_v1),
             &row,
-            &fields,
+            UnknownJsonKeys::Miss,
             4,
         )
         .unwrap();
@@ -1089,13 +1207,13 @@ mod tests {
         let schema_v2 =
             Ingest::prepare_arrow_schema_with_metadata(&Config::new(), ns, &pipeline2).unwrap();
         let plan_v2 =
-            resolve_cached_exact_plan(&mut cache, ns, "2", &fields, false, schema_v2).unwrap();
+            resolve_cached_exact_plan(&mut cache, ns, "2", &pipeline2, false, schema_v2).unwrap();
         append_row_to_exact_partition(
             &mut partitions,
             &("sink".to_string(), "2".to_string()),
             plan_v2,
             &row,
-            &fields,
+            UnknownJsonKeys::Miss,
             4,
         )
         .unwrap();

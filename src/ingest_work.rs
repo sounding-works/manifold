@@ -85,7 +85,7 @@ use crate::buffer::segment_file::{CopyPart, WalPayload};
 use crate::discover::evolution::{infer_specs_for_record, EvolutionProposal};
 use crate::ingest::exact_arrow::{
     append_row_to_exact_partition, prepare_exact_arrow_source, resolve_cached_exact_plan,
-    ExactArrowPartition, ExactArrowPlan,
+    ExactArrowPartition, ExactArrowPlan, UnknownJsonKeys,
 };
 use crate::ingest::fast_ingest::{create_default_nested_message, DEFAULT_NESTED_MESSAGE};
 use crate::ingest::record_types::SourceRecord;
@@ -891,6 +891,13 @@ pub(crate) fn refresh_metadata_snapshot_for_namespace(
     *snapshot = METADATA.load().clone();
     ingest_profile::add_metadata_load_ns(started.elapsed().as_nanos() as u64);
     versions.insert(ns.to_string(), version);
+}
+
+fn apply_exact_arrow_flatten(record: &mut Value, fields: &HashMap<String, Metadata>) {
+    match prepare_exact_arrow_source(record, fields, true) {
+        Ok(std::borrow::Cow::Owned(flat)) => *record = flat,
+        Ok(std::borrow::Cow::Borrowed(_)) | Err(_) => {}
+    }
 }
 
 fn merge_record_batches(
@@ -4192,23 +4199,16 @@ impl Ingest {
                                 if let Some(ns_metadata) =
                                     metadata_snapshot.metadata.get(skpr_namespace)
                                 {
-                                    if let std::borrow::Cow::Owned(flat) =
-                                        prepare_exact_arrow_source(
-                                            &record,
-                                            ns_metadata.fields.as_ref(),
-                                            true,
-                                        )
-                                    {
-                                        record = flat;
-                                    }
+                                    apply_exact_arrow_flatten(
+                                        &mut record,
+                                        ns_metadata.fields.as_ref(),
+                                    );
                                 }
                             }
 
                             let mut used_exact_arrow = false;
                             {
-                                if let Some(ns_metadata) =
-                                    metadata_snapshot.metadata.get(skpr_namespace)
-                                {
+                                if metadata_snapshot.metadata.contains_key(skpr_namespace) {
                                     let schema_hash = resolve_partition_schema(
                                         config,
                                         skpr_namespace,
@@ -4218,7 +4218,7 @@ impl Ingest {
                                         &mut exact_plan_cache,
                                         skpr_namespace,
                                         &schema_hash.hash,
-                                        ns_metadata.fields.as_ref(),
+                                        &metadata_snapshot,
                                         flatten,
                                         schema_hash.schema.clone(),
                                     ) {
@@ -4250,7 +4250,7 @@ impl Ingest {
                                             partition_key,
                                             plan,
                                             &record,
-                                            ns_metadata.fields.as_ref(),
+                                            UnknownJsonKeys::Miss,
                                             1024,
                                         );
                                         ingest_profile::add_exact_append_ns(
@@ -4334,10 +4334,18 @@ impl Ingest {
                                 &mut metadata_snapshot,
                                 &mut metadata_versions,
                             );
+                            if flatten {
+                                if let Some(ns_metadata) =
+                                    metadata_snapshot.metadata.get(skpr_namespace)
+                                {
+                                    apply_exact_arrow_flatten(
+                                        &mut record,
+                                        ns_metadata.fields.as_ref(),
+                                    );
+                                }
+                            }
                             let mut retried_exact = false;
-                            if let Some(ns_metadata) =
-                                metadata_snapshot.metadata.get(skpr_namespace)
-                            {
+                            if metadata_snapshot.metadata.contains_key(skpr_namespace) {
                                 let schema_hash = resolve_partition_schema(
                                     config,
                                     skpr_namespace,
@@ -4347,7 +4355,7 @@ impl Ingest {
                                     &mut exact_plan_cache,
                                     skpr_namespace,
                                     &schema_hash.hash,
-                                    ns_metadata.fields.as_ref(),
+                                    &metadata_snapshot,
                                     flatten,
                                     schema_hash.schema.clone(),
                                 ) {
@@ -4365,7 +4373,7 @@ impl Ingest {
                                         partition_key,
                                         plan,
                                         &record,
-                                        ns_metadata.fields.as_ref(),
+                                        UnknownJsonKeys::Ignore,
                                         1024,
                                     ) {
                                         Ok(()) => {

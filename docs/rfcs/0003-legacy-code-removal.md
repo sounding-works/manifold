@@ -228,7 +228,7 @@ Fail-closed messages are **short and operator-facing** (path + “not supported;
 
 **Keep**
 
-- Exact Arrow path
+- Exact Arrow path. Plan from `PipelineMetadata::output` (source metadata + committed alters). Arrow columns are `out_field_name`, sorted the same way as `convert_mfd_to_arrow`. JSON is read from `out_field_name` after flatten, else `source_field_name`. Unknown JSON keys miss on the first pass (evolution) and are ignored after the dest fold is current (DROP leftovers). Do not restore `enqueue_legacy_record`.
 - Slow-ingest worker + `EVOLUTION_LOCKS` (schema evolution, not a second encoder)
 - Deadletter records on evolution failure
 
