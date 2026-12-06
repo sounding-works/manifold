@@ -3,7 +3,7 @@ use crate::compute::{
     journal_key, load_journal, ComputeAlteration, ComputeApplyError, ComputeKind, ComputeLog, Fqn,
     Ident, PipelineName, Relation, StatelessSelect,
 };
-use crate::helpers::configuration::{ComputeItem, Config, Pipeline, Manifold, Transform};
+use crate::helpers::configuration::{ComputeItem, Config, Manifold, Pipeline, Transform};
 use crate::pipeline_type::PipelineType;
 use crate::sqlrt::parser::Statement;
 use mfd_wal_catalog::MemoryManifoldStore;

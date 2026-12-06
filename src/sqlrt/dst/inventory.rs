@@ -1,17 +1,17 @@
 use crate::buffer::compaction_progress::GroupedCompactionPhase;
-use crate::buffer::wal_catalog_import::gc_orphan_payloads;
+use crate::buffer::wal_gc::gc_orphan_payloads;
 use crate::buffer::wal_handle::memory_catalog_for_test;
-use crate::helpers::offset_store::{memory_offset_store, StoreOffsetStore};
 use crate::helpers::offsets::{
     OffsetKey, OffsetTypes, RuntimeOffsetOperation, RuntimeOffsetRpcRequest,
 };
+use crate::helpers::resume_overlay::{memory_resume_overlay, StoreResumeOverlay};
 use crate::ingest::exact_arrow::is_exact_arrow_eligible;
 use crate::runtime_plugins::protocol::{
     HostFrame, PluginFrame, RuntimeExecutionContext, RuntimeExecutionMode,
     RuntimeSchemaRefreshRequest, RuntimeSourceConfig, SchemaDelta, SourceStartRequest,
 };
 use crate::runtime_plugins::wire::decode_payload;
-use mfd_lease::{PipelineKey, PipelinePaths};
+use mfd_identity::{PipelineKey, PipelinePaths};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -22,8 +22,8 @@ fn a_orphan_gc() {
     let paths = PipelinePaths::disk(dir.path());
     let fence = mfd_wal_catalog::CatalogFence::local();
     let catalog = memory_catalog_for_test(fence);
-    let offsets: Arc<dyn crate::helpers::offset_store::OffsetStore> =
-        crate::helpers::offset_store::memory_offset_store();
+    let offsets: Arc<dyn crate::helpers::resume_overlay::ResumeOverlay> =
+        crate::helpers::resume_overlay::memory_resume_overlay();
     let handle =
         crate::buffer::wal_handle::PipelineWalHandle::new(key, paths, catalog, offsets, fence);
     std::fs::create_dir_all(handle.paths().segs.as_path()).unwrap();
@@ -40,8 +40,8 @@ fn a_quarantine_dir_without_handle() {
     let paths = PipelinePaths::disk(dir.path());
     let fence = mfd_wal_catalog::CatalogFence::local();
     let catalog = memory_catalog_for_test(fence);
-    let offsets: Arc<dyn crate::helpers::offset_store::OffsetStore> =
-        crate::helpers::offset_store::memory_offset_store();
+    let offsets: Arc<dyn crate::helpers::resume_overlay::ResumeOverlay> =
+        crate::helpers::resume_overlay::memory_resume_overlay();
     let handle =
         crate::buffer::wal_handle::PipelineWalHandle::new(key, paths, catalog, offsets, fence);
     let qdir = handle.paths().root.join("segment_buffer/quarantine");
@@ -205,7 +205,9 @@ fn e_exact_arrow_cdc_batches_use_exact_path() {
         .split("#[cfg(test)]\nmod cdc_sidecar_tests")
         .next()
         .expect("production ingest_work");
-    let start = prod.find("if use_exact_arrow {").expect("exact Arrow gate");
+    let start = prod
+        .find("let mut used_exact_arrow = false;")
+        .expect("exact Arrow gate");
     let arm = prod[start..]
         .split("if used_exact_arrow {")
         .next()
@@ -235,8 +237,8 @@ fn wal_handle(
     let paths = PipelinePaths::disk(dir);
     let fence = mfd_wal_catalog::CatalogFence::local();
     let catalog = memory_catalog_for_test(fence);
-    let offsets: Arc<dyn crate::helpers::offset_store::OffsetStore> =
-        crate::helpers::offset_store::memory_offset_store();
+    let offsets: Arc<dyn crate::helpers::resume_overlay::ResumeOverlay> =
+        crate::helpers::resume_overlay::memory_resume_overlay();
     let handle =
         crate::buffer::wal_handle::PipelineWalHandle::new(key, paths, catalog, offsets, fence);
     (handle, fence)
@@ -251,7 +253,7 @@ fn a_payload_unreadable() {
     let path = handle.paths().segs.join("gone.seg");
     std::fs::write(&path, b"not-segf").unwrap();
     let row = mfd_wal_catalog::SegmentRow {
-        segment_id: mfd_lease::SegmentId::new("gone").unwrap(),
+        segment_id: mfd_identity::SegmentId::new("gone").unwrap(),
         seq: mfd_wal_catalog::CatalogSeq::new(1),
         location: mfd_wal_catalog::PayloadLocation::Disk {
             path: path.to_string_lossy().into_owned(),
@@ -280,7 +282,7 @@ fn c_complete_slices_and_reclaim() {
     crate::processor::reset_reclaim_hold();
     let dir = tempfile::tempdir().unwrap();
     let (handle, fence) = wal_handle(dir.path(), "complete-reclaim");
-    let id = mfd_lease::SegmentId::new("done-seg").unwrap();
+    let id = mfd_identity::SegmentId::new("done-seg").unwrap();
     let row = mfd_wal_catalog::SegmentRow {
         segment_id: id.clone(),
         seq: mfd_wal_catalog::CatalogSeq::new(1),

@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 use std::any::Any;
 
 use std::collections::{BTreeMap, HashMap};
@@ -83,7 +82,6 @@ impl SchemaUpdate {
     }
 }
 
-#[allow(dead_code)]
 pub fn discover_ingest(
     config: &Config,
     field: &str,
@@ -1759,7 +1757,11 @@ impl AnalyseSchema {
             data_type = self.check_string_or_int(value);
         }
 
-        if matches!(data_type, ManifoldDataType::Integer | ManifoldDataType::Long) && allow_date {
+        if matches!(
+            data_type,
+            ManifoldDataType::Integer | ManifoldDataType::Long
+        ) && allow_date
+        {
             let mut valid_timestamp = false;
 
             if data_type == ManifoldDataType::Integer {
@@ -1803,7 +1805,6 @@ impl AnalyseSchema {
 
                 if let Some(format) = AnalyseSchema::is_valid_date(value_str) {
                     data_type = ManifoldDataType::Date;
-                    // self.set_date_field_candidate(field, metadata, &format);
                     self.increment_date_field_candidate_count(field, metadata, &format.to_string());
                     // If the string clearly includes a timezone indicator, mark metadata timezone as present
                     if value_str.contains('Z')
@@ -1894,83 +1895,6 @@ impl AnalyseSchema {
                 .as_mut()
                 .unwrap()
                 .check_count += 1;
-        }
-    }
-
-    #[allow(dead_code)]
-    pub fn set_date_field_candidate(
-        &self,
-        field: &String,
-        metadata: &mut HashMap<String, Metadata>,
-        format: &String,
-    ) {
-        if metadata
-            .get_mut(field)
-            .unwrap()
-            .date_candidate
-            .as_mut()
-            .is_some()
-            && metadata
-                .get_mut(field)
-                .unwrap()
-                .date_candidate
-                .as_mut()
-                .unwrap()
-                .valid_count
-                == 0
-        {
-            metadata
-                .get_mut(field)
-                .unwrap()
-                .date_candidate
-                .as_mut()
-                .unwrap()
-                .valid_count = 1;
-        } else {
-            metadata
-                .get_mut(field)
-                .unwrap()
-                .date_candidate
-                .as_mut()
-                .unwrap()
-                .valid_count += 1;
-        }
-
-        if metadata
-            .get_mut(field)
-            .unwrap()
-            .date_candidate
-            .as_mut()
-            .unwrap()
-            .valid_count
-            >= DATE_FIELD_VALIDATION_MIN_SAMPLE
-        {
-            metadata
-                .get_mut(field)
-                .unwrap()
-                .date_candidate
-                .as_mut()
-                .unwrap()
-                .field = field.clone();
-
-            if !format.is_empty() {
-                metadata
-                    .get_mut(field)
-                    .unwrap()
-                    .date_candidate
-                    .as_mut()
-                    .unwrap()
-                    .format = format.clone();
-            }
-        }
-    }
-
-    #[allow(dead_code)]
-    pub fn is_float(&self, test: &mut String) -> bool {
-        let type_string = test.parse::<f64>();
-        match type_string {
-            Ok(_) => true,
-            Err(_) => false,
         }
     }
 
@@ -2275,7 +2199,12 @@ impl AnalyseSchema {
         if *data_type == ManifoldDataType::Integer {
             let valid_timestamp = self.is_valid_timestamp(value);
             if valid_timestamp {
-                self.set_discovered_occurrence(metadata, field, &ManifoldDataType::Timestamp, value);
+                self.set_discovered_occurrence(
+                    metadata,
+                    field,
+                    &ManifoldDataType::Timestamp,
+                    value,
+                );
             }
         } else if *data_type == ManifoldDataType::Long {
             let valid_timestamp = self.is_valid_timestamp_milli(value);
@@ -2444,47 +2373,6 @@ impl AnalyseSchema {
 
         // println!("Metadata {:?}", metadata);
     }
-
-    #[allow(dead_code)]
-    pub fn merge_metadata(
-        foo: &mut HashMap<String, Metadata>,
-        bar: &mut HashMap<String, Metadata>,
-    ) {
-        for (key, value) in bar.drain() {
-            foo.entry(key.clone())
-                .and_modify(|metadata| {
-                    let value = value.clone();
-
-                    metadata.count += value.count;
-                    for (t, count) in value.types {
-                        *metadata.types.entry(t).or_insert(0) += count;
-                    }
-                    if metadata.parent_type.is_none() {
-                        metadata.parent_type = value.parent_type.clone();
-                    }
-                    for (field, field_metadata) in *value.fields {
-                        *metadata.fields.entry(field).or_insert(field_metadata) =
-                            field_metadata.clone();
-                    }
-                    metadata.date_candidate =
-                        value.date_candidate.or(metadata.date_candidate.take());
-                    for (evolution_key, evolution_value) in *value.evolution {
-                        *metadata
-                            .evolution
-                            .entry(evolution_key)
-                            .or_insert(evolution_value) = evolution_value.clone();
-                    }
-                    metadata.enabled = metadata.enabled || value.enabled;
-                    if value.determined_type != ManifoldDataType::Unknown {
-                        metadata.determined_type = value.determined_type.clone();
-                    }
-                    if value.determined_type_values.is_some() {
-                        metadata.determined_type_values = value.determined_type_values.clone();
-                    }
-                })
-                .or_insert(value);
-        }
-    }
 }
 
 #[cfg(test)]
@@ -2555,10 +2443,16 @@ mod check_string_or_int_tests {
     fn test_64_bit_signed_int() {
         let dummy = AnalyseSchema { i: 0 };
         let mut value = "9223372036854775807".to_string(); // max i64
-        assert_eq!(dummy.check_string_or_int(&mut value), ManifoldDataType::Long);
+        assert_eq!(
+            dummy.check_string_or_int(&mut value),
+            ManifoldDataType::Long
+        );
 
         let mut value = "-9223372036854775808".to_string(); // min i64
-        assert_eq!(dummy.check_string_or_int(&mut value), ManifoldDataType::Long);
+        assert_eq!(
+            dummy.check_string_or_int(&mut value),
+            ManifoldDataType::Long
+        );
     }
 
     #[test]
@@ -2696,7 +2590,10 @@ mod get_type_bool_tests {
 
     #[test]
     fn test_get_type_json_string_digits_is_integer() {
-        assert_eq!(get_type(&mut "\"99\"".to_string()), ManifoldDataType::Integer);
+        assert_eq!(
+            get_type(&mut "\"99\"".to_string()),
+            ManifoldDataType::Integer
+        );
         assert_eq!(get_type(&mut "99".to_string()), ManifoldDataType::Integer);
         assert_eq!(
             get_type(&mut "\"AB99\"".to_string()),
@@ -2949,7 +2846,7 @@ mod tests {
     #[allow(unused_imports)]
     use std::io::{Seek, Write};
 
-    use crate::discover::{AnalyseSchema, Metadata, ManifoldDataType};
+    use crate::discover::{AnalyseSchema, ManifoldDataType, Metadata};
     use crate::helpers::configuration::Config;
     #[allow(unused_imports)]
     use parquet::data_type::AsBytes;

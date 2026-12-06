@@ -1,7 +1,7 @@
 use std::net::SocketAddr;
 
 use datafusion::arrow::array::RecordBatch;
-use mfd_lease::DurableError;
+use mfd_identity::DurableError;
 use mfd_query_plan::fetch_statement_batches;
 
 pub async fn fetch_flight_sql(
@@ -9,7 +9,7 @@ pub async fn fetch_flight_sql(
     sql: &str,
 ) -> Result<Vec<RecordBatch>, DurableError> {
     match tokio::time::timeout(
-        mfd_lease::RPC_IDLE_TIMEOUT,
+        mfd_identity::RPC_IDLE_TIMEOUT,
         fetch_statement_batches(&endpoint.to_string(), sql),
     )
     .await

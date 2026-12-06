@@ -15,7 +15,7 @@ use mfd_object_writer::{
 use mfd_runtime_sdk::plugins::DataSink;
 use mfd_runtime_sdk::plugins::{SinkPreflightOutcome, SinkWriteContext, SinkWriteOutcome};
 use mfd_runtime_sdk::serdes::output_format::{ObjectBody, OutputFormat};
-use mfd_runtime_sdk::sink_compat::BufferChunker;
+use mfd_runtime_sdk::BufferChunker;
 use mfd_runtime_sdk::sink_idempotency::{
     legacy_chunk_idempotency_key, persisted_object_write_matches, sidecar_manifest_object_key,
     GroupedWriteReceipt, ObjectWriteManifest,

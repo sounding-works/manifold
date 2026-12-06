@@ -1,5 +1,5 @@
 use crate::buffer::wal_handle::memory_catalog_for_test;
-use mfd_lease::{LeaseEpoch, NodeId, PipelineKey, PipelinePaths};
+use mfd_identity::{CatalogEpoch, NodeId, PipelineKey, PipelinePaths};
 use mfd_wal_catalog::{
     CatalogError, CatalogFence, MemoryWalCatalog, WalCatalogRead, WalCatalogStore,
 };
@@ -7,7 +7,7 @@ use mfd_wal_catalog::{
 fn fence() -> CatalogFence {
     CatalogFence {
         owner: NodeId::generate(),
-        epoch: LeaseEpoch::new(1),
+        epoch: CatalogEpoch::new(1),
     }
 }
 
@@ -19,7 +19,7 @@ fn c_putcond_not_exists_same_sha() {
     let store = MemoryWalCatalog::new();
     let f = fence();
     store.set_writer_fence(f.owner, f.epoch);
-    let key = CatalogKey::Segment(mfd_lease::SegmentId::new("seg-sha-once").unwrap());
+    let key = CatalogKey::Segment(mfd_identity::SegmentId::new("seg-sha-once").unwrap());
     let row = occ_segment("seg-sha-once", 0);
     let mut create = CatalogTxn::new();
     create
@@ -86,7 +86,7 @@ fn c_occ_concurrent_reclaim() {
     let store = MemoryWalCatalog::new();
     let f = fence();
     store.set_writer_fence(f.owner, f.epoch);
-    let key = CatalogKey::Segment(mfd_lease::SegmentId::new("seg-occ").unwrap());
+    let key = CatalogKey::Segment(mfd_identity::SegmentId::new("seg-occ").unwrap());
     let mut create = CatalogTxn::new();
     create
         .put(
@@ -155,73 +155,30 @@ fn c_pagination_and_delete_prefix() {
 }
 
 #[test]
-fn c_legacy_slice_put_rejected() {
-    use mfd_lease::SegmentId;
-    use mfd_wal_catalog::{CatalogError, CatalogKey, CatalogTxn, LegacySliceRow, PutCond};
-    let store = MemoryWalCatalog::new();
-    let f = fence();
-    store.set_writer_fence(f.owner, f.epoch);
-    let key = CatalogKey::LegacySlice {
-        segment_id: SegmentId::new("legacy-seg").unwrap(),
-        ordinal: 0,
-    };
-    let mut txn = CatalogTxn::new();
-    txn.put(
-        key,
-        mfd_wal_catalog::CatalogRow::LegacySlice(LegacySliceRow {
-            segment_id: SegmentId::new("legacy-seg").unwrap(),
-            ordinal: 0,
-            namespace: "ns".into(),
-            partition: "p".into(),
-            start: 0,
-            len: 1,
-            codec: 0,
-            part_meta_start: 0,
-            part_meta_len: 0,
-            version: 0,
-        }),
-        PutCond::NotExists,
-    )
-    .unwrap();
-    assert_eq!(
-        store.commit(&txn, f).unwrap_err(),
-        CatalogError::LegacyRowWrite
-    );
+fn c_leftover_slice_key_fail_closed() {
+    let err = mfd_wal_catalog::CatalogKey::decode("wal#slice#legacy-seg#0").unwrap_err();
+    assert!(err.to_string().contains("is not supported"), "{err}");
 }
 
 #[test]
-fn c_import_leftover_once() {
-    use crate::helpers::offset_store::{memory_offset_store, StoreOffsetStore};
-    use mfd_wal_catalog::{CatalogKey, FormatPhase};
+fn c_leftover_mutation_log_fail_closed() {
     use std::sync::Arc;
     let dir = tempfile::tempdir().unwrap();
     let key = PipelineKey::new("t", "w", "p").unwrap();
     let paths = PipelinePaths::disk(dir.path());
     let fence = mfd_wal_catalog::CatalogFence::local();
     let catalog = memory_catalog_for_test(fence);
-    let offsets: Arc<dyn crate::helpers::offset_store::OffsetStore> =
-        crate::helpers::offset_store::memory_offset_store();
+    let offsets: Arc<dyn crate::helpers::resume_overlay::ResumeOverlay> =
+        crate::helpers::resume_overlay::memory_resume_overlay();
     let handle =
         crate::buffer::wal_handle::PipelineWalHandle::new(key, paths, catalog, offsets, fence);
     std::fs::create_dir_all(&handle.paths().durable).unwrap();
     std::fs::write(handle.paths().durable.join("mutation.log"), b"legacy").unwrap();
-    crate::buffer::wal_catalog_import::import_if_needed(
-        &handle,
-        &crate::helpers::configuration::Config::new(),
-    )
-    .unwrap();
-    crate::buffer::wal_catalog_import::import_if_needed(
-        &handle,
-        &crate::helpers::configuration::Config::new(),
-    )
-    .unwrap();
-    match handle.catalog().get(&CatalogKey::Format).unwrap() {
-        Some(mfd_wal_catalog::CatalogRow::Format(row)) => {
-            assert_eq!(row.phase, FormatPhase::Clean)
-        }
-        other => panic!("expected Clean format, got {other:?}"),
-    }
-    assert!(!handle.paths().durable.join("mutation.log").exists());
+    let config = crate::helpers::configuration::Config::new();
+    let err = crate::buffer::wal_startup::wal_startup(&handle, &config, false);
+    let err = futures::executor::block_on(err).unwrap_err().to_string();
+    assert!(err.contains("is not supported"), "{err}");
+    assert!(err.contains("delete or re-discover"), "{err}");
 }
 
 #[test]
@@ -231,19 +188,12 @@ fn c_unreadable_compaction_json_names_file() {
             b"not-json",
         )
         .unwrap_err();
-    let named =
-        crate::buffer::wal_catalog_import::unreadable_compaction_json_error("broken.json", err);
-    assert!(
-        named
-            .to_string()
-            .contains("unreadable compaction json broken.json"),
-        "{named}"
-    );
+    assert!(err.to_string().contains("expected"), "{err}");
 }
 
 fn occ_segment(id: &str, version: u64) -> mfd_wal_catalog::SegmentRow {
     mfd_wal_catalog::SegmentRow {
-        segment_id: mfd_lease::SegmentId::new(id).unwrap(),
+        segment_id: mfd_identity::SegmentId::new(id).unwrap(),
         seq: mfd_wal_catalog::CatalogSeq::new(1),
         location: mfd_wal_catalog::PayloadLocation::Disk {
             path: format!("/tmp/{id}.seg"),
@@ -254,7 +204,7 @@ fn occ_segment(id: &str, version: u64) -> mfd_wal_catalog::SegmentRow {
         done: mfd_wal_catalog::SliceBitmap::new(1),
         offsets: vec![],
         checkpoints: vec![],
-        epoch: mfd_lease::LeaseEpoch::new(1),
+        epoch: mfd_identity::CatalogEpoch::new(1),
         version,
     }
 }
@@ -267,7 +217,7 @@ fn c_putcond_version_mismatch() {
     let store = MemoryWalCatalog::new();
     let f = fence();
     store.set_writer_fence(f.owner, f.epoch);
-    let key = CatalogKey::Segment(mfd_lease::SegmentId::new("seg-ver").unwrap());
+    let key = CatalogKey::Segment(mfd_identity::SegmentId::new("seg-ver").unwrap());
     let mut create = CatalogTxn::new();
     create
         .put(
@@ -296,7 +246,7 @@ fn c_deletecond_version_mismatch() {
     let store = MemoryWalCatalog::new();
     let f = fence();
     store.set_writer_fence(f.owner, f.epoch);
-    let key = CatalogKey::Segment(mfd_lease::SegmentId::new("seg-del").unwrap());
+    let key = CatalogKey::Segment(mfd_identity::SegmentId::new("seg-del").unwrap());
     let mut create = CatalogTxn::new();
     create
         .put(
@@ -315,8 +265,7 @@ fn c_deletecond_version_mismatch() {
 }
 
 #[test]
-fn c_format_imported_resume() {
-    use crate::helpers::offset_store::{memory_offset_store, StoreOffsetStore};
+fn c_imported_format_phase_fail_closed() {
     use mfd_wal_catalog::{
         CatalogKey, CatalogRow, CatalogTxn, FormatPhase, FormatRow, PutCond, FORMAT_VERSION,
     };
@@ -326,8 +275,8 @@ fn c_format_imported_resume() {
     let paths = PipelinePaths::disk(dir.path());
     let fence = mfd_wal_catalog::CatalogFence::local();
     let catalog = memory_catalog_for_test(fence);
-    let offsets: Arc<dyn crate::helpers::offset_store::OffsetStore> =
-        crate::helpers::offset_store::memory_offset_store();
+    let offsets: Arc<dyn crate::helpers::resume_overlay::ResumeOverlay> =
+        crate::helpers::resume_overlay::memory_resume_overlay();
     let handle =
         crate::buffer::wal_handle::PipelineWalHandle::new(key, paths, catalog, offsets, fence);
     let mut txn = CatalogTxn::new();
@@ -342,15 +291,14 @@ fn c_format_imported_resume() {
     )
     .unwrap();
     handle.catalog().commit(&txn, fence).unwrap();
-    crate::buffer::wal_catalog_import::import_if_needed(
+    let err = futures::executor::block_on(crate::buffer::wal_startup::wal_startup(
         &handle,
         &crate::helpers::configuration::Config::new(),
-    )
-    .unwrap();
-    match handle.catalog().get(&CatalogKey::Format).unwrap() {
-        Some(CatalogRow::Format(row)) => assert_eq!(row.phase, FormatPhase::Clean),
-        other => panic!("Imported must resume to Clean, got {other:?}"),
-    }
+        false,
+    ))
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("is not supported"), "{err}");
 }
 
 #[test]
@@ -470,14 +418,14 @@ fn wal_handle(
     std::sync::Arc<crate::buffer::wal_handle::PipelineWalHandle>,
     CatalogFence,
 ) {
-    use crate::helpers::offset_store::{memory_offset_store, StoreOffsetStore};
+    use crate::helpers::resume_overlay::{memory_resume_overlay, StoreResumeOverlay};
     use std::sync::Arc;
     let key = PipelineKey::new("t", "w", pipeline).unwrap();
     let paths = PipelinePaths::disk(dir);
     let fence = mfd_wal_catalog::CatalogFence::local();
     let catalog = memory_catalog_for_test(fence);
-    let offsets: Arc<dyn crate::helpers::offset_store::OffsetStore> =
-        crate::helpers::offset_store::memory_offset_store();
+    let offsets: Arc<dyn crate::helpers::resume_overlay::ResumeOverlay> =
+        crate::helpers::resume_overlay::memory_resume_overlay();
     let handle =
         crate::buffer::wal_handle::PipelineWalHandle::new(key, paths, catalog, offsets, fence);
     (handle, fence)
@@ -586,7 +534,7 @@ fn c_persist_matching_sha_skip() {
     let store = MemoryWalCatalog::new();
     let f = fence();
     store.set_writer_fence(f.owner, f.epoch);
-    let key = CatalogKey::Segment(mfd_lease::SegmentId::new("seg-sha").unwrap());
+    let key = CatalogKey::Segment(mfd_identity::SegmentId::new("seg-sha").unwrap());
     let row = occ_segment("seg-sha", 0);
     let mut create = CatalogTxn::new();
     create

@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::converters::mfd_arrow::convert_mfd_type_to_arrow_data_type;
-use crate::discover::{Metadata, ManifoldDataType};
+use crate::discover::{ManifoldDataType, Metadata};
 pub use crate::migration::journal::{MigrationDirection, MigrationId};
 use crate::plugins::alter_ddl::WarehouseDialect;
 use crate::plugins::AlterSupport;
@@ -208,10 +208,21 @@ impl std::fmt::Display for OutputName {
 /// SQL as written. Only [`canonicalize`] reads it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SchemaAlterOp {
-    Rename { from: String, to: String },
-    Merge { src: String, dst: String },
-    Drop { column: String },
-    Promote { column: String, to: ManifoldDataType },
+    Rename {
+        from: String,
+        to: String,
+    },
+    Merge {
+        src: String,
+        dst: String,
+    },
+    Drop {
+        column: String,
+    },
+    Promote {
+        column: String,
+        to: ManifoldDataType,
+    },
 }
 
 /// One output column resolved at canonicalize: name, mfd field id, and
@@ -2014,12 +2025,20 @@ mod tests {
             record(
                 "system",
                 1,
-                vec![field("datetime_posix_utc_seconds", ManifoldDataType::Long, 2)],
+                vec![field(
+                    "datetime_posix_utc_seconds",
+                    ManifoldDataType::Long,
+                    2,
+                )],
             ),
             record(
                 "gps",
                 3,
-                vec![field("datetime_posix_utc_seconds", ManifoldDataType::Long, 4)],
+                vec![field(
+                    "datetime_posix_utc_seconds",
+                    ManifoldDataType::Long,
+                    4,
+                )],
             ),
             record(
                 "backend_metadata",

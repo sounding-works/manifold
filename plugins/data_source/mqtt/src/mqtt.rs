@@ -13,7 +13,7 @@ use crate::RUNNING;
 use mfd_runtime_sdk::plugins::{DataSource, SourceExecutionContract, SourceOnceContract};
 use mfd_runtime_sdk::progress::OffsetKey;
 use mfd_runtime_sdk::serdes::stream_mode::StreamConsumerMode;
-use mfd_runtime_sdk::source_compat::{
+use mfd_runtime_sdk::{
     submit_payload_batches_durable, IngestBatch, SourceSyncContext,
 };
 

@@ -62,6 +62,19 @@ pub fn family_rest<'a>(family: StoreFamily, key: &'a [u8]) -> Option<&'a [u8]> {
     key.strip_prefix(family.prefix())
 }
 
+/// Leftover `wal#slice#` catalog keys are not a live type. Fail closed.
+pub fn reject_leftover_slice_keys(store: &dyn ManifoldStoreRead) -> Result<(), CatalogError> {
+    let prefix = StoreFamily::Catalog.key(b"wal#slice#");
+    let hits = store.query_prefix(&prefix, None, 1)?;
+    if let Some((key, _)) = hits.first() {
+        let path = String::from_utf8_lossy(key);
+        return Err(CatalogError::Io(format!(
+            "{path} is not supported; delete or re-discover"
+        )));
+    }
+    Ok(())
+}
+
 impl<T: ManifoldStoreRead + ?Sized> ManifoldStoreRead for Arc<T> {
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, CatalogError> {
         (**self).get(key)

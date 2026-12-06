@@ -16,7 +16,7 @@ use crate::RUNNING;
 use mfd_runtime_sdk::plugins::{DataSource, SourceExecutionContract, SourceOnceContract};
 use mfd_runtime_sdk::progress::OffsetKey;
 use mfd_runtime_sdk::serdes::stream_mode::StreamConsumerMode;
-use mfd_runtime_sdk::source_compat::{
+use mfd_runtime_sdk::{
     load_checkpoint_payload, store_checkpoint_payload, submit_payload_batches_durable, IngestBatch,
     SourceSyncContext,
 };
@@ -387,7 +387,7 @@ mod tests {
     use mfd_runtime_sdk::plugins::cdc::CheckpointEnvelope;
     use mfd_runtime_sdk::plugins::{OffsetValidationEntry, SourcePayloadTask};
     use mfd_runtime_sdk::protocol::RuntimeOffsetMaterializationHint;
-    use mfd_runtime_sdk::source_compat::ThroughputMetrics;
+    use mfd_runtime_sdk::ThroughputMetrics;
     use std::sync::Mutex;
 
     struct MemoryCheckpointCtx {

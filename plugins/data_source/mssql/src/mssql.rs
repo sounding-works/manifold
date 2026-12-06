@@ -19,7 +19,7 @@ use mfd_runtime_sdk::helpers::snapshot_chunk::{
 use mfd_runtime_sdk::helpers::sql_ident::quote_mssql_ident;
 use mfd_runtime_sdk::plugins::DataSource;
 use mfd_runtime_sdk::snapshot::submit_snapshot_chunk;
-use mfd_runtime_sdk::source_compat::SourceSyncContext;
+use mfd_runtime_sdk::SourceSyncContext;
 
 #[derive(Debug, Deserialize, ManifoldConfig, Clone)]
 pub struct DataSourceMssqlPluginConfig {

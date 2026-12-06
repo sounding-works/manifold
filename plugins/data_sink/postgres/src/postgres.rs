@@ -17,7 +17,7 @@ use mfd_runtime_sdk::plugins::alter_ddl::{
     WarehouseDialect,
 };
 use mfd_runtime_sdk::plugins::cdc::SyncContext;
-use mfd_runtime_sdk::sink_compat::BufferChunker;
+use mfd_runtime_sdk::BufferChunker;
 
 static ENSURED_SCHEMAS: Lazy<DashSet<String>> = Lazy::new(DashSet::new);
 static CDC_DDL_ENSURED: Lazy<DashSet<String>> = Lazy::new(DashSet::new);

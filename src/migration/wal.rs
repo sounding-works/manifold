@@ -206,10 +206,10 @@ mod tests {
     async fn disk_handle(dir: &Path) -> Arc<PipelineWalHandle> {
         let fence = mfd_wal_catalog::CatalogFence::local();
         let handle = PipelineWalHandle::new(
-            mfd_lease::PipelineKey::new("t", "w", "p").unwrap(),
-            mfd_lease::PipelinePaths::disk(dir),
+            mfd_identity::PipelineKey::new("t", "w", "p").unwrap(),
+            mfd_identity::PipelinePaths::disk(dir),
             crate::buffer::wal_handle::memory_catalog_for_test(fence),
-            crate::helpers::offset_store::memory_offset_store(),
+            crate::helpers::resume_overlay::memory_resume_overlay(),
             fence,
         );
         let batch = RecordBatch::try_new(

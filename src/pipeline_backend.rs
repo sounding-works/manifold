@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use mfd_lease::PipelineKey;
+use mfd_identity::PipelineKey;
 
 use crate::helpers::configuration::Config;
 use crate::helpers::offsets::Offsets;

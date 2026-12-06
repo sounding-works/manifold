@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use mfd_lease::{LeaseEpoch, NodeId};
+use mfd_identity::{CatalogEpoch, NodeId};
 
 use crate::error::CatalogError;
 use crate::kv::{KvOp, ManifoldStore, ManifoldStoreRead, StoreFamily};
@@ -30,7 +30,7 @@ where
         fence,
         CatalogFence {
             owner: NodeId::generate(),
-            epoch: LeaseEpoch::new(99),
+            epoch: CatalogEpoch::new(99),
         },
     );
 }

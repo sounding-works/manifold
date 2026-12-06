@@ -8,7 +8,7 @@ use std::collections::{BTreeSet, HashSet};
 use std::fmt;
 
 use serde_derive::{Deserialize, Serialize};
-use mfd_lease::SegmentId;
+use mfd_identity::SegmentId;
 
 pub const SNAPSHOT_WAL_SLICES: &str = "mfd.wal-slices";
 pub const ANCESTRY_WALK_CEILING: usize = 10_000;

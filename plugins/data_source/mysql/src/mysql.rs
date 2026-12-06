@@ -29,7 +29,7 @@ use mfd_runtime_sdk::plugins::{
 };
 use mfd_runtime_sdk::progress::OffsetKey;
 use mfd_runtime_sdk::snapshot::{encode_arrow_ipc, replicate_snapshot_meta, submit_snapshot_chunk};
-use mfd_runtime_sdk::source_compat::{
+use mfd_runtime_sdk::{
     load_checkpoint_payload, store_checkpoint_payload, submit_payload_batches_durable,
     take_row_count_batch, IngestBatch, SourceSyncContext,
 };

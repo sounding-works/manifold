@@ -10,7 +10,7 @@ use mfd_runtime_sdk::plugins::source_contract::{
 use mfd_runtime_sdk::plugins::{
     DataSource, SourceExecutionContract, SourceOnceContract, SourceSyncContext,
 };
-use mfd_runtime_sdk::source_compat::{submit_payload_batches, IngestBatch};
+use mfd_runtime_sdk::{submit_payload_batches, IngestBatch};
 use tokio::time::sleep;
 use tracing::info;
 

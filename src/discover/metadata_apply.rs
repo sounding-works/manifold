@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::discover::{Metadata, PipelineMetadata, ManifoldDataType};
+use crate::discover::{ManifoldDataType, Metadata, PipelineMetadata};
 use crate::helpers::configuration::Config;
 use crate::METADATA;
 

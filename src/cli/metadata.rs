@@ -317,7 +317,7 @@ pub fn pipeline_for_action(action: &MetadataAction) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::discover::{Metadata, PipelineMetadata, ManifoldDataType};
+    use crate::discover::{ManifoldDataType, Metadata, PipelineMetadata};
     use crate::helpers::configuration::Config;
 
     #[test]

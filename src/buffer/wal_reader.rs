@@ -9,7 +9,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock, RwLock};
 
-use mfd_lease::{DurableError, PipelineKey, SegmentId};
+use mfd_identity::{DurableError, PipelineKey, SegmentId};
 
 /// Pinned WAL slice was reclaimed after plan. Retry the query.
 #[derive(Debug)]
@@ -271,7 +271,7 @@ pub(crate) fn reader_with_live_slice(
     namespace: &str,
     segment: &str,
 ) -> WalCatalogReader {
-    use mfd_lease::{LeaseEpoch, NodeId};
+    use mfd_identity::{CatalogEpoch, NodeId};
     use mfd_wal_catalog::{
         CatalogFence, CatalogKey, CatalogRow, CatalogTxn, MemoryWalCatalog, PutCond,
         SegmentIndexRow, SegmentRow, SliceBitmap, SliceDirEntry, WalCatalogStore,
@@ -280,7 +280,7 @@ pub(crate) fn reader_with_live_slice(
     let store = MemoryWalCatalog::new();
     let fence = CatalogFence {
         owner: NodeId::generate(),
-        epoch: LeaseEpoch::new(1),
+        epoch: CatalogEpoch::new(1),
     };
     store.set_writer_fence(fence.owner, fence.epoch);
     let segment_id = SegmentId::new(segment).unwrap();
@@ -299,7 +299,7 @@ pub(crate) fn reader_with_live_slice(
             done: SliceBitmap::new(1),
             offsets: Vec::new(),
             checkpoints: Vec::new(),
-            epoch: LeaseEpoch::new(1),
+            epoch: CatalogEpoch::new(1),
             version: 0,
         }),
         PutCond::NotExists,
@@ -336,7 +336,7 @@ pub(crate) fn reader_with_live_slice(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mfd_lease::{LeaseEpoch, NodeId};
+    use mfd_identity::{CatalogEpoch, NodeId};
     use mfd_wal_catalog::{
         CatalogFence, CatalogKey, CatalogRow, CatalogTxn, MemoryWalCatalog, PutCond,
         SegmentIndexRow, SegmentRow, SliceBitmap, WalCatalogStore,
@@ -345,7 +345,7 @@ mod tests {
     fn fence() -> CatalogFence {
         CatalogFence {
             owner: NodeId::generate(),
-            epoch: LeaseEpoch::new(1),
+            epoch: CatalogEpoch::new(1),
         }
     }
 
@@ -390,7 +390,7 @@ mod tests {
                 done: SliceBitmap::new(entries.len() as u32),
                 offsets: Vec::new(),
                 checkpoints: Vec::new(),
-                epoch: LeaseEpoch::new(1),
+                epoch: CatalogEpoch::new(1),
                 version: 0,
             }),
             PutCond::NotExists,
@@ -430,6 +430,10 @@ mod tests {
         ) -> Result<Vec<(CatalogKey, CatalogRow)>, CatalogError> {
             let _ = (prefix, after, limit);
             Err(CatalogError::Io("injected query failure".into()))
+        }
+
+        fn catalog_sk_prefix_occupied(&self, _sk_prefix: &str) -> Result<bool, CatalogError> {
+            Ok(false)
         }
     }
 
@@ -514,7 +518,7 @@ mod tests {
                 done: SliceBitmap::new(0),
                 offsets: Vec::new(),
                 checkpoints: Vec::new(),
-                epoch: LeaseEpoch::new(1),
+                epoch: CatalogEpoch::new(1),
                 version: 0,
             }),
             PutCond::NotExists,

@@ -23,7 +23,7 @@ use mfd_runtime_sdk::plugins::{
     DataSource, SourceCdcMode, SourceExecutionContract, SourceOnceContract,
 };
 use mfd_runtime_sdk::progress::OffsetKey;
-use mfd_runtime_sdk::source_compat::{
+use mfd_runtime_sdk::{
     load_checkpoint_payload, partition_already_closed, store_checkpoint_payload,
     submit_payload_batch_groups_durable, submit_payload_batches_durable, take_row_count_batch,
     IngestBatch, SourceSyncContext,

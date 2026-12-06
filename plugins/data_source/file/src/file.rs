@@ -19,7 +19,7 @@ use mfd_runtime_sdk::helpers::configuration::runtime_child_config;
 use mfd_runtime_sdk::plugins::DataSource;
 use mfd_runtime_sdk::progress::OffsetKey;
 use mfd_runtime_sdk::snapshot::ParquetSnapshotEmitter;
-use mfd_runtime_sdk::source_compat::{
+use mfd_runtime_sdk::{
     partition_already_closed, source_payload_task, IngestBatch, SourcePayloadTask,
     SourceSyncContext,
 };
@@ -428,7 +428,7 @@ mod tests {
     use parquet::arrow::arrow_writer::ArrowWriter;
     use mfd_runtime_sdk::helpers::configuration::Config;
     use mfd_runtime_sdk::progress::OffsetKey;
-    use mfd_runtime_sdk::source_compat::IngestBatch;
+    use mfd_runtime_sdk::IngestBatch;
     use std::fs;
     use std::fs::File;
     use std::sync::Arc;

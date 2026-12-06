@@ -23,7 +23,7 @@ use crate::buffer::BufferChunker;
 use crate::discover::{Metadata, OutputMetadata, PipelineMetadata};
 use crate::helpers::configuration::Config;
 use crate::helpers::logger::LogLevel;
-use crate::helpers::offsets::{Offsets, SLED_NAME};
+use crate::helpers::offsets::Offsets;
 use crate::helpers::sync_reporter::{affected_assets_stub, RunTelemetry, SyncReporter};
 use crate::ingest::deadletter;
 use crate::ingest_work::Ingest;
@@ -274,7 +274,7 @@ async fn cleanup_discover_ingest_artifacts(
         crate::helpers::wal_storage::WalStorage::Disk => {}
     }
 
-    // Do not `remove_dir_all(DATA_DIR)` or the sled `db` directory: pipeline
+    // Do not `remove_dir_all(DATA_DIR)` or leftover `{DATA_DIR}/db`: pipeline
     // metadata lives under DATA_DIR. Prefix-delete WAL catalog rows only;
     // published offsets/checkpoints stay. Strip transient ingest/WAL/runtime-child paths.
     cleanup_discover_local_pipeline_artifacts(&config.get_data_dir());
@@ -317,11 +317,7 @@ fn cleanup_discover_local_pipeline_artifacts(data_dir: &str) {
     for rel in paths {
         best_effort_remove_dir(Path::new(data_dir).join(rel).as_path());
     }
-    best_effort_remove_file(
-        Path::new(data_dir)
-            .join(format!("{SLED_NAME}.tmp"))
-            .as_path(),
-    );
+    best_effort_remove_file(Path::new(data_dir).join("db.tmp").as_path());
     best_effort_remove_file(Path::new(data_dir).join("wal-debug-trace.log").as_path());
     best_effort_remove_file(Path::new(data_dir).join("LASTRAN").as_path());
 }
@@ -639,9 +635,7 @@ pub async fn run_discover(config: &Config, output_mode: &str) -> io::Result<()> 
         .map_err(io::Error::other)?;
     if config.pipeline_type().map_err(io::Error::other)? == crate::pipeline_type::PipelineType::Copy
     {
-        return Err(io::Error::other(
-            "mfd discover is not used with type: copy",
-        ));
+        return Err(io::Error::other("mfd discover is not used with type: copy"));
     }
     Ingest::reset_discovery_progress();
     let start_time = Instant::now();
@@ -1483,7 +1477,7 @@ pub async fn run_sync(config: &Config, output_mode: &str, source_once: bool) -> 
         );
         let profile = crate::metrics::ingest_profile::snapshot();
         info!(
-            "Ingest profile: decode_ms={:.2} exact_plan_ms={:.2} exact_append_ms={:.2} exact_finish_ms={:.2} partition_ms={:.2} metadata_load_ms={:.2} unwrap_ms={:.2} buffer_offset_ms={:.2} fast_ms={:.2} slow_ms={:.2} arrow_json_ms={:.2} wal_enqueue_ms={:.2} exact_rows={} exact_fallback_rows={} legacy_rows={}",
+            "Ingest profile: decode_ms={:.2} exact_plan_ms={:.2} exact_append_ms={:.2} exact_finish_ms={:.2} partition_ms={:.2} metadata_load_ms={:.2} unwrap_ms={:.2} buffer_offset_ms={:.2} fast_ms={:.2} slow_ms={:.2} arrow_json_ms={:.2} wal_enqueue_ms={:.2} exact_rows={} exact_fallback_rows={}",
             profile.decode_ns as f64 / 1_000_000.0,
             profile.exact_plan_ns as f64 / 1_000_000.0,
             profile.exact_append_ns as f64 / 1_000_000.0,
@@ -1498,11 +1492,8 @@ pub async fn run_sync(config: &Config, output_mode: &str, source_once: bool) -> 
             profile.wal_enqueue_ns as f64 / 1_000_000.0,
             profile.exact_arrow_rows,
             profile.exact_arrow_fallback_rows,
-            profile.legacy_normalized_rows
         );
-        let ingest_rows = profile.exact_arrow_rows
-            + profile.exact_arrow_fallback_rows
-            + profile.legacy_normalized_rows;
+        let ingest_rows = profile.exact_arrow_rows + profile.exact_arrow_fallback_rows;
         crate::helpers::perf::emit(
             "ingest_profile",
             json!({
@@ -1515,7 +1506,6 @@ pub async fn run_sync(config: &Config, output_mode: &str, source_once: bool) -> 
                 "bytes": source_bytes_total,
                 "exact_arrow_rows": profile.exact_arrow_rows,
                 "exact_fallback_rows": profile.exact_arrow_fallback_rows,
-                "legacy_rows": profile.legacy_normalized_rows,
                 "decode_ms": profile.decode_ns as f64 / 1_000_000.0,
                 "fast_ms": profile.fast_path_ns as f64 / 1_000_000.0,
                 "slow_ms": profile.slow_path_ns as f64 / 1_000_000.0,
@@ -1938,7 +1928,7 @@ mod compaction_integrity_tests {
 mod discover_cleanup_tests {
     use super::{cleanup_discover_ingest_artifacts, cleanup_discover_local_pipeline_artifacts};
     use crate::helpers::configuration::Config;
-    use crate::helpers::offsets::{Offsets, SLED_NAME};
+    use crate::helpers::offsets::Offsets;
     use serde_json::json;
     use serial_test::serial;
 
@@ -2013,9 +2003,9 @@ mod discover_cleanup_tests {
     }
 
     #[test]
-    fn discover_cleanup_keeps_sled_db_and_strips_payloads() {
+    fn discover_cleanup_keeps_data_dir_db_and_strips_payloads() {
         let dir = tempfile::tempdir().unwrap();
-        let db = dir.path().join(SLED_NAME);
+        let db = dir.path().join("db");
         std::fs::create_dir_all(&db).unwrap();
         std::fs::write(db.join("keep"), b"x").unwrap();
         std::fs::create_dir_all(dir.path().join("segment_buffer")).unwrap();
@@ -2056,7 +2046,7 @@ mod discover_cleanup_tests {
         std::fs::create_dir_all(payload.parent().unwrap()).unwrap();
         std::fs::write(&payload, b"owned").unwrap();
         let offsets =
-            Offsets::from_store_for_test(crate::helpers::offset_store::memory_offset_store());
+            Offsets::from_store_for_test(crate::helpers::resume_overlay::memory_resume_overlay());
         let result = cleanup_discover_ingest_artifacts(&bound, &offsets).await;
         if let Some(value) = old_wal {
             Config::set_wal_storage(&value);
@@ -2084,14 +2074,20 @@ mod observability_tests {
     #[test]
     fn schema_diff_reports_added_and_changed_fields() {
         let mut before = Metadata::new().unwrap();
-        before.set_field("id", Metadata::new_with_type(ManifoldDataType::String, "id"));
+        before.set_field(
+            "id",
+            Metadata::new_with_type(ManifoldDataType::String, "id"),
+        );
         before.set_field(
             "amount",
             Metadata::new_with_type(ManifoldDataType::Long, "amount"),
         );
 
         let mut after = Metadata::new().unwrap();
-        after.set_field("id", Metadata::new_with_type(ManifoldDataType::String, "id"));
+        after.set_field(
+            "id",
+            Metadata::new_with_type(ManifoldDataType::String, "id"),
+        );
         after.set_field(
             "amount",
             Metadata::new_with_type(ManifoldDataType::Double, "amount"),
@@ -2250,7 +2246,7 @@ mod output_router_capability_tests {
 #[cfg(test)]
 mod runtime_schema_persist_tests {
     use super::{pipeline_metadata_with_runtime_schema, METADATA};
-    use crate::discover::{Metadata, OutputMetadata, PipelineMetadata, ManifoldDataType};
+    use crate::discover::{ManifoldDataType, Metadata, OutputMetadata, PipelineMetadata};
     use crate::helpers::configuration::Config;
     use crate::runtime_plugins::protocol::RuntimeSchemaState;
     use crate::runtime_plugins::schema_state::{

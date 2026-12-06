@@ -27,7 +27,7 @@ use mfd_runtime_sdk::plugins::alter_ddl::{
     PublishedBatchColumns, WarehouseDialect,
 };
 use mfd_runtime_sdk::plugins::DataSink;
-use mfd_runtime_sdk::sink_compat::BufferChunker;
+use mfd_runtime_sdk::BufferChunker;
 
 static ENSURED_SCHEMAS: Lazy<DashMap<String, Arc<tokio::sync::OnceCell<()>>>> =
     Lazy::new(DashMap::new);

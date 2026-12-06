@@ -6,7 +6,7 @@ use crate::helpers::wal_storage::{ConfigError, WalStorage};
 use crate::plugins::cdc::SinkCapability;
 use crate::sqlrt::iceberg_lake::{FsCatalogConfig, GlueCatalogConfig, IcebergLake};
 use mfd_iceberg_catalog::ManifoldLakeConfig;
-use mfd_lease::PipelineKey;
+use mfd_identity::PipelineKey;
 
 /// How `mfd query` reads one pipeline. Resolved once at `PipelineConfigView::for_name`.
 #[derive(Clone, Debug, Eq, PartialEq)]

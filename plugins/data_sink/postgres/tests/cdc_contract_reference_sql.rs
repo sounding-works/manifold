@@ -13,7 +13,7 @@ use mfd_plugin_data_sink_postgres::{
 };
 use mfd_runtime_sdk::plugins::cdc::*;
 use mfd_runtime_sdk::progress::OffsetKey;
-use mfd_runtime_sdk::sink_compat::segment_file::{PartitionKey, SegmentFile, WalPayload};
+use mfd_runtime_sdk::segment_file::{PartitionKey, SegmentFile, WalPayload};
 
 fn incoming(order: mfd_cdc::OrderToken) -> mfd_cdc::StoredWinner {
     mfd_cdc::StoredWinner::new(

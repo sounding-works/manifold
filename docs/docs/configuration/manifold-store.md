@@ -34,7 +34,7 @@ WAL payloads are **not** in the KV. Optional fjall store snapshots (`SKIPPR_S3_B
 
 ## Backend
 
-The default engine is **fjall** under `{DATA_DIR}/manifold-store`. `type: slatedb` is the object-store engine; it needs `mfd.store.uri`. Leftover YAML `mfd.store.type=sled` maps to fjall. An on-disk `{DATA_DIR}/db` directory from that leftover engine is copied into fjall on start, then archived. A slatedb `DATA_DIR` with leftover sled fail-closes — migrate on fjall first. `mfd.store.type=dynamodb` fails closed.
+The default engine is **fjall** under `{DATA_DIR}/manifold-store`. `type: slatedb` is the object-store engine; it needs `mfd.store.uri`. `mfd.store.type=sled` and `mfd.store.type=dynamodb` fail closed. An on-disk leftover `{DATA_DIR}/db` directory fail-closes (`not supported; delete or re-discover`).
 
 One live engine per `DATA_DIR`. If `{DATA_DIR}/manifold-store/fjall` exists and type is `slatedb` (or a SlateDB prefix is already live and type is `fjall`), startup fail-closes. There is no migrate between fjall and slatedb in this release.
 
@@ -51,7 +51,7 @@ mfd:
   # WAL stays on DATA_DIR; Manifold Store stays next to it
 ```
 
-Leftover YAML `mfd.store.type: sled` maps to fjall. It is not a live engine choice.
+`mfd.store.type: sled` and `store.name` are load errors. Leftover `{DATA_DIR}/db` is not supported; delete it or restore from a fjall snapshot.
 
 S3 WAL plus local store (WAL payloads on S3, KV still on `DATA_DIR`):
 

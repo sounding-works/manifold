@@ -20,7 +20,7 @@ pub mod dotenv;
 pub mod fsync;
 pub mod logger;
 pub mod logging;
-pub mod offset_store;
+pub mod resume_overlay;
 pub mod offsets;
 pub mod perf;
 pub mod plugin_config;

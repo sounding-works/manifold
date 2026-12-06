@@ -7,8 +7,8 @@ pub fn validate_put(op: &CatalogOp) -> Result<(), CatalogError> {
     let CatalogOp::Put { row, cond, .. } = op else {
         return Ok(());
     };
-    if matches!(row, CatalogRow::LegacySlice(_)) {
-        return Err(CatalogError::LegacyRowWrite);
+    if matches!(row, CatalogRow::Reserved2) {
+        return Err(CatalogError::UnsupportedRow);
     }
     let PutCond::Version(expected) = cond else {
         return Ok(());

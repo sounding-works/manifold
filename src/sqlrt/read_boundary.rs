@@ -6,7 +6,7 @@
 
 use std::collections::HashSet;
 
-use mfd_lease::{DurableError, PipelineKey};
+use mfd_identity::{DurableError, PipelineKey};
 
 use crate::buffer::wal_reader::{wal_reader_for, PinnedSlice};
 use crate::wal_slice_ref::WalSliceRef;
@@ -115,11 +115,11 @@ mod tests {
     use crate::buffer::wal_handle::{
         install_wal_handle, memory_catalog_for_test, remove_wal_handle, PipelineWalHandle,
     };
-    use crate::helpers::offset_store::{memory_offset_store, OffsetStore};
+    use crate::helpers::resume_overlay::{memory_resume_overlay, ResumeOverlay};
     use crate::wal_slice_ref::WalSliceRef;
     use arrow::array::{RecordBatch, StringArray};
     use arrow::datatypes::{DataType, Field, Schema};
-    use mfd_lease::PipelinePaths;
+    use mfd_identity::PipelinePaths;
     use std::collections::{HashMap, HashSet};
     use std::sync::Arc;
 
@@ -180,8 +180,8 @@ mod tests {
         let paths = PipelinePaths::disk(dir.path());
         let fence = mfd_wal_catalog::CatalogFence::local();
         let catalog = memory_catalog_for_test(fence);
-        let offsets: Arc<dyn OffsetStore> =
-            Arc::new(crate::helpers::offset_store::memory_offset_store());
+        let offsets: Arc<dyn ResumeOverlay> =
+            Arc::new(crate::helpers::resume_overlay::memory_resume_overlay());
         let handle = PipelineWalHandle::new(key.clone(), paths, catalog, offsets, fence);
         install_wal_handle(handle.clone());
         persist(&handle, "live-seg", "a").await;
@@ -212,8 +212,8 @@ mod tests {
         let paths = PipelinePaths::disk(dir.path());
         let fence = mfd_wal_catalog::CatalogFence::local();
         let catalog = memory_catalog_for_test(fence);
-        let offsets: Arc<dyn OffsetStore> =
-            Arc::new(crate::helpers::offset_store::memory_offset_store());
+        let offsets: Arc<dyn ResumeOverlay> =
+            Arc::new(crate::helpers::resume_overlay::memory_resume_overlay());
         let handle = PipelineWalHandle::new(key.clone(), paths, catalog, offsets, fence);
         install_wal_handle(handle.clone());
         persist(&handle, "live-seg", "a").await;
@@ -232,8 +232,8 @@ mod tests {
         let paths = PipelinePaths::disk(dir.path());
         let fence = mfd_wal_catalog::CatalogFence::local();
         let catalog = memory_catalog_for_test(fence);
-        let offsets: Arc<dyn OffsetStore> =
-            Arc::new(crate::helpers::offset_store::memory_offset_store());
+        let offsets: Arc<dyn ResumeOverlay> =
+            Arc::new(crate::helpers::resume_overlay::memory_resume_overlay());
         let handle = PipelineWalHandle::new(key.clone(), paths, catalog, offsets, fence);
         install_wal_handle(handle.clone());
         let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Utf8, true)]));
@@ -288,8 +288,8 @@ mod tests {
         let paths = PipelinePaths::disk(dir.path());
         let fence = mfd_wal_catalog::CatalogFence::local();
         let catalog = memory_catalog_for_test(fence);
-        let offsets: Arc<dyn OffsetStore> =
-            Arc::new(crate::helpers::offset_store::memory_offset_store());
+        let offsets: Arc<dyn ResumeOverlay> =
+            Arc::new(crate::helpers::resume_overlay::memory_resume_overlay());
         let handle = PipelineWalHandle::new(key.clone(), paths, catalog, offsets, fence);
         install_wal_handle(handle.clone());
         let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Utf8, true)]));

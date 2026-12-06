@@ -2455,51 +2455,36 @@ impl Config {
             }
         }
 
-        let (store, fence) = match crate::helpers::offsets::store_for_config(self) {
-            Ok(pair) => pair,
-            Err(e) => {
-                error!("Failed to open Manifold Store for schema: {e}");
-                std::process::exit(1);
-            }
-        };
-
         let local = crate::adapters::storage::LocalDiskStorageAdapter::new(&self.get_data_dir());
-        let local_bytes = match local.get_bytes_opt(&leftover_json).await {
-            Ok(v) => v,
+        let leftover_local = match local.head_etag(&leftover_json).await {
+            Ok(etag) => etag.is_some(),
             Err(e) => {
-                error!("Failed to fetch local metadata.json: {e}");
+                error!("Failed to probe leftover metadata.json: {e}");
                 std::process::exit(1);
             }
         };
-        let remote_bytes = if self.get_mfd_s3_bucket().trim().is_empty() {
-            None
+        let leftover_remote = if self.get_mfd_s3_bucket().trim().is_empty() {
+            false
         } else {
             let s3 = crate::adapters::storage::S3StorageAdapter::new(self.get_mfd_s3_bucket());
-            match s3.get_bytes_opt(&leftover_json).await {
-                Ok(v) => v,
+            match s3.head_etag(&leftover_json).await {
+                Ok(etag) => etag.is_some(),
                 Err(e) => {
-                    error!("Failed to fetch S3 metadata.json: {e}");
+                    error!("Failed to probe leftover metadata.json: {e}");
                     std::process::exit(1);
                 }
             }
         };
-        match crate::helpers::schema_store::import_metadata_json_if_needed(
-            store.as_ref(),
-            fence,
-            &pipeline,
-            local_bytes.as_deref(),
-            remote_bytes.as_deref(),
+        let leftover_exists = leftover_local || leftover_remote;
+        if let Err(e) = crate::helpers::schema_store::reject_leftover_metadata_json(
+            true,
+            leftover_exists,
+            &leftover_json,
         ) {
-            Ok(Some(mut pipeline_metadata)) => {
-                self.inject_flatten_flag(&mut pipeline_metadata);
-                Ok(pipeline_metadata)
-            }
-            Ok(None) => Err(false),
-            Err(e) => {
-                error!("Failed to import metadata.json: {e}");
-                std::process::exit(1);
-            }
+            error!("{e}");
+            std::process::exit(1);
         }
+        Err(false)
     }
 
     fn pipeline_metadata_object_path(
@@ -4146,7 +4131,7 @@ data_sinks:
 mfd:
   workspace: ws
   store:
-    type: sled
+    type: fjall
 pipelines: {}
 "#,
         )
@@ -4181,6 +4166,25 @@ pipelines: {}
             slatedb_ok.configured_mfd_store().unwrap(),
             Some(ManifoldStoreKind::SlateDb)
         );
+        assert!(serde_yaml::from_str::<Config>(
+            r#"
+mfd:
+  store:
+    type: sled
+pipelines: {}
+"#
+        )
+        .is_err());
+        assert!(serde_yaml::from_str::<Config>(
+            r#"
+mfd:
+  store:
+    type: fjall
+    name: offsets
+pipelines: {}
+"#
+        )
+        .is_err());
         assert!(serde_yaml::from_str::<Config>(
             r#"
 mfd:

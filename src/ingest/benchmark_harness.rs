@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use crate::discover::{
-    date_formats::DateFormats, DateCandidate, DateParserKind, Metadata, PipelineMetadata,
-    ManifoldDataType,
+    date_formats::DateFormats, DateCandidate, DateParserKind, ManifoldDataType, Metadata,
+    PipelineMetadata,
 };
 use crate::helpers::configuration::Config;
 use crate::helpers::offsets::{OffsetKey, Offsets};
@@ -86,7 +86,6 @@ pub struct BenchmarkRunResult {
     pub duration: Duration,
     pub records_per_sec: f64,
     pub profile: IngestProfileSnapshot,
-    pub force_legacy: bool,
 }
 
 pub fn benchmark_root() -> PathBuf {
@@ -356,19 +355,8 @@ pub fn run_local_fixture_benchmark(
     rows: Option<usize>,
     data_dir: &Path,
 ) -> BenchmarkRunResult {
-    run_local_fixture_benchmark_with_options(fixture, rows, data_dir, false)
-}
-
-/// Benchmark entry with optional legacy-path baseline (test harness only).
-pub fn run_local_fixture_benchmark_with_options(
-    fixture: BenchmarkFixture,
-    rows: Option<usize>,
-    data_dir: &Path,
-    force_legacy: bool,
-) -> BenchmarkRunResult {
     let _guard = crate::metadata_test_lock();
     ingest_profile::reset_profile_counters();
-    ingest_profile::set_force_legacy_ingest_for_benchmark(force_legacy);
 
     fs::create_dir_all(data_dir).expect("data dir");
     let config = prepare_benchmark_runtime(data_dir);
@@ -409,8 +397,6 @@ pub fn run_local_fixture_benchmark_with_options(
     let profile = ingest_profile::snapshot();
     let records_per_sec = row_count as f64 / duration.as_secs_f64().max(1e-9);
 
-    ingest_profile::set_force_legacy_ingest_for_benchmark(false);
-
     BenchmarkRunResult {
         fixture,
         rows: row_count,
@@ -418,19 +404,17 @@ pub fn run_local_fixture_benchmark_with_options(
         duration,
         records_per_sec,
         profile,
-        force_legacy,
     }
 }
 
 pub fn format_benchmark_report(result: &BenchmarkRunResult) -> String {
     format!(
-        "fixture={} rows={} input_bytes={} duration_ms={:.2} records_per_sec={:.0} legacy_baseline={} profile={{decode_ms={:.2}, exact_plan_ms={:.2}, exact_append_ms={:.2}, exact_finish_ms={:.2}, partition_ms={:.2}, metadata_load_ms={:.2}, unwrap_ms={:.2}, buffer_offset_ms={:.2}, fast_ms={:.2}, slow_ms={:.2}, arrow_json_ms={:.2}, wal_ms={:.2}, exact_rows={}, exact_fallback={}, legacy_rows={}}}",
+        "fixture={} rows={} input_bytes={} duration_ms={:.2} records_per_sec={:.0} profile={{decode_ms={:.2}, exact_plan_ms={:.2}, exact_append_ms={:.2}, exact_finish_ms={:.2}, partition_ms={:.2}, metadata_load_ms={:.2}, unwrap_ms={:.2}, buffer_offset_ms={:.2}, fast_ms={:.2}, slow_ms={:.2}, arrow_json_ms={:.2}, wal_ms={:.2}, exact_rows={}, exact_fallback={}}}",
         result.fixture.name(),
         result.rows,
         result.input_bytes,
         result.duration.as_secs_f64() * 1000.0,
         result.records_per_sec,
-        result.force_legacy,
         result.profile.decode_ns as f64 / 1_000_000.0,
         result.profile.exact_plan_ns as f64 / 1_000_000.0,
         result.profile.exact_append_ns as f64 / 1_000_000.0,
@@ -445,7 +429,6 @@ pub fn format_benchmark_report(result: &BenchmarkRunResult) -> String {
         result.profile.wal_enqueue_ns as f64 / 1_000_000.0,
         result.profile.exact_arrow_rows,
         result.profile.exact_arrow_fallback_rows,
-        result.profile.legacy_normalized_rows,
     )
 }
 
@@ -470,12 +453,10 @@ mod tests {
     #[test]
     #[serial]
     fn local_wat_fixture_ingests_rows() {
-        let dir =
-            std::env::temp_dir().join(format!("mfd_ingest_smoke_{}", rand::random::<u64>()));
+        let dir = std::env::temp_dir().join(format!("mfd_ingest_smoke_{}", rand::random::<u64>()));
         let result = run_local_fixture_benchmark(BenchmarkFixture::WatFlatExact, Some(10), &dir);
         assert!(
             result.profile.exact_arrow_rows > 0
-                || result.profile.legacy_normalized_rows > 0
                 || result.profile.arrow_json_ns > 0
                 || result.profile.fast_path_ns > 0
                 || result.profile.slow_path_ns > 0
@@ -490,27 +471,8 @@ mod tests {
     #[test]
     #[ignore = "benchmark; run with `cargo test ingest_benchmark -- --ignored --nocapture`"]
     #[serial]
-    fn bench_legacy_wat_flat_exact_baseline() {
-        let dir =
-            std::env::temp_dir().join(format!("mfd_ingest_bench_{}", rand::random::<u64>()));
-        let result = run_local_fixture_benchmark_with_options(
-            BenchmarkFixture::WatFlatExact,
-            Some(10_000),
-            &dir,
-            true,
-        );
-        println!("{}", format_benchmark_report(&result));
-        assert!(result.records_per_sec > 0.0);
-        assert_eq!(result.profile.exact_arrow_rows, 0);
-        let _ = fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    #[ignore = "benchmark; run with `cargo test ingest_benchmark -- --ignored --nocapture`"]
-    #[serial]
     fn bench_wat_flat_exact() {
-        let dir =
-            std::env::temp_dir().join(format!("mfd_ingest_bench_{}", rand::random::<u64>()));
+        let dir = std::env::temp_dir().join(format!("mfd_ingest_bench_{}", rand::random::<u64>()));
         let result = run_local_fixture_benchmark(
             BenchmarkFixture::WatFlatExact,
             Some(benchmark_rows(10_000)),
@@ -525,8 +487,7 @@ mod tests {
     #[ignore = "benchmark; run with `cargo test ingest_benchmark -- --ignored --nocapture`"]
     #[serial]
     fn bench_flat_exact_dates() {
-        let dir =
-            std::env::temp_dir().join(format!("mfd_ingest_bench_{}", rand::random::<u64>()));
+        let dir = std::env::temp_dir().join(format!("mfd_ingest_bench_{}", rand::random::<u64>()));
         let result =
             run_local_fixture_benchmark(BenchmarkFixture::FlatExactDates, Some(10_000), &dir);
         println!("{}", format_benchmark_report(&result));
@@ -538,8 +499,7 @@ mod tests {
     #[ignore = "benchmark; run with `cargo test ingest_benchmark -- --ignored --nocapture`"]
     #[serial]
     fn bench_strings_heavy() {
-        let dir =
-            std::env::temp_dir().join(format!("mfd_ingest_bench_{}", rand::random::<u64>()));
+        let dir = std::env::temp_dir().join(format!("mfd_ingest_bench_{}", rand::random::<u64>()));
         let result =
             run_local_fixture_benchmark(BenchmarkFixture::StringsHeavy, Some(10_000), &dir);
         println!("{}", format_benchmark_report(&result));
@@ -551,8 +511,7 @@ mod tests {
     #[ignore = "benchmark; run with `cargo test ingest_benchmark -- --ignored --nocapture`"]
     #[serial]
     fn bench_partition_skewed() {
-        let dir =
-            std::env::temp_dir().join(format!("mfd_ingest_bench_{}", rand::random::<u64>()));
+        let dir = std::env::temp_dir().join(format!("mfd_ingest_bench_{}", rand::random::<u64>()));
         let result =
             run_local_fixture_benchmark(BenchmarkFixture::PartitionSkewed, Some(10_000), &dir);
         println!("{}", format_benchmark_report(&result));
@@ -564,8 +523,7 @@ mod tests {
     #[ignore = "benchmark; run with `cargo test ingest_benchmark -- --ignored --nocapture`"]
     #[serial]
     fn bench_fallback_mixed_fixture() {
-        let dir =
-            std::env::temp_dir().join(format!("mfd_ingest_bench_{}", rand::random::<u64>()));
+        let dir = std::env::temp_dir().join(format!("mfd_ingest_bench_{}", rand::random::<u64>()));
         let result = run_local_fixture_benchmark(BenchmarkFixture::FallbackMixed, Some(2000), &dir);
         println!("{}", format_benchmark_report(&result));
         assert!(result.profile.exact_arrow_fallback_rows > 0);

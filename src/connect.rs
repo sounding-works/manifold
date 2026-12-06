@@ -1374,7 +1374,7 @@ mfd:
   workspace: demo
   mfd_s3_bucket: old-lake
   store:
-    type: sled
+    type: fjall
 pipelines:
   b:
     data_source: data_sources.src_b
@@ -1405,7 +1405,7 @@ data_sinks:
 mfd:
   mfd_el_storage_mode: local
   store:
-    type: sled
+    type: fjall
 pipelines:
   a:
     data_source: data_sources.src_a
@@ -1490,7 +1490,7 @@ data_sinks:
         let path = dir.path().join("mfd.yml");
         fs::write(
             &path,
-            "mfd:\n  mfd_s3_bucket: lake\n  store:\n    type: sled\n",
+            "mfd:\n  mfd_s3_bucket: lake\n  store:\n    type: fjall\n",
         )
         .unwrap();
         save_config(

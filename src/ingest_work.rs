@@ -80,16 +80,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
 // use dashmap::{DashMap};
 
-use crate::buffer::ingest_buffer::{Buffers, IngestBufferBatch, IngestRecord};
+use crate::buffer::ingest_buffer::{Buffers, IngestBufferBatch};
 use crate::buffer::segment_file::{CopyPart, WalPayload};
 use crate::discover::evolution::{infer_specs_for_record, EvolutionProposal};
 use crate::ingest::exact_arrow::{
     append_row_to_exact_partition, resolve_cached_exact_plan, ExactArrowPartition, ExactArrowPlan,
 };
-use crate::ingest::fast_ingest::{
-    create_default_nested_message, fast_path_ingest, DEFAULT_NESTED_MESSAGE,
-};
-use crate::ingest::record_types::{NormalizedRecord, SourceRecord};
+use crate::ingest::fast_ingest::{create_default_nested_message, DEFAULT_NESTED_MESSAGE};
+use crate::ingest::record_types::SourceRecord;
 use crate::serdes::copy::CopyWalRecord;
 // use crate::converters::mfd_avro::convert_mfd_to_avro_field_types;
 
@@ -97,7 +95,6 @@ use crate::converters::mfd_arrow::convert_mfd_to_arrow;
 use crate::plugins::DataSink;
 use arrow::compute::concat_batches;
 use arrow::error::ArrowError;
-use arrow::json::ReaderBuilder as ArrowJsonReaderBuilder;
 use arrow::record_batch::RecordBatch;
 use arrow_schema::SchemaRef;
 use std::panic::AssertUnwindSafe;
@@ -832,88 +829,6 @@ fn track_partition_offset_with_schema(
     key
 }
 
-fn track_partition_offset(
-    config: &Config,
-    buf: &mut HashMap<IngestPartitionKey, IngestBufferBatch>,
-    primary_sink_ref: &str,
-    schema_hash_cache: &mut HashMap<String, SchemaHash>,
-    ns: &str,
-    part: &str,
-    time_b: &Option<i64>,
-    ok: &OffsetKey,
-    pos: u64,
-    cdc_meta: Option<crate::plugins::cdc::WalRowMeta>,
-    cdc_row_buf: &mut HashMap<IngestPartitionKey, Vec<crate::plugins::cdc::WalRowMeta>>,
-) -> IngestPartitionKey {
-    let schema_hash = resolve_partition_schema(config, ns, schema_hash_cache);
-    track_partition_offset_with_schema(
-        buf,
-        primary_sink_ref,
-        &schema_hash,
-        ns,
-        part,
-        time_b,
-        ok,
-        pos,
-        cdc_meta,
-        cdc_row_buf,
-    )
-}
-
-fn enqueue_legacy_record(
-    config: &Config,
-    buf: &mut HashMap<IngestPartitionKey, IngestBufferBatch>,
-    raw_values: &mut HashMap<IngestPartitionKey, Vec<IngestRecord>>,
-    cdc_row_buf: &mut HashMap<IngestPartitionKey, Vec<crate::plugins::cdc::WalRowMeta>>,
-    schema_hash_cache: &mut HashMap<String, SchemaHash>,
-    primary_sink_ref: &str,
-    ns: &str,
-    part: &str,
-    time_b: &Option<i64>,
-    source: SourceRecord,
-    normalized: NormalizedRecord,
-    ok: &OffsetKey,
-    pos: u64,
-    cdc_meta: Option<crate::plugins::cdc::WalRowMeta>,
-) {
-    let key = track_partition_offset(
-        config,
-        buf,
-        primary_sink_ref,
-        schema_hash_cache,
-        ns,
-        part,
-        time_b,
-        ok,
-        pos,
-        cdc_meta,
-        cdc_row_buf,
-    );
-    match raw_values.get_mut(&key) {
-        Some(records) => records.push(IngestRecord {
-            source,
-            normalized,
-            _namespace: ns.to_string(),
-            _partition: part.to_string(),
-            _time: time_b.clone(),
-            _offset_pos: pos,
-        }),
-        None => {
-            raw_values.insert(
-                key,
-                vec![IngestRecord {
-                    source,
-                    normalized,
-                    _namespace: ns.to_string(),
-                    _partition: part.to_string(),
-                    _time: time_b.clone(),
-                    _offset_pos: pos,
-                }],
-            );
-        }
-    }
-}
-
 fn resolve_partition_schema(
     config: &Config,
     ns: &str,
@@ -989,84 +904,6 @@ fn merge_record_batches(
     }
     let merged = concat_batches(&schema, &batches).map_err(|e| e.to_string())?;
     Ok(vec![merged])
-}
-
-fn try_serialize_arrow_batch(
-    schema: SchemaRef,
-    values: &[&serde_json::Value],
-) -> Result<Vec<RecordBatch>, String> {
-    let mut decoder = ArrowJsonReaderBuilder::new(schema)
-        .build_decoder()
-        .map_err(|e| format!("build_decoder: {e}"))?;
-    decoder
-        .serialize(values)
-        .map_err(|e| format!("serialize: {e}"))?;
-    match decoder.flush() {
-        Ok(Some(b)) => Ok(vec![b]),
-        Ok(None) => Err("flush returned no batch".into()),
-        Err(e) => Err(format!("flush: {e}")),
-    }
-}
-
-fn bisect_serialize_indices(
-    schema: SchemaRef,
-    records: &[IngestRecord],
-    indices: &[usize],
-) -> (Vec<RecordBatch>, Vec<usize>) {
-    if indices.is_empty() {
-        return (vec![], vec![]);
-    }
-    let values: Vec<&serde_json::Value> = indices
-        .iter()
-        .map(|&i| records[i].normalized.inner())
-        .collect();
-    match try_serialize_arrow_batch(schema.clone(), &values) {
-        Ok(batches) => (batches, vec![]),
-        Err(_) if indices.len() == 1 => (vec![], vec![indices[0]]),
-        Err(_) => {
-            let mid = indices.len() / 2;
-            let (left, right) = indices.split_at(mid);
-            let (mut ok, mut fail) = bisect_serialize_indices(schema.clone(), records, left);
-            let (right_ok, right_fail) = bisect_serialize_indices(schema, records, right);
-            ok.extend(right_ok);
-            fail.extend(right_fail);
-            (ok, fail)
-        }
-    }
-}
-
-fn max_offset_pos_among(records: &[IngestRecord], indices: &[usize]) -> Option<u64> {
-    if indices.is_empty() {
-        None
-    } else {
-        Some(
-            indices
-                .iter()
-                .map(|&i| records[i]._offset_pos)
-                .max()
-                .unwrap_or(0),
-        )
-    }
-}
-
-fn set_entry_offsets_max(entry: &mut IngestBufferBatch, max_pos: u64) {
-    for pos in entry.offsets.values_mut() {
-        *pos = max_pos;
-    }
-}
-
-fn merge_dl_offsets_for_records(
-    dl_offsets: &mut HashMap<OffsetKey, u64>,
-    entry: &IngestBufferBatch,
-    records: &[IngestRecord],
-    indices: &[usize],
-) {
-    let Some(max_pos) = max_offset_pos_among(records, indices) else {
-        return;
-    };
-    if let Some((ok, _)) = entry.offsets.iter().next() {
-        merge_dl_offset_for_key(dl_offsets, ok, max_pos);
-    }
 }
 
 fn merge_dl_offset_for_key(
@@ -3846,12 +3683,7 @@ impl Ingest {
 
         let mut buf: HashMap<(String, String, String, Option<i64>, String), IngestBufferBatch> =
             HashMap::with_capacity(32);
-        // Temporary storage for raw JSON records prior to Arrow batch building
-        let mut raw_values: HashMap<
-            (String, String, String, Option<i64>, String),
-            Vec<IngestRecord>,
-        > = HashMap::with_capacity(32);
-        // Per-partition CDC row metadata accumulated alongside raw_values
+        // Per-partition CDC row metadata aligned with Exact Arrow rows
         let mut cdc_row_buf: HashMap<
             (String, String, String, Option<i64>, String),
             Vec<crate::plugins::cdc::WalRowMeta>,
@@ -3860,11 +3692,6 @@ impl Ingest {
             HashMap::with_capacity(32);
         let mut exact_plan_cache: HashMap<(String, String), Arc<ExactArrowPlan>> =
             HashMap::with_capacity(8);
-        #[cfg(test)]
-        let use_exact_arrow = !crate::metrics::ingest_profile::FORCE_LEGACY_INGEST_FOR_BENCHMARK
-            .load(std::sync::atomic::Ordering::Relaxed);
-        #[cfg(not(test))]
-        let use_exact_arrow = true;
 
         let pipeline_name_cached = config.get_pipeline_name();
         let ingest_pipeline_key = crate::pipeline_backend::pipeline_key(config).ok();
@@ -4361,7 +4188,7 @@ impl Ingest {
                             );
 
                             let mut used_exact_arrow = false;
-                            if use_exact_arrow {
+                            {
                                 if let Some(ns_metadata) =
                                     metadata_snapshot.metadata.get(skpr_namespace)
                                 {
@@ -4447,113 +4274,132 @@ impl Ingest {
                                 continue;
                             }
 
-                            let source = SourceRecord::new(record);
-                            let fast_started = Instant::now();
-                            let msg = match metadata_snapshot.metadata.get(skpr_namespace) {
-                                Some(metadata) => match metadata_snapshot.output(skpr_namespace) {
-                                    Ok(output) => fast_path_ingest(
-                                        config,
-                                        source.inner(),
-                                        metadata.fields.as_ref(),
-                                        &skpr_namespace,
-                                        flatten,
-                                        &output,
-                                    ),
-                                    Err(err) => Err(err.into()),
-                                },
-                                None => Err(format!(
-                                    "Failed to find metadata for namespace: {}",
-                                    skpr_namespace
-                                )
-                                .into()),
-                            };
-                            ingest_profile::add_fast_path_ns(
-                                fast_started.elapsed().as_nanos() as u64
+                            let source = SourceRecord::new(record.clone());
+                            let slow_started = Instant::now();
+                            let slow_result =
+                                slow_ingest_blocking(config, &skpr_namespace, &source, flatten);
+                            ingest_profile::add_slow_path_ns(
+                                slow_started.elapsed().as_nanos() as u64
                             );
-
-                            let record_value = match msg {
-                                Ok(msg) => msg,
-                                Err(_err) => {
-                                    let slow_started = Instant::now();
-                                    // Simple fallback: single-record slow path
-                                    let slow_result = slow_ingest_blocking(
-                                        config,
-                                        &skpr_namespace,
-                                        &source,
-                                        flatten,
-                                    );
-                                    ingest_profile::add_slow_path_ns(
-                                        slow_started.elapsed().as_nanos() as u64,
-                                    );
-                                    match slow_result {
-                                        Ok(v) => v,
-                                        Err(e) => {
-                                            if Config::debug_enabled() {
-                                                debug!(
-                                                    "Ingest: slow-path failed ns={} err={}",
-                                                    skpr_namespace, e
-                                                );
-                                            }
-                                            dl_records.push(DeadletterRecord {
-                                                namespace: skpr_namespace.to_string(),
-                                                record: source.inner().to_string(),
-                                                error: e.message.clone(),
-                                                failure_code: e.code.clone(),
-                                                event_time: skpr_time,
-                                                source_uri: ingest_batch.source_uri.clone(),
-                                                offset_key: format!(
-                                                    "{}:{}",
-                                                    ingest_batch.offset_key.namespace,
-                                                    ingest_batch.offset_key.partition
-                                                ),
-                                                offset_pos,
-                                            });
-                                            merge_dl_offset_for_key(
-                                                &mut dl_offsets,
-                                                &ingest_batch.offset_key,
-                                                offset_pos,
-                                            );
-                                            Value::Null
-                                        }
-                                    }
-                                }
-                            };
-
-                            // Skip records that failed both fast-path and slow-path evolution
-                            if record_value.is_null() {
+                            if let Err(e) = slow_result {
                                 if Config::debug_enabled() {
                                     debug!(
-                                        "Ingest: record dropped after evolution ns={} (null)",
-                                        skpr_namespace
+                                        "Ingest: slow-path failed ns={} err={}",
+                                        skpr_namespace, e
                                     );
                                 }
+                                dl_records.push(DeadletterRecord {
+                                    namespace: skpr_namespace.to_string(),
+                                    record: source.inner().to_string(),
+                                    error: e.message.clone(),
+                                    failure_code: e.code.clone(),
+                                    event_time: skpr_time,
+                                    source_uri: ingest_batch.source_uri.clone(),
+                                    offset_key: format!(
+                                        "{}:{}",
+                                        ingest_batch.offset_key.namespace,
+                                        ingest_batch.offset_key.partition
+                                    ),
+                                    offset_pos,
+                                });
+                                merge_dl_offset_for_key(
+                                    &mut dl_offsets,
+                                    &ingest_batch.offset_key,
+                                    offset_pos,
+                                );
                                 continue;
                             }
 
-                            let normalized = NormalizedRecord::new(record_value);
-                            ingest_profile::add_legacy_normalized_rows(1);
-                            let row_cdc_meta = ingest_batch
-                                .cdc_rows
-                                .as_ref()
-                                .and_then(|rows| rows.get(cdc_row_idx - 1).cloned());
-                            enqueue_legacy_record(
-                                config,
-                                &mut buf,
-                                &mut raw_values,
-                                &mut cdc_row_buf,
-                                &mut schema_hash_cache,
-                                &primary_sink_ref,
-                                &skpr_namespace,
-                                &skpr_partition,
-                                &skpr_time_bucket,
-                                source,
-                                normalized,
-                                &ingest_batch.offset_key,
-                                offset_pos,
-                                row_cdc_meta,
+                            schema_hash_cache.remove(skpr_namespace);
+                            exact_plan_cache.retain(|(ns, _), _| ns != skpr_namespace);
+                            refresh_metadata_snapshot_for_namespace(
+                                skpr_namespace,
+                                &mut metadata_snapshot,
+                                &mut metadata_versions,
                             );
-
-                            _j += 1;
+                            let mut retried_exact = false;
+                            if let Some(ns_metadata) =
+                                metadata_snapshot.metadata.get(skpr_namespace)
+                            {
+                                let schema_hash = resolve_partition_schema(
+                                    config,
+                                    skpr_namespace,
+                                    &mut schema_hash_cache,
+                                );
+                                if let Some(plan) = resolve_cached_exact_plan(
+                                    &mut exact_plan_cache,
+                                    skpr_namespace,
+                                    &schema_hash.hash,
+                                    ns_metadata.fields.as_ref(),
+                                    flatten,
+                                    schema_hash.schema.clone(),
+                                ) {
+                                    cached_exact_partition_key = Some((
+                                        primary_sink_ref.clone(),
+                                        skpr_namespace.to_string(),
+                                        skpr_partition.to_string(),
+                                        skpr_time_bucket.clone(),
+                                        schema_hash.hash.clone(),
+                                    ));
+                                    let partition_key =
+                                        cached_exact_partition_key.as_ref().expect("partition key");
+                                    match append_row_to_exact_partition(
+                                        &mut exact_partitions,
+                                        partition_key,
+                                        plan,
+                                        &record,
+                                        ns_metadata.fields.as_ref(),
+                                        1024,
+                                    ) {
+                                        Ok(()) => {
+                                            ingest_profile::add_exact_arrow_rows(1);
+                                            let row_cdc_meta =
+                                                ingest_batch.cdc_rows.as_ref().and_then(|rows| {
+                                                    rows.get(cdc_row_idx - 1).cloned()
+                                                });
+                                            track_partition_offset_with_key(
+                                                &mut buf,
+                                                &primary_sink_ref,
+                                                partition_key,
+                                                &schema_hash,
+                                                skpr_namespace,
+                                                skpr_partition,
+                                                &skpr_time_bucket,
+                                                &ingest_batch.offset_key,
+                                                offset_pos,
+                                                row_cdc_meta,
+                                                &mut cdc_row_buf,
+                                            );
+                                            retried_exact = true;
+                                            _j += 1;
+                                        }
+                                        Err(_) => {
+                                            ingest_profile::add_exact_arrow_fallback_rows(1);
+                                        }
+                                    }
+                                }
+                            }
+                            if !retried_exact {
+                                dl_records.push(DeadletterRecord {
+                                    namespace: skpr_namespace.to_string(),
+                                    record: source.inner().to_string(),
+                                    error: "Exact Arrow ingest failed after evolution".to_string(),
+                                    failure_code: "ARROW_SERIALIZE".to_string(),
+                                    event_time: skpr_time,
+                                    source_uri: ingest_batch.source_uri.clone(),
+                                    offset_key: format!(
+                                        "{}:{}",
+                                        ingest_batch.offset_key.namespace,
+                                        ingest_batch.offset_key.partition
+                                    ),
+                                    offset_pos,
+                                });
+                                merge_dl_offset_for_key(
+                                    &mut dl_offsets,
+                                    &ingest_batch.offset_key,
+                                    offset_pos,
+                                );
+                            }
 
                             // Stats tailer removed; no per-record stats emission
                         }
@@ -4610,94 +4456,6 @@ impl Ingest {
                         }
                     }
                     ingest_profile::add_exact_finish_ns(finish_started.elapsed().as_nanos() as u64);
-                }
-            }
-
-            let records_vec = raw_values.remove(k).unwrap_or_default();
-            if !records_vec.is_empty() {
-                let all_indices: Vec<usize> = (0..records_vec.len()).collect();
-                let (legacy_batches, failed_indices) =
-                    bisect_serialize_indices(entry.schema.clone(), &records_vec, &all_indices);
-
-                if failed_indices.is_empty() {
-                    batches.extend(legacy_batches);
-                    if let Some(rows) = cdc_row_buf.remove(k) {
-                        if !rows.is_empty() {
-                            entry.cdc_rows = Some(rows);
-                        }
-                    }
-                } else {
-                    let failed_set: std::collections::HashSet<usize> =
-                        failed_indices.iter().copied().collect();
-                    let success_indices: Vec<usize> = all_indices
-                        .into_iter()
-                        .filter(|i| !failed_set.contains(i))
-                        .collect();
-
-                    batches.extend(legacy_batches);
-
-                    if !batches.is_empty() {
-                        if let Some(max_pos) = max_offset_pos_among(&records_vec, &success_indices)
-                        {
-                            set_entry_offsets_max(entry, max_pos);
-                        }
-                        if let Some(all_cdc) = cdc_row_buf.remove(k) {
-                            if all_cdc.len() == records_vec.len() {
-                                let filtered: Vec<_> = success_indices
-                                    .iter()
-                                    .map(|&i| all_cdc[i].clone())
-                                    .collect();
-                                if !filtered.is_empty() {
-                                    entry.cdc_rows = Some(filtered);
-                                }
-                            }
-                        }
-                    } else {
-                        cdc_row_buf.remove(k);
-                    }
-
-                    let skpr_namespace = entry._namespace.clone();
-                    let off_key_str = match entry.offsets.iter().next() {
-                        Some((ok, _)) => format!("{}:{}", ok.namespace, ok.partition),
-                        None => String::new(),
-                    };
-                    let arrow_err_msg =
-                        "Arrow serialization invariant failed after ingest-time evolution"
-                            .to_string();
-                    warn!(
-                        "{} (ns={}, failed={}, total={})",
-                        arrow_err_msg,
-                        skpr_namespace,
-                        failed_indices.len(),
-                        records_vec.len()
-                    );
-                    for &idx in &failed_indices {
-                        let rec = &records_vec[idx];
-                        dl_records.push(DeadletterRecord {
-                            namespace: skpr_namespace.clone(),
-                            record: rec.source.inner().to_string(),
-                            error: arrow_err_msg.clone(),
-                            failure_code: "ARROW_SERIALIZE".to_string(),
-                            event_time: rec._time,
-                            source_uri: String::new(),
-                            offset_key: off_key_str.clone(),
-                            offset_pos: rec._offset_pos,
-                        });
-                    }
-                    merge_dl_offsets_for_records(
-                        &mut dl_offsets,
-                        entry,
-                        &records_vec,
-                        &failed_indices,
-                    );
-                    if Config::debug_enabled() {
-                        debug!(
-                            "Serialize bisect: ns={} deadlettered={} succeeded={}",
-                            entry._namespace,
-                            failed_indices.len(),
-                            success_indices.len()
-                        );
-                    }
                 }
             }
 

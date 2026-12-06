@@ -12,7 +12,7 @@ use datafusion::physical_expr::expressions::col;
 use datafusion::physical_plan::projection::{ProjectionExec, ProjectionExpr};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
-use mfd_lease::PipelineKey;
+use mfd_identity::PipelineKey;
 
 use crate::buffer::wal_reader::PinnedSlice;
 pub use crate::buffer::wal_reader::WalPinLost;
@@ -465,7 +465,7 @@ mod tests {
     use super::*;
     use crate::sqlrt::stream_plan::StreamingBatchesExec;
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
-    use mfd_lease::{PipelineKey, PipelinePaths, SegmentId};
+    use mfd_identity::{PipelineKey, PipelinePaths, SegmentId};
 
     #[test]
     fn project_batch_promotes_int32_to_int64() {
@@ -621,7 +621,7 @@ mod tests {
         use crate::buffer::wal_handle::{
             install_wal_handle, memory_catalog_for_test, remove_wal_handle, PipelineWalHandle,
         };
-        use crate::helpers::offset_store::{memory_offset_store, OffsetStore};
+        use crate::helpers::resume_overlay::{memory_resume_overlay, ResumeOverlay};
         use arrow::array::StringArray;
         use std::collections::HashMap;
         use std::sync::Arc as StdArc;
@@ -632,8 +632,8 @@ mod tests {
         let paths = PipelinePaths::disk(dir.path());
         let fence = mfd_wal_catalog::CatalogFence::local();
         let catalog = memory_catalog_for_test(fence);
-        let offsets: StdArc<dyn OffsetStore> =
-            StdArc::new(crate::helpers::offset_store::memory_offset_store());
+        let offsets: StdArc<dyn ResumeOverlay> =
+            StdArc::new(crate::helpers::resume_overlay::memory_resume_overlay());
         let handle = PipelineWalHandle::new(key.clone(), paths.clone(), catalog, offsets, fence);
         install_wal_handle(handle.clone());
         let part = PartitionKey {
@@ -718,7 +718,7 @@ mod tests {
         use crate::buffer::wal_handle::{
             install_wal_handle, memory_catalog_for_test, remove_wal_handle, PipelineWalHandle,
         };
-        use crate::helpers::offset_store::{memory_offset_store, OffsetStore};
+        use crate::helpers::resume_overlay::{memory_resume_overlay, ResumeOverlay};
         use arrow::array::StringArray;
         use std::collections::HashMap;
         use std::sync::Arc as StdArc;
@@ -729,8 +729,8 @@ mod tests {
         let paths = PipelinePaths::disk(dir.path());
         let fence = mfd_wal_catalog::CatalogFence::local();
         let catalog = memory_catalog_for_test(fence);
-        let offsets: StdArc<dyn OffsetStore> =
-            StdArc::new(crate::helpers::offset_store::memory_offset_store());
+        let offsets: StdArc<dyn ResumeOverlay> =
+            StdArc::new(crate::helpers::resume_overlay::memory_resume_overlay());
         let handle = PipelineWalHandle::new(key.clone(), paths.clone(), catalog, offsets, fence);
         install_wal_handle(handle.clone());
         let mut batches = HashMap::new();
@@ -911,14 +911,14 @@ mod tests {
         key: &PipelineKey,
     ) -> Arc<crate::buffer::wal_handle::PipelineWalHandle> {
         use crate::buffer::wal_handle::{memory_catalog_for_test, PipelineWalHandle};
-        use crate::helpers::offset_store::{memory_offset_store, OffsetStore};
+        use crate::helpers::resume_overlay::{memory_resume_overlay, ResumeOverlay};
         use std::sync::Arc as StdArc;
 
         let paths = PipelinePaths::disk(dir);
         let fence = mfd_wal_catalog::CatalogFence::local();
         let catalog = memory_catalog_for_test(fence);
-        let offsets: StdArc<dyn OffsetStore> =
-            StdArc::new(crate::helpers::offset_store::memory_offset_store());
+        let offsets: StdArc<dyn ResumeOverlay> =
+            StdArc::new(crate::helpers::resume_overlay::memory_resume_overlay());
         PipelineWalHandle::new(key.clone(), paths, catalog, offsets, fence)
     }
 

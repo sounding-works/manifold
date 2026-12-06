@@ -249,13 +249,13 @@ struct CompactionEntry {
 }
 
 struct CompactionWork {
-    pipeline: mfd_lease::PipelineKey,
+    pipeline: mfd_identity::PipelineKey,
     txn: CompactionTransaction,
     entries: Vec<CompactionEntry>,
 }
 
 fn derive_compaction_sync_phase(
-    pipeline: &mfd_lease::PipelineKey,
+    pipeline: &mfd_identity::PipelineKey,
     cdc_ctx: Option<&crate::plugins::cdc::SyncContext>,
 ) -> io::Result<crate::plugins::cdc::SyncPhase> {
     let source_phase = crate::plugins::cdc::pipeline_ingest_phase(pipeline)
@@ -1020,18 +1020,6 @@ pub struct OffsetKeySerialize {
     pub(crate) position: u64,
 }
 
-use crate::ingest::record_types::{NormalizedRecord, SourceRecord};
-
-#[derive(Debug, Clone)]
-pub struct IngestRecord {
-    pub(crate) _namespace: String,
-    pub(crate) _partition: String,
-    pub(crate) _time: Option<i64>,
-    pub(crate) source: SourceRecord,
-    pub(crate) normalized: NormalizedRecord,
-    pub(crate) _offset_pos: u64,
-}
-
 pub struct IngestBufferBatch {
     pub(crate) offsets: HashMap<OffsetKey, u64>,
     pub(crate) sink_ref: String,
@@ -1188,7 +1176,7 @@ impl Buffers {
         handle: &crate::buffer::wal_handle::PipelineWalHandle,
         config: &Config,
         row: &mfd_wal_catalog::SegmentRow,
-    ) -> Result<(), mfd_lease::DurableError> {
+    ) -> Result<(), mfd_identity::DurableError> {
         let meta = handle.load_or_build_index_meta(row)?;
         let source = match &row.location {
             mfd_wal_catalog::PayloadLocation::Disk { path } => {
@@ -2471,7 +2459,7 @@ impl Buffers {
 
     fn manifest_payload_source(wal_ref: &WalPartRef) -> Option<SegmentSource> {
         if let Some(handle) = crate::buffer::wal_store::ingest_wal_handle() {
-            if let Ok(id) = mfd_lease::SegmentId::new(&wal_ref.segment_id) {
+            if let Ok(id) = mfd_identity::SegmentId::new(&wal_ref.segment_id) {
                 if let Ok(Some(mfd_wal_catalog::CatalogRow::Segment(row))) = handle
                     .catalog()
                     .get(&mfd_wal_catalog::CatalogKey::Segment(id))
@@ -2513,7 +2501,7 @@ impl Buffers {
         let Some(handle) = crate::buffer::wal_store::ingest_wal_handle() else {
             return false;
         };
-        let Ok(id) = mfd_lease::SegmentId::new(segment_id) else {
+        let Ok(id) = mfd_identity::SegmentId::new(segment_id) else {
             return false;
         };
         match handle
@@ -2628,7 +2616,7 @@ impl Buffers {
         })
     }
 
-    fn compaction_pipeline_key(config: &Config) -> Option<mfd_lease::PipelineKey> {
+    fn compaction_pipeline_key(config: &Config) -> Option<mfd_identity::PipelineKey> {
         match crate::pipeline_backend::pipeline_key(config) {
             Ok(pipeline) => Some(pipeline),
             Err(err) => {
@@ -4432,7 +4420,7 @@ mod tests_wal_commit {
     }
 
     struct IngestStoreGuard {
-        key: mfd_lease::PipelineKey,
+        key: mfd_identity::PipelineKey,
     }
     impl Drop for IngestStoreGuard {
         fn drop(&mut self) {
@@ -4444,15 +4432,15 @@ mod tests_wal_commit {
         use crate::buffer::wal_handle::{
             install_wal_handle, memory_catalog_for_test, PipelineWalHandle,
         };
-        use crate::helpers::offset_store::OffsetStore;
-        use mfd_lease::{PipelineKey, PipelinePaths};
+        use crate::helpers::resume_overlay::ResumeOverlay;
+        use mfd_identity::{PipelineKey, PipelinePaths};
 
         let key = PipelineKey::new("t", "w", "wal-commit").unwrap();
         let root = PathBuf::from(config.get_data_dir());
         let paths = PipelinePaths::disk(&root);
         let fence = mfd_wal_catalog::CatalogFence::local();
         let catalog = memory_catalog_for_test(fence);
-        let store: Arc<dyn OffsetStore> =
+        let store: Arc<dyn ResumeOverlay> =
             offsets.bytes_store().cloned().expect("test offset store");
         let handle = PipelineWalHandle::new(key.clone(), paths, catalog, store, fence);
         install_wal_handle(handle);
@@ -4483,7 +4471,7 @@ mod tests_wal_commit {
     fn setup_data_dir() -> (PathBuf, EnvGuard) {
         // NOTE: Config/Data-dir is env-backed and process-global; tests run in parallel by default.
         // Hold a global lock so concurrent tests don't stomp each other's DATA_DIR and end up opening
-        // the same sled DB concurrently (sled forbids that and returns AlreadyOpenError).
+        // the same store concurrently (fjall forbids a second writer).
         let lock = env_lock();
         let td = temp_dir();
         let old_data_dir = std::env::var("DATA_DIR").ok();
@@ -4586,7 +4574,7 @@ mod tests_wal_commit {
                 format!("synthetic-{}.parquet", first.wal_ref.segment_id),
             );
             CompactionWork {
-                pipeline: mfd_lease::PipelineKey::new("t", "w", "synthetic").unwrap(),
+                pipeline: mfd_identity::PipelineKey::new("t", "w", "synthetic").unwrap(),
                 txn,
                 entries,
             }
@@ -5504,7 +5492,7 @@ mod tests_wal_commit {
             vec![wal_ref],
             "out.parquet".into(),
         );
-        let id = mfd_lease::SegmentId::new("leftoverseg").unwrap();
+        let id = mfd_identity::SegmentId::new("leftoverseg").unwrap();
         let mut drop_row = mfd_wal_catalog::CatalogTxn::new();
         drop_row
             .delete(
