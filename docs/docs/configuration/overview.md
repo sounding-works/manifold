@@ -42,7 +42,7 @@ These flags work with any command:
 | `--log [level]` | Log output to stderr | `trace`, `debug`, `info` (default), `warn`, or `error`. See [Logging](/operations/logging). |
 | `--wal-storage <disk\|s3>` | WAL backend | Overrides `WAL_STORAGE`. See [WAL and buffering](/configuration/buffering). |
 | `--wal-s3-bucket <bucket>` | WAL bucket for `s3` | Overrides `SKIPPR_WAL_S3_BUCKET`. |
-| `--store-type fjall` | Manifold Store | Overrides `SKIPPR_STORE_TYPE`. Leftover YAML/CLI `sled` maps to `fjall`; it is not a live engine. See [Manifold Store](/configuration/manifold-store). |
+| `--store-type fjall\|slatedb` | Manifold Store | Overrides `SKIPPR_STORE_TYPE`. Default is `fjall`. `slatedb` needs `mfd.store.uri`. Leftover YAML/CLI `sled` maps to `fjall`; it is not a live engine. See [Manifold Store](/configuration/manifold-store). |
 
 `--workspace`, `--tenant`, `--storage-mode`, and `--mfd-s3-bucket` take effect with `mfd connect`, which writes them into the `mfd:` section of `mfd.yml`. Set them in the file for every other command.
 

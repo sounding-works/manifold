@@ -1306,18 +1306,53 @@ impl Config {
     pub fn configured_mfd_store(
         &self,
     ) -> Result<Option<ManifoldStoreKind>, crate::helpers::wal_storage::ConfigError> {
-        if let Some(store) = self
-            .mfd
-            .as_ref()
-            .and_then(|mfd| mfd.store.as_ref())
-        {
-            return Ok(Some(store.kind));
+        Ok(self.mfd_store_spec()?.map(|store| store.kind))
+    }
+
+    /// S4: explicit YAML/env kind, else fjall.
+    pub fn resolved_manifold_store_kind(
+        &self,
+    ) -> Result<ManifoldStoreKind, crate::helpers::wal_storage::ConfigError> {
+        match self.configured_mfd_store()? {
+            Some(kind) => Ok(kind),
+            None => Ok(ManifoldStoreKind::default_for_wal(self.get_wal_storage())),
+        }
+    }
+
+    pub fn mfd_store_spec(
+        &self,
+    ) -> Result<Option<ManifoldStore>, crate::helpers::wal_storage::ConfigError> {
+        if let Some(store) = self.mfd.as_ref().and_then(|mfd| mfd.store.as_ref()) {
+            store.validate()?;
+            return Ok(Some(store.clone()));
         }
         let from_env = std::env::var("SKIPPR_STORE_TYPE").unwrap_or_default();
         if !from_env.is_empty() {
-            return from_env.parse().map(Some);
+            let kind: ManifoldStoreKind = from_env.parse()?;
+            let spec = ManifoldStore::from_kind(kind);
+            spec.validate()?;
+            return Ok(Some(spec));
         }
         Ok(None)
+    }
+
+    pub fn iceberg_warehouses(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Some(sinks) = &self.data_sinks {
+            for entry in sinks.values() {
+                if let Some(warehouse) = entry
+                    .config
+                    .config
+                    .get("warehouse")
+                    .and_then(|value| value.as_str())
+                {
+                    if !warehouse.trim().is_empty() {
+                        out.push(warehouse.to_string());
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// S3 bucket for WAL segments. Prefer mfd.wal_s3_bucket, then env, then datalake bucket.
@@ -1847,6 +1882,9 @@ impl Config {
         }
         if let Err(err) = self.configured_mfd_store() {
             violations.push(err.to_string());
+        }
+        if let Err(err) = crate::helpers::store_open::validate_configured_store(self) {
+            violations.push(err);
         }
         if let Err(err) = self.check_pipeline_not_reserved(&self.get_pipeline_name()) {
             violations.push(err.to_string());
@@ -2383,24 +2421,20 @@ impl Config {
         info!("get_metadata: pipeline='{pipeline}' schema=manifold-store:schema/{pipeline}");
         let leftover_json = self.pipeline_metadata_object_path(&tenant, &workspace, &pipeline);
 
-        let store_dir = self.mfd_store_dir();
-        let loaded = if let Some((store, _)) = crate::helpers::offsets::live_kv_for(&store_dir) {
-            crate::helpers::schema_store::load_pipeline_schema(store.as_ref(), &pipeline)
-        } else {
-            match mfd_wal_catalog::FjallReadStore::open(&store_dir) {
-                Ok(reader) => {
-                    crate::helpers::schema_store::load_pipeline_schema(&reader, &pipeline)
-                }
-                Err(e) => {
-                    error!("Failed to open Manifold Store for schema: {e}");
-                    std::process::exit(1);
-                }
+        let loaded = match crate::helpers::store_open::open_configured_reader(self) {
+            Ok(Some(store)) => {
+                crate::helpers::schema_store::load_pipeline_schema(store.as_ref(), &pipeline)
+            }
+            Ok(None) => Ok(None),
+            Err(e) => {
+                error!("Failed to open Manifold Store for schema: {e}");
+                std::process::exit(1);
             }
         };
         match loaded {
             Ok(Some(mut pipeline_metadata)) => {
                 self.inject_flatten_flag(&mut pipeline_metadata);
-                if crate::helpers::offsets::live_kv_for(&store_dir).is_some()
+                if crate::helpers::offsets::live_kv_for_config(self).is_some()
                     && pipeline_metadata.migrate_persisted_metadata()
                 {
                     info!(
@@ -3711,10 +3745,7 @@ vector_sources:
         Config::reset_envcache();
     }
 
-    fn mfd_lake_sink(
-        table: &str,
-        namespace: &str,
-    ) -> crate::helpers::plugin_config::DataSinkEntry {
+    fn mfd_lake_sink(table: &str, namespace: &str) -> crate::helpers::plugin_config::DataSinkEntry {
         crate::helpers::plugin_config::DataSinkEntry {
             config: crate::helpers::plugin_config::PluginConfigEntry {
                 plugin_name: mfd_iceberg_catalog::ManifoldLakeConfig::PLUGIN_NAME.into(),
@@ -4008,10 +4039,8 @@ data_sinks:
         );
         std::env::set_var("SNOWFLAKE_ACCOUNT", "ACCT");
 
-        let config_path = std::env::temp_dir().join(format!(
-            "mfd-customer-style-{}.yml",
-            uuid::Uuid::new_v4()
-        ));
+        let config_path =
+            std::env::temp_dir().join(format!("mfd-customer-style-{}.yml", uuid::Uuid::new_v4()));
         std::fs::write(
             &config_path,
             r#"
@@ -4126,6 +4155,32 @@ pipelines: {}
             config.configured_mfd_store().unwrap(),
             Some(ManifoldStoreKind::Fjall)
         );
+        let slatedb: Config = serde_yaml::from_str(
+            r#"
+mfd:
+  workspace: ws
+  store:
+    type: slatedb
+pipelines: {}
+"#,
+        )
+        .unwrap();
+        assert!(slatedb.configured_mfd_store().is_err());
+        let slatedb_ok: Config = serde_yaml::from_str(
+            r#"
+mfd:
+  workspace: ws
+  store:
+    type: slatedb
+    uri: s3://acme-mfd-store/tenants/acme/prod
+pipelines: {}
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            slatedb_ok.configured_mfd_store().unwrap(),
+            Some(ManifoldStoreKind::SlateDb)
+        );
         assert!(serde_yaml::from_str::<Config>(
             r#"
 mfd:
@@ -4202,10 +4257,9 @@ schema_sinks:
         assert_eq!(on.mfd.as_ref().unwrap().perf_profile, Some(true));
         assert!(on.perf_profile_enabled());
 
-        let off: Config = serde_yaml::from_str(
-            "mfd:\n  workspace: ws\n  perf_profile: false\npipelines: {}\n",
-        )
-        .unwrap();
+        let off: Config =
+            serde_yaml::from_str("mfd:\n  workspace: ws\n  perf_profile: false\npipelines: {}\n")
+                .unwrap();
         assert_eq!(off.mfd.as_ref().unwrap().perf_profile, Some(false));
         assert!(!off.perf_profile_enabled());
     }

@@ -35,7 +35,7 @@ mfd sync [--pipeline <name>] [--once] [--output progress|text|json] [--log [LEVE
 | `--log [LEVEL]` | Off | Print logs to stderr. `--log` alone means `info`. Turning on logs hides the progress display. |
 | `--wal-storage <MODE>` | `disk` | WAL backend: `disk` or `s3`. Same as `WAL_STORAGE`. See [WAL and buffering](/configuration/buffering). |
 | `--wal-s3-bucket <BUCKET>` | State bucket | WAL bucket for `--wal-storage s3`, when `mfd.yml` does not set `mfd.wal_s3_bucket`. |
-| `--store-type <TYPE>` | `fjall` | Manifold Store engine (`fjall`) when `mfd.yml` does not set `mfd.store.type`. Leftover `sled` maps to `fjall` and is not a live engine. See [Manifold Store](/configuration/manifold-store). |
+| `--store-type <TYPE>` | `fjall` | Manifold Store engine (`fjall` or `slatedb`) when `mfd.yml` does not set `mfd.store.type`. Leftover `sled` maps to `fjall` and is not a live engine. `slatedb` needs `mfd.store.uri`. See [Manifold Store](/configuration/manifold-store). |
 
 See [CLI overview](/cli/overview) for the other global flags.
 

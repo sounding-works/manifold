@@ -62,6 +62,10 @@ mfd.Session("events")  # type: ignore[arg-type]
 # Engine storage is a typed class, not a string.
 cfg.storage("local")  # type: ignore[arg-type]
 
+# Manifold Store is a typed class, not a stringly type name.
+cfg.store("fjall")  # type: ignore[arg-type]
+cfg.store("slatedb")  # type: ignore[arg-type]
+
 # List getters return a copy, so in-place mutation is not offered.
 DataSourcePostgres(host="h", password=EnvRef("PG")).tables.append("x")  # type: ignore[union-attr]
 

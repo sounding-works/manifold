@@ -992,12 +992,7 @@ impl PySdlDocKeyedTable {
 }
 
 #[doc = "Skipper Definition Language document. `type` is the `ComputeKind` discriminant."]
-#[pyclass(
-    frozen,
-    from_py_object,
-    name = "SdlDocWindowedTable",
-    module = "mfd"
-)]
+#[pyclass(frozen, from_py_object, name = "SdlDocWindowedTable", module = "mfd")]
 #[derive(Clone, Serialize)]
 pub struct PySdlDocWindowedTable {
     #[doc = "YAML key `input`."]
@@ -1050,12 +1045,7 @@ impl PySdlDocWindowedTable {
 }
 
 #[doc = "Skipper Definition Language document. `type` is the `ComputeKind` discriminant."]
-#[pyclass(
-    frozen,
-    from_py_object,
-    name = "SdlDocStreamTableJoin",
-    module = "mfd"
-)]
+#[pyclass(frozen, from_py_object, name = "SdlDocStreamTableJoin", module = "mfd")]
 #[derive(Clone, Serialize)]
 pub struct PySdlDocStreamTableJoin {
     #[doc = "YAML key `stream`."]
@@ -1522,12 +1512,7 @@ impl PyStats {
 }
 
 #[doc = "LLM semantic-layer generation for this pipeline."]
-#[pyclass(
-    frozen,
-    from_py_object,
-    name = "SemanticLayerSettings",
-    module = "mfd"
-)]
+#[pyclass(frozen, from_py_object, name = "SemanticLayerSettings", module = "mfd")]
 #[derive(Clone, Serialize)]
 pub struct PySemanticLayerSettings {
     #[doc = "Ask an LLM to propose semantic-layer YAML from discovered schemas.\n\nYAML key `llm_enabled`."]
@@ -1926,11 +1911,7 @@ impl PyDataSourceAppleSearchAds {
     }
 }
 
-#[pyclass(
-    from_py_object,
-    name = "DataSourceBingWebmasterTools",
-    module = "mfd"
-)]
+#[pyclass(from_py_object, name = "DataSourceBingWebmasterTools", module = "mfd")]
 #[derive(Clone, Serialize)]
 pub struct PyDataSourceBingWebmasterTools {
     #[doc = "YAML key `site_url`."]
@@ -2693,11 +2674,7 @@ impl PyDataSourceGooglePageSpeed {
     }
 }
 
-#[pyclass(
-    from_py_object,
-    name = "DataSourceGoogleSearchConsole",
-    module = "mfd"
-)]
+#[pyclass(from_py_object, name = "DataSourceGoogleSearchConsole", module = "mfd")]
 #[derive(Clone, Serialize)]
 pub struct PyDataSourceGoogleSearchConsole {
     #[doc = "YAML key `site_url`."]
@@ -5833,6 +5810,56 @@ impl PyDataSinkKafka {
     }
 }
 
+#[doc = "Config for the `ManifoldLake` data sink.\nQuery and serve wrap this in `ManifoldLakeOpen` (plus `ManifoldCatalogBackend`)\ninside `IcebergCatalogSpec`, not as a standalone query backend.\nThe Manifold catalog is the only catalog: pointers live in `catalog_table`\n(a DynamoDB Iceberg catalog table). That table is not Manifold Store and\nMUST NOT be selected via `mfd.store.type`."]
+#[pyclass(from_py_object, name = "DataSinkManifoldLake", module = "mfd")]
+#[derive(Clone, Serialize)]
+pub struct PyDataSinkManifoldLake {
+    #[doc = "Iceberg warehouse root: `s3://bucket/path` or `file:///abs/path`.\n\nYAML key `warehouse`."]
+    #[pyo3(get, set)]
+    pub warehouse: String,
+    #[doc = "DynamoDB table for Iceberg catalog pointers. Not Manifold Store.\n\nYAML key `catalog_table`."]
+    #[pyo3(get, set)]
+    pub catalog_table: String,
+    #[doc = "YAML key `region`."]
+    #[pyo3(get, set)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+    #[doc = "YAML key `object_store`."]
+    #[pyo3(get, set)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub object_store: Option<PyDataSinkManifoldLakeWarehouseObjectStore>,
+    #[doc = "Iceberg namespace for sink-managed tables. Unique per `(catalog_table, table_namespace)`.\n\nYAML key `table_namespace`."]
+    #[pyo3(get, set)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub table_namespace: Option<String>,
+}
+
+#[pymethods]
+impl PyDataSinkManifoldLake {
+    #[new]
+    #[doc = "Config for the `ManifoldLake` data sink.\nQuery and serve wrap this in `ManifoldLakeOpen` (plus `ManifoldCatalogBackend`)\ninside `IcebergCatalogSpec`, not as a standalone query backend.\nThe Manifold catalog is the only catalog: pointers live in `catalog_table`\n(a DynamoDB Iceberg catalog table). That table is not Manifold Store and\nMUST NOT be selected via `mfd.store.type`.\n\nArgs:\n    warehouse: Iceberg warehouse root: `s3://bucket/path` or `file:///abs/path`.\n    catalog_table: DynamoDB table for Iceberg catalog pointers. Not Manifold Store.\n    region: YAML key `region`.\n    object_store: YAML key `object_store`.\n    table_namespace: Iceberg namespace for sink-managed tables. Unique per `(catalog_table, table_namespace)`."]
+    #[pyo3(signature = (*, warehouse, catalog_table, region = None, object_store = None, table_namespace = None))]
+    fn new(
+        warehouse: String,
+        catalog_table: String,
+        region: Option<String>,
+        object_store: Option<PyDataSinkManifoldLakeWarehouseObjectStore>,
+        table_namespace: Option<String>,
+    ) -> Self {
+        Self {
+            warehouse,
+            catalog_table,
+            region,
+            object_store,
+            table_namespace,
+        }
+    }
+
+    fn __repr__(&self) -> PyResult<String> {
+        config_repr("DataSinkManifoldLake", self)
+    }
+}
+
 #[pyclass(from_py_object, name = "DataSinkMotherduck", module = "mfd")]
 #[derive(Clone, Serialize)]
 pub struct PyDataSinkMotherduck {
@@ -6119,56 +6146,6 @@ impl PyDataSinkSftp {
 
     fn __repr__(&self) -> PyResult<String> {
         config_repr("DataSinkSftp", self)
-    }
-}
-
-#[doc = "Config for the `ManifoldLake` data sink.\nQuery and serve wrap this in `ManifoldLakeOpen` (plus `ManifoldCatalogBackend`)\ninside `IcebergCatalogSpec`, not as a standalone query backend.\nThe Manifold catalog is the only catalog: pointers live in `catalog_table`\n(a DynamoDB Iceberg catalog table). That table is not Manifold Store and\nMUST NOT be selected via `mfd.store.type`."]
-#[pyclass(from_py_object, name = "DataSinkManifoldLake", module = "mfd")]
-#[derive(Clone, Serialize)]
-pub struct PyDataSinkManifoldLake {
-    #[doc = "Iceberg warehouse root: `s3://bucket/path` or `file:///abs/path`.\n\nYAML key `warehouse`."]
-    #[pyo3(get, set)]
-    pub warehouse: String,
-    #[doc = "DynamoDB table for Iceberg catalog pointers. Not Manifold Store.\n\nYAML key `catalog_table`."]
-    #[pyo3(get, set)]
-    pub catalog_table: String,
-    #[doc = "YAML key `region`."]
-    #[pyo3(get, set)]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub region: Option<String>,
-    #[doc = "YAML key `object_store`."]
-    #[pyo3(get, set)]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub object_store: Option<PyDataSinkManifoldLakeWarehouseObjectStore>,
-    #[doc = "Iceberg namespace for sink-managed tables. Unique per `(catalog_table, table_namespace)`.\n\nYAML key `table_namespace`."]
-    #[pyo3(get, set)]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub table_namespace: Option<String>,
-}
-
-#[pymethods]
-impl PyDataSinkManifoldLake {
-    #[new]
-    #[doc = "Config for the `ManifoldLake` data sink.\nQuery and serve wrap this in `ManifoldLakeOpen` (plus `ManifoldCatalogBackend`)\ninside `IcebergCatalogSpec`, not as a standalone query backend.\nThe Manifold catalog is the only catalog: pointers live in `catalog_table`\n(a DynamoDB Iceberg catalog table). That table is not Manifold Store and\nMUST NOT be selected via `mfd.store.type`.\n\nArgs:\n    warehouse: Iceberg warehouse root: `s3://bucket/path` or `file:///abs/path`.\n    catalog_table: DynamoDB table for Iceberg catalog pointers. Not Manifold Store.\n    region: YAML key `region`.\n    object_store: YAML key `object_store`.\n    table_namespace: Iceberg namespace for sink-managed tables. Unique per `(catalog_table, table_namespace)`."]
-    #[pyo3(signature = (*, warehouse, catalog_table, region = None, object_store = None, table_namespace = None))]
-    fn new(
-        warehouse: String,
-        catalog_table: String,
-        region: Option<String>,
-        object_store: Option<PyDataSinkManifoldLakeWarehouseObjectStore>,
-        table_namespace: Option<String>,
-    ) -> Self {
-        Self {
-            warehouse,
-            catalog_table,
-            region,
-            object_store,
-            table_namespace,
-        }
-    }
-
-    fn __repr__(&self) -> PyResult<String> {
-        config_repr("DataSinkManifoldLake", self)
     }
 }
 
@@ -6504,6 +6481,9 @@ pub fn extract_data_sink_config(obj: &Bound<'_, PyAny>) -> PyResult<PluginConfig
     if let Ok(config) = obj.cast::<PyDataSinkKafka>() {
         return plugin_entry("Kafka", &*config.borrow());
     }
+    if let Ok(config) = obj.cast::<PyDataSinkManifoldLake>() {
+        return plugin_entry("ManifoldLake", &*config.borrow());
+    }
     if let Ok(config) = obj.cast::<PyDataSinkMotherduck>() {
         return plugin_entry("Motherduck", &*config.borrow());
     }
@@ -6518,9 +6498,6 @@ pub fn extract_data_sink_config(obj: &Bound<'_, PyAny>) -> PyResult<PluginConfig
     }
     if let Ok(config) = obj.cast::<PyDataSinkSftp>() {
         return plugin_entry("Sftp", &*config.borrow());
-    }
-    if let Ok(config) = obj.cast::<PyDataSinkManifoldLake>() {
-        return plugin_entry("ManifoldLake", &*config.borrow());
     }
     if let Ok(config) = obj.cast::<PyDataSinkSnowflake>() {
         return plugin_entry("Snowflake", &*config.borrow());
@@ -6618,12 +6595,12 @@ pub fn register_generated_classes(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyDataSinkFile>()?;
     m.add_class::<PyDataSinkGcs>()?;
     m.add_class::<PyDataSinkKafka>()?;
+    m.add_class::<PyDataSinkManifoldLake>()?;
     m.add_class::<PyDataSinkMotherduck>()?;
     m.add_class::<PyDataSinkPostgres>()?;
     m.add_class::<PyDataSinkRedshift>()?;
     m.add_class::<PyDataSinkS3>()?;
     m.add_class::<PyDataSinkSftp>()?;
-    m.add_class::<PyDataSinkManifoldLake>()?;
     m.add_class::<PyDataSinkSnowflake>()?;
     m.add_class::<PyDataSinkStdout>()?;
     m.add_class::<PyDataSinkSynapse>()?;
@@ -6755,12 +6732,12 @@ pub fn register_generated_classes(m: &Bound<'_, PyModule>) -> PyResult<()> {
             m.py().get_type::<PyDataSinkFile>().into_any(),
             m.py().get_type::<PyDataSinkGcs>().into_any(),
             m.py().get_type::<PyDataSinkKafka>().into_any(),
+            m.py().get_type::<PyDataSinkManifoldLake>().into_any(),
             m.py().get_type::<PyDataSinkMotherduck>().into_any(),
             m.py().get_type::<PyDataSinkPostgres>().into_any(),
             m.py().get_type::<PyDataSinkRedshift>().into_any(),
             m.py().get_type::<PyDataSinkS3>().into_any(),
             m.py().get_type::<PyDataSinkSftp>().into_any(),
-            m.py().get_type::<PyDataSinkManifoldLake>().into_any(),
             m.py().get_type::<PyDataSinkSnowflake>().into_any(),
             m.py().get_type::<PyDataSinkStdout>().into_any(),
             m.py().get_type::<PyDataSinkSynapse>().into_any(),

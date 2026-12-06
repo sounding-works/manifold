@@ -1,13 +1,13 @@
 ---
 title: Manifold Store
-description: Local KV for resume positions, WAL catalog, stream state, shredded schema, and the DDL journal. Durable engine is fjall on DATA_DIR.
+description: Local KV for resume positions, WAL catalog, stream state, shredded schema, and the DDL journal. Default engine is fjall on DATA_DIR; slatedb is object-store KV when you set type explicitly.
 ---
 
 # Manifold Store
 
 Manifold Store is the local key-value store on the writer host. Payload bytes stay in WAL `.seg` files or S3 objects. The store is the authority for which segments are live, how far each source has got, what the pipeline schema is, which migrations have applied, and where keyed aggregates have reached.
 
-There is no remote table that other nodes consult. One process writes a `DATA_DIR`. Ephemeral hosts without a durable `DATA_DIR` are unsupported. DynamoDB is not Manifold Store. ManifoldLake may still use a DynamoDB *Iceberg catalog table* via destination config. Never set `mfd.store.type` to pick that catalog.
+There is no remote table that other nodes consult. One process writes the store. Fjall needs a durable `DATA_DIR`. SlateDB can keep catalog on object storage so the ingest host can be thrown away. DynamoDB is not Manifold Store. ManifoldLake may still use a DynamoDB *Iceberg catalog table* via destination config. Never set `mfd.store.type` to pick that catalog.
 
 ## What lives where
 
@@ -20,7 +20,7 @@ There is no remote table that other nodes consult. One process writes a `DATA_DI
 | `stream_state` | Materialised aggregate checkpoint and WAL cursor in one transaction | [Materialised views](/concepts/materialised-views) |
 | `store_meta` | Format version, leftover `sled` copy cursor, snapshot sequence | Open, recovery |
 
-WAL payloads are **not** in the KV. Optional store snapshots (`SKIPPR_S3_BUCKET`) are best-effort and must not fail ingest. Recovery opens the live fjall log. It does not restore from a snapshot.
+WAL payloads are **not** in the KV. Optional fjall store snapshots (`SKIPPR_S3_BUCKET`) are best-effort and must not fail ingest. Recovery opens the live engine log (fjall on disk, or SlateDB against the Store URI). It does not restore from a fjall snapshot dump.
 
 ## How the jobs use it
 
@@ -34,7 +34,11 @@ WAL payloads are **not** in the KV. Optional store snapshots (`SKIPPR_S3_BUCKET`
 
 ## Backend
 
-The live engine is **fjall** under `{DATA_DIR}/manifold-store`. Leftover YAML `mfd.store.type=sled` maps to fjall. An on-disk `{DATA_DIR}/db` directory from that leftover engine is copied into fjall on start, then archived. `mfd.store.type=dynamodb` fails closed.
+The default engine is **fjall** under `{DATA_DIR}/manifold-store`. `type: slatedb` is the object-store engine; it needs `mfd.store.uri`. Leftover YAML `mfd.store.type=sled` maps to fjall. An on-disk `{DATA_DIR}/db` directory from that leftover engine is copied into fjall on start, then archived. A slatedb `DATA_DIR` with leftover sled fail-closes — migrate on fjall first. `mfd.store.type=dynamodb` fails closed.
+
+One live engine per `DATA_DIR`. If `{DATA_DIR}/manifold-store/fjall` exists and type is `slatedb` (or a SlateDB prefix is already live and type is `fjall`), startup fail-closes. There is no migrate between fjall and slatedb in this release.
+
+`file://` Store URIs are for laptops and tests. Production is S3 or R2. The Store URI may share the WAL **bucket**. It must not equal or nest with `{tenant}/{workspace}/{pipeline}/segments/`, and it must not share the Iceberg warehouse prefix.
 
 Tests may use an in-memory store. That is not a production engine.
 
@@ -76,9 +80,31 @@ cfg.save()
 
 :::
 
+Hosted Store on object storage (`type: slatedb` is required; default stays fjall):
+
+::: code-group
+
+```yaml [YAML]
+mfd:
+  wal_s3_bucket: acme-mfd-wal
+  store:
+    type: slatedb
+    uri: s3://acme-mfd-store/tenants/acme/prod
+```
+
+```python [Python]
+from mfd import Config, SlateDbStore
+
+cfg = Config.discover()
+cfg.store(SlateDbStore(uri="s3://acme-mfd-store/tenants/acme/prod"))
+cfg.save()
+```
+
+:::
+
 ## After a crash
 
-Open ignores optional store snapshots and replays the local fjall log. If a resume row is missing but the WAL still has the batch, the next run rebuilds progress from the WAL.
+Open ignores optional fjall store snapshots and replays the live engine log. If a resume row is missing but the WAL still has the batch, the next run rebuilds progress from the WAL.
 
 If both the WAL and the store are gone, the pipeline starts from the beginning of the source.
 
@@ -88,10 +114,11 @@ A second **writer** process against the same `DATA_DIR` fail-closes. Extra **rea
 
 | Key | Values | Description |
 |---|---|---|
-| `mfd.store.type` / `SKIPPR_STORE_TYPE` / `--store-type` | `fjall` (default) | Local engine. Leftover `sled` maps to `fjall`. `dynamodb` is an error |
+| `mfd.store.type` / `SKIPPR_STORE_TYPE` / `--store-type` | `fjall` (default), `slatedb` | Local fjall, or SlateDB on object storage. Leftover `sled` maps to `fjall`. `dynamodb` is an error |
+| `mfd.store.uri` | `s3://…` or `file://…` | Required when type is `slatedb`. `file://` is dev/test; production is S3/R2 |
 | `WAL_STORAGE` | `disk`, `s3` | See [WAL and buffering](/configuration/buffering) |
 | `SKIPPR_WAL_S3_BUCKET` | bucket | Dedicated WAL bucket when `WAL_STORAGE=s3` |
-| `SKIPPR_S3_BUCKET` | bucket | Optional store snapshots only |
+| `SKIPPR_S3_BUCKET` | bucket | Optional fjall store snapshots only |
 
 ## Next steps
 

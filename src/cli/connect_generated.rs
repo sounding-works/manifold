@@ -139,6 +139,8 @@ pub enum DataSinkKindCmd {
     Gcs(DataSinkGcsArgs),
     #[command(name = "kafka")]
     Kafka(DataSinkKafkaArgs),
+    #[command(name = "manifold-lake")]
+    ManifoldLake(DataSinkManifoldLakeArgs),
     #[command(name = "motherduck")]
     Motherduck(DataSinkMotherduckArgs),
     #[command(name = "postgres")]
@@ -149,8 +151,6 @@ pub enum DataSinkKindCmd {
     S3(DataSinkS3Args),
     #[command(name = "sftp")]
     Sftp(DataSinkSftpArgs),
-    #[command(name = "mfd-lake")]
-    ManifoldLake(DataSinkManifoldLakeArgs),
     #[command(name = "snowflake")]
     Snowflake(DataSinkSnowflakeArgs),
     #[command(name = "stdout")]
@@ -2717,6 +2717,52 @@ impl DataSinkKafkaArgs {
 }
 
 #[derive(Parser, Clone, PartialEq, Default, Serialize)]
+pub struct DataSinkManifoldLakeArgs {
+    #[arg(long)]
+    #[serde(skip)]
+    pub pipeline: Option<String>,
+    #[arg(long)]
+    #[serde(skip)]
+    pub name: Option<String>,
+    #[arg(long)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warehouse: Option<String>,
+    #[arg(long)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub catalog_table: Option<String>,
+    #[arg(long)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+    #[arg(long)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub object_store_type: Option<String>,
+    #[arg(long)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub object_store_endpoint: Option<String>,
+    #[arg(long)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub object_store_region: Option<String>,
+    #[arg(long)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub object_store_access_key_id: Option<String>,
+    #[arg(long)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub object_store_secret_access_key: Option<String>,
+    #[arg(long)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub object_store_path_style: Option<String>,
+    #[arg(long)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub table_namespace: Option<String>,
+}
+
+impl DataSinkManifoldLakeArgs {
+    pub fn to_yaml_map(&self) -> BTreeMap<String, serde_yaml::Value> {
+        crate::connect::yaml_map_from_serialize(self)
+    }
+}
+
+#[derive(Parser, Clone, PartialEq, Default, Serialize)]
 pub struct DataSinkMotherduckArgs {
     #[arg(long)]
     #[serde(skip)]
@@ -2887,52 +2933,6 @@ pub struct DataSinkSftpArgs {
 }
 
 impl DataSinkSftpArgs {
-    pub fn to_yaml_map(&self) -> BTreeMap<String, serde_yaml::Value> {
-        crate::connect::yaml_map_from_serialize(self)
-    }
-}
-
-#[derive(Parser, Clone, PartialEq, Default, Serialize)]
-pub struct DataSinkManifoldLakeArgs {
-    #[arg(long)]
-    #[serde(skip)]
-    pub pipeline: Option<String>,
-    #[arg(long)]
-    #[serde(skip)]
-    pub name: Option<String>,
-    #[arg(long)]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub warehouse: Option<String>,
-    #[arg(long)]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub catalog_table: Option<String>,
-    #[arg(long)]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub region: Option<String>,
-    #[arg(long)]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub object_store_type: Option<String>,
-    #[arg(long)]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub object_store_endpoint: Option<String>,
-    #[arg(long)]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub object_store_region: Option<String>,
-    #[arg(long)]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub object_store_access_key_id: Option<String>,
-    #[arg(long)]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub object_store_secret_access_key: Option<String>,
-    #[arg(long)]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub object_store_path_style: Option<String>,
-    #[arg(long)]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub table_namespace: Option<String>,
-}
-
-impl DataSinkManifoldLakeArgs {
     pub fn to_yaml_map(&self) -> BTreeMap<String, serde_yaml::Value> {
         crate::connect::yaml_map_from_serialize(self)
     }
@@ -3218,6 +3218,9 @@ impl ConnectRoleCmd {
                 kind: DataSinkKindCmd::Kafka(_),
             } => ConnectPlugin::DataSinkKafka,
             Self::DataSink {
+                kind: DataSinkKindCmd::ManifoldLake(_),
+            } => ConnectPlugin::DataSinkManifoldLake,
+            Self::DataSink {
                 kind: DataSinkKindCmd::Motherduck(_),
             } => ConnectPlugin::DataSinkMotherduck,
             Self::DataSink {
@@ -3232,9 +3235,6 @@ impl ConnectRoleCmd {
             Self::DataSink {
                 kind: DataSinkKindCmd::Sftp(_),
             } => ConnectPlugin::DataSinkSftp,
-            Self::DataSink {
-                kind: DataSinkKindCmd::ManifoldLake(_),
-            } => ConnectPlugin::DataSinkManifoldLake,
             Self::DataSink {
                 kind: DataSinkKindCmd::Snowflake(_),
             } => ConnectPlugin::DataSinkSnowflake,
@@ -3414,6 +3414,9 @@ impl ConnectRoleCmd {
                 kind: DataSinkKindCmd::Kafka(args),
             } => args.pipeline.as_deref(),
             Self::DataSink {
+                kind: DataSinkKindCmd::ManifoldLake(args),
+            } => args.pipeline.as_deref(),
+            Self::DataSink {
                 kind: DataSinkKindCmd::Motherduck(args),
             } => args.pipeline.as_deref(),
             Self::DataSink {
@@ -3427,9 +3430,6 @@ impl ConnectRoleCmd {
             } => args.pipeline.as_deref(),
             Self::DataSink {
                 kind: DataSinkKindCmd::Sftp(args),
-            } => args.pipeline.as_deref(),
-            Self::DataSink {
-                kind: DataSinkKindCmd::ManifoldLake(args),
             } => args.pipeline.as_deref(),
             Self::DataSink {
                 kind: DataSinkKindCmd::Snowflake(args),
@@ -3610,6 +3610,9 @@ impl ConnectRoleCmd {
                 kind: DataSinkKindCmd::Kafka(args),
             } => args.name.as_deref(),
             Self::DataSink {
+                kind: DataSinkKindCmd::ManifoldLake(args),
+            } => args.name.as_deref(),
+            Self::DataSink {
                 kind: DataSinkKindCmd::Motherduck(args),
             } => args.name.as_deref(),
             Self::DataSink {
@@ -3623,9 +3626,6 @@ impl ConnectRoleCmd {
             } => args.name.as_deref(),
             Self::DataSink {
                 kind: DataSinkKindCmd::Sftp(args),
-            } => args.name.as_deref(),
-            Self::DataSink {
-                kind: DataSinkKindCmd::ManifoldLake(args),
             } => args.name.as_deref(),
             Self::DataSink {
                 kind: DataSinkKindCmd::Snowflake(args),
@@ -3806,6 +3806,9 @@ impl ConnectRoleCmd {
                 kind: DataSinkKindCmd::Kafka(args),
             } => args.to_yaml_map(),
             Self::DataSink {
+                kind: DataSinkKindCmd::ManifoldLake(args),
+            } => args.to_yaml_map(),
+            Self::DataSink {
                 kind: DataSinkKindCmd::Motherduck(args),
             } => args.to_yaml_map(),
             Self::DataSink {
@@ -3819,9 +3822,6 @@ impl ConnectRoleCmd {
             } => args.to_yaml_map(),
             Self::DataSink {
                 kind: DataSinkKindCmd::Sftp(args),
-            } => args.to_yaml_map(),
-            Self::DataSink {
-                kind: DataSinkKindCmd::ManifoldLake(args),
             } => args.to_yaml_map(),
             Self::DataSink {
                 kind: DataSinkKindCmd::Snowflake(args),

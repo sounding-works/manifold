@@ -28,7 +28,7 @@ pub struct Cli {
     /// Dedicated S3 bucket for WAL segments (also SKIPPR_WAL_S3_BUCKET env)
     #[arg(long, global = true)]
     pub wal_s3_bucket: Option<String>,
-    /// ManifoldStore backend: fjall (default). Leftover `sled` maps to fjall. `dynamodb` is not Manifold Store (also SKIPPR_STORE_TYPE)
+    /// ManifoldStore backend: fjall (default) or slatedb. Leftover `sled` maps to fjall. `dynamodb` is not Manifold Store (also SKIPPR_STORE_TYPE)
     #[arg(long, global = true, value_enum)]
     pub store_type: Option<ManifoldStoreKind>,
     /// mfd.workspace
