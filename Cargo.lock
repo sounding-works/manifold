@@ -8110,6 +8110,7 @@ dependencies = [
  "futures",
  "hex",
  "md5",
+ "mfd-cdc",
  "mfd-object-writer",
  "mfd-runtime-sdk",
  "parquet 59.3.1",
