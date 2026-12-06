@@ -16,7 +16,8 @@ use mfd_runtime_sdk::helpers::configuration::{runtime_child_config, Config};
 use mfd_runtime_sdk::helpers::snapshot_chunk::snapshot_batch_rows;
 use mfd_runtime_sdk::helpers::sql_ident::quote_pg_ident;
 use mfd_runtime_sdk::plugins::cdc::{
-    before_image, source_capabilities, BeforeImage, MutationKind, PostgresCheckpoint, WalRowMeta,
+    before_image, source_capabilities, BeforeImage, MutationKind, OrderToken, PostgresCheckpoint,
+    WalRowMeta,
 };
 use mfd_runtime_sdk::plugins::{
     DataSource, SourceCdcMode, SourceExecutionContract, SourceOnceContract,
@@ -243,7 +244,7 @@ impl DataSourcePostgresPlugin {
         vec![WalRowMeta::new(
             MutationKind::Snapshot,
             lsn_id.to_vec(),
-            mfd_cdc::OrderToken::new(lsn_id.to_vec()).unwrap(),
+            OrderToken::new(lsn_id.to_vec()).unwrap(),
         )]
     }
 
@@ -265,11 +266,7 @@ impl DataSourcePostgresPlugin {
         let data = encode_arrow_ipc(&batch)?;
         let bytes = data.len();
         let lsn_id = lsn.to_be_bytes().to_vec();
-        let mut meta = WalRowMeta::new(
-            mutation,
-            lsn_id.clone(),
-            mfd_cdc::OrderToken::new(lsn_id).unwrap(),
-        );
+        let mut meta = WalRowMeta::new(mutation, lsn_id.clone(), OrderToken::new(lsn_id).unwrap());
         if let Some(before) = before {
             meta = meta.with_before(before);
         }
@@ -518,7 +515,7 @@ impl DataSourcePostgresPlugin {
             let meta = WalRowMeta::new(
                 MutationKind::Snapshot,
                 lsn_id.clone(),
-                mfd_cdc::OrderToken::new(lsn_id.clone()).unwrap(),
+                OrderToken::new(lsn_id.clone()).unwrap(),
             );
             snapshot::copy_tables(
                 &conn_str,

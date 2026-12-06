@@ -21,7 +21,8 @@ use mfd_runtime_sdk::helpers::snapshot_chunk::{
 };
 use mfd_runtime_sdk::helpers::sql_ident::quote_mysql_ident;
 use mfd_runtime_sdk::plugins::cdc::{
-    before_image, source_capabilities, BeforeImage, MutationKind, MysqlCheckpoint, WalRowMeta,
+    before_image, source_capabilities, BeforeImage, MutationKind, MysqlCheckpoint, OrderToken,
+    WalRowMeta,
 };
 use mfd_runtime_sdk::plugins::{
     DataSource, SourceCdcMode, SourceExecutionContract, SourceOnceContract,
@@ -585,11 +586,7 @@ impl DataSourceMysqlPlugin {
         order_token: Vec<u8>,
         before: Option<BeforeImage>,
     ) -> Vec<WalRowMeta> {
-        let mut meta = WalRowMeta::new(
-            mutation,
-            event_id,
-            mfd_cdc::OrderToken::new(order_token).unwrap(),
-        );
+        let mut meta = WalRowMeta::new(mutation, event_id, OrderToken::new(order_token).unwrap());
         if let Some(before) = before {
             meta = meta.with_before(before);
         }
@@ -675,7 +672,7 @@ impl DataSourceMysqlPlugin {
         let meta = WalRowMeta::new(
             MutationKind::Snapshot,
             anchor_event_id,
-            mfd_cdc::OrderToken::new(anchor_token).unwrap(),
+            OrderToken::new(anchor_token).unwrap(),
         );
         for table_fq in &tables {
             let parts: Vec<&str> = table_fq.splitn(2, '.').collect();
@@ -958,7 +955,7 @@ impl DataSourceMysqlPlugin {
                 Some(WalRowMeta::new(
                     MutationKind::Snapshot,
                     table_fq.as_bytes().to_vec(),
-                    mfd_cdc::OrderToken::new(table_fq.as_bytes().to_vec()).unwrap(),
+                    OrderToken::new(table_fq.as_bytes().to_vec()).unwrap(),
                 ))
             } else {
                 None
@@ -1275,7 +1272,7 @@ mod tests {
             Some(vec![WalRowMeta::new(
                 MutationKind::Snapshot,
                 b"snap".to_vec(),
-                mfd_cdc::OrderToken::new(vec![0; 8]).unwrap(),
+                OrderToken::new(vec![0; 8]).unwrap(),
             )]),
         )
         .unwrap()];

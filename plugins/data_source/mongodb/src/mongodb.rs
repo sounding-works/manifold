@@ -12,7 +12,7 @@ use tracing::{info, warn};
 
 use crate::helpers::plugin_config::PluginConfigEntry;
 use mfd_runtime_sdk::plugins::cdc::{
-    source_capabilities, MongodbCheckpoint, MutationKind, WalRowMeta,
+    source_capabilities, MongodbCheckpoint, MutationKind, OrderToken, WalRowMeta,
 };
 use mfd_runtime_sdk::plugins::{
     DataSource, SourceCdcMode, SourceExecutionContract, SourceOnceContract,
@@ -137,7 +137,7 @@ impl DataSourceMongodbPlugin {
                 Some(vec![WalRowMeta::new(
                     MutationKind::Snapshot,
                     id_hash,
-                    mfd_cdc::OrderToken::new(anchor.to_vec()).unwrap(),
+                    OrderToken::new(anchor.to_vec()).unwrap(),
                 )])
             } else {
                 None
@@ -333,7 +333,7 @@ impl DataSourceMongodbPlugin {
                 cdc_rows: Some(vec![WalRowMeta::new(
                     mutation,
                     event_id,
-                    mfd_cdc::OrderToken::new(order_token).unwrap(),
+                    OrderToken::new(order_token).unwrap(),
                 )]),
             };
 

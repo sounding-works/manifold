@@ -24,6 +24,9 @@ class HostDependencyBoundaryTests(unittest.TestCase):
             check_host.ALLOWED_HOST_PLUGIN_PREFIX_PACKAGES,
         )
 
+    def test_plugin_crates_do_not_call_mfd_cdc_without_the_crate(self) -> None:
+        self.assertEqual(check_host.collect_unlinked_mfd_cdc_violations(), [])
+
 
 if __name__ == "__main__":
     unittest.main()

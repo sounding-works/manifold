@@ -139,13 +139,36 @@ def collect_plugin_source_violations() -> list[str]:
     return violations
 
 
+def collect_unlinked_mfd_cdc_violations() -> list[str]:
+    """Plugin crates that mention `mfd_cdc::` must declare `mfd-cdc` in Cargo.toml.
+
+    CDC sources take `OrderToken` from `mfd_runtime_sdk::plugins::cdc`. A
+    `mfd_cdc::` path without the crate is an unlinked compile (CI regression
+    plugin subset). `plugins/shared` is included by crates that already depend
+    on `mfd-cdc`.
+    """
+    violations = []
+    for manifest_path in PLUGIN_MANIFESTS:
+        text = manifest_path.read_text(encoding="utf-8")
+        if "[package]" not in text:
+            continue
+        if re.search(r"(?m)^\s*mfd-cdc(?:\.workspace|\s*=)", text):
+            continue
+        for source_path in manifest_path.parent.rglob("*.rs"):
+            src = source_path.read_text(encoding="utf-8", errors="ignore")
+            if "mfd_cdc::" in src:
+                violations.append(str(source_path.relative_to(REPO_ROOT)))
+    return violations
+
+
 def main() -> int:
     leaked_default = collect_leaked_host_packages(widest_features=False)
     leaked_widest = collect_leaked_host_packages(widest_features=True)
     manifest_violations = collect_plugin_manifest_violations()
     source_violations = collect_plugin_source_violations()
+    unlinked_cdc = collect_unlinked_mfd_cdc_violations()
 
-    if leaked_default or leaked_widest or manifest_violations or source_violations:
+    if leaked_default or leaked_widest or manifest_violations or source_violations or unlinked_cdc:
         print(
             "host/plugin dependency boundary violated:",
             file=sys.stderr,
@@ -178,6 +201,13 @@ def main() -> int:
             )
             for violation in source_violations:
                 print(f"    - {violation}", file=sys.stderr)
+        if unlinked_cdc:
+            print(
+                "  plugin sources that mention `mfd_cdc::` must depend on `mfd-cdc` (else use `mfd_runtime_sdk::plugins::cdc`):",
+                file=sys.stderr,
+            )
+            for path in unlinked_cdc:
+                print(f"    - {path}", file=sys.stderr)
         return 1
 
     print(
