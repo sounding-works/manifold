@@ -7,6 +7,7 @@ All notable changes to this project will be documented in this file.
 ### Added
 
 - `SlateDbManifoldStore` is a third `ManifoldStore` engine (`mfd.store.type: slatedb` plus `uri`). Default remains fjall. Python `SlateDbStore(uri=...)` sits next to `FjallStore()`.
+- One Manifold Store use/failure suite runs on memory, fjall, and SlateDB (`InMemory` and `file://`). SlateDB product E2E is File→Duckdb on `file://` and on R2.
 
 ### Changed
 

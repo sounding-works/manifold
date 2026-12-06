@@ -123,7 +123,7 @@ S3 WAL is payload durability, not Manifold Store coordination. Plugin ACK does n
 
 ## DST
 
-Every family: fence/CAS/prefix; schema shred byte-size + reconstruct; stream_state cursor atomicity + reclaim-hold; before/during/after txn crash drop+reopen; snapshot written but recover from **log**; sled concurrent migrate; metadata.json local + S3 import including checksum-mismatch fail-closed; `dynamodb` store type fails closed; leftover `type: sled` maps to fjall; slatedb fence/CAS/prefix/pin/reopen cells; no `leases` family; no shard keys. No `SLATEDB_*` impl env knobs.
+Every family: fence/CAS/prefix; schema shred byte-size + reconstruct; stream_state cursor atomicity + reclaim-hold; before/during/after txn crash drop+reopen; snapshot written but recover from **log**; sled concurrent migrate; metadata.json local + S3 import including checksum-mismatch fail-closed; `dynamodb` store type fails closed; leftover `type: sled` maps to fjall. **One** `assert_mfd_store_full` / `assert_mfd_store_durable` suite on memory, fjall, slatedb InMemory, and slatedb `file://`. Product E2E: fjall is the default engine on existing jobs; slatedb File→Duckdb `file://` smoke plus Store-on-R2. no `leases` family; no shard keys. No `SLATEDB_*` impl env knobs.
 
 ## Out of this ticket
 

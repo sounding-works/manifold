@@ -5,8 +5,7 @@ mod error;
 mod fjall_kv;
 mod key;
 mod kv;
-#[cfg(test)]
-mod kv_conformance;
+mod kv_suite;
 mod memory_kv;
 mod row;
 mod slatedb_kv;
@@ -16,6 +15,10 @@ mod store_uri;
 mod txn;
 
 pub mod conformance;
+pub use kv_suite::{
+    assert_mfd_store_conformance, assert_mfd_store_durable, assert_mfd_store_full,
+    assert_stale_fence_rejected,
+};
 
 pub use apply::validate_put;
 pub use error::CatalogError;
@@ -34,7 +37,7 @@ pub use row::{
     LegacySliceRow, PayloadLocation, PutCond, SegmentIndexRow, SegmentRow, SeqRow, SliceBitmap,
     SliceDirEntry, FORMAT_VERSION,
 };
-pub use slatedb_kv::{SlateDbManifoldStore, SlateDbReadStore};
+pub use slatedb_kv::{SlateDbManifoldStore, SlateDbMemoryBackend, SlateDbReadStore};
 pub use sled_migrate::{
     lookup_miss_in_sled, migrate_sled_db, migrate_sled_db_step, MigrateStatus, SLED_TREES,
 };
@@ -63,8 +66,14 @@ mod tests {
         let store = MemoryWalCatalog::new();
         let f = fence();
         store.set_writer_fence(f.owner, f.epoch);
-        conformance::assert_wal_catalog_conformance(&store, f);
-        kv_conformance::assert_mfd_store_conformance(&store, f);
+        assert_mfd_store_full(&store, f);
+    }
+
+    #[test]
+    fn memory_kv_conformance() {
+        let f = fence();
+        let store = MemoryManifoldStore::open(f);
+        assert_mfd_store_full(&store, f);
     }
 
     #[test]
@@ -125,167 +134,57 @@ mod tests {
     }
 
     #[test]
-    fn slatedb_conformance() {
-        let object_store: std::sync::Arc<dyn object_store::ObjectStore> =
-            std::sync::Arc::new(object_store::memory::InMemory::new());
-        let f = fence();
-        let store = SlateDbManifoldStore::open(object_store, unique_slate_prefix(), f).unwrap();
-        conformance::assert_wal_catalog_conformance(&store, f);
-        kv_conformance::assert_mfd_store_conformance(&store, f);
-        kv_conformance::assert_stale_fence_rejected(
-            &store,
-            f,
-            CatalogFence {
-                owner: mfd_lease::NodeId::generate(),
-                epoch: mfd_lease::LeaseEpoch::new(99),
-            },
-        );
-        ManifoldStore::flush_durable(&store).unwrap();
-    }
-
-    #[test]
-    fn slatedb_second_writer_is_fenced() {
+    fn slatedb_memory_conformance() {
         let object_store: std::sync::Arc<dyn object_store::ObjectStore> =
             std::sync::Arc::new(object_store::memory::InMemory::new());
         let prefix = unique_slate_prefix();
         let f = fence();
-        let first =
+        let store =
             SlateDbManifoldStore::open(std::sync::Arc::clone(&object_store), &prefix, f).unwrap();
-        ManifoldStore::commit(
-            &first,
-            &[KvOp::Put {
-                key: StoreFamily::Offsets.key(b"w1"),
-                value: b"a".to_vec(),
-            }],
-            f,
-        )
-        .unwrap();
-        match SlateDbManifoldStore::open(std::sync::Arc::clone(&object_store), &prefix, f) {
-            Ok(second) => {
-                let commit_err = ManifoldStore::commit(
-                    &first,
-                    &[KvOp::Put {
-                        key: StoreFamily::Offsets.key(b"w1"),
-                        value: b"stale".to_vec(),
-                    }],
-                    f,
-                );
-                let flush_err = ManifoldStore::flush_durable(&first);
-                assert!(
-                    matches!(commit_err, Err(CatalogError::Fenced))
-                        || matches!(flush_err, Err(CatalogError::Fenced)),
-                    "second Db::open must fence the previous writer, commit={commit_err:?} flush={flush_err:?}"
-                );
-                ManifoldStore::commit(
-                    &second,
-                    &[KvOp::Put {
-                        key: StoreFamily::Offsets.key(b"w2"),
-                        value: b"b".to_vec(),
-                    }],
-                    f,
+        assert_mfd_store_full(&store, f);
+        drop(store);
+        assert_mfd_store_durable(
+            || {
+                Box::new(
+                    SlateDbManifoldStore::open(std::sync::Arc::clone(&object_store), &prefix, f)
+                        .unwrap(),
                 )
-                .unwrap();
-            }
-            Err(err) => {
-                assert!(
-                    matches!(err, CatalogError::Fenced | CatalogError::Io(_)),
-                    "second writer must fail closed, got {err}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn slatedb_pin_isolation() {
-        let object_store: std::sync::Arc<dyn object_store::ObjectStore> =
-            std::sync::Arc::new(object_store::memory::InMemory::new());
-        let f = fence();
-        let store = SlateDbManifoldStore::open(object_store, unique_slate_prefix(), f).unwrap();
-        let key = StoreFamily::StoreMeta.key(b"pin");
-        ManifoldStore::commit(
-            &store,
-            &[KvOp::Put {
-                key: key.clone(),
-                value: b"before".to_vec(),
-            }],
-            f,
-        )
-        .unwrap();
-        let pin = store.pin().unwrap();
-        ManifoldStore::commit(
-            &store,
-            &[KvOp::Put {
-                key: key.clone(),
-                value: b"after".to_vec(),
-            }],
-            f,
-        )
-        .unwrap();
-        assert_eq!(
-            pin.get(&key).unwrap().as_deref(),
-            Some(b"before".as_slice())
-        );
-        assert_eq!(
-            ManifoldStoreRead::get(&store, &key).unwrap().as_deref(),
-            Some(b"after".as_slice())
-        );
-    }
-
-    #[test]
-    fn slatedb_flush_durable_visible_to_new_reader() {
-        let object_store: std::sync::Arc<dyn object_store::ObjectStore> =
-            std::sync::Arc::new(object_store::memory::InMemory::new());
-        let prefix = unique_slate_prefix();
-        let f = fence();
-        let key = StoreFamily::Catalog.key(b"wal#seq");
-        {
-            let writer =
+            },
+            || {
                 SlateDbManifoldStore::open(std::sync::Arc::clone(&object_store), &prefix, f)
-                    .unwrap();
-            ManifoldStore::commit(
-                &writer,
-                &[KvOp::Put {
-                    key: key.clone(),
-                    value: b"v1".to_vec(),
-                }],
-                f,
-            )
-            .unwrap();
-            ManifoldStore::flush_durable(&writer).unwrap();
-        }
-        let reader = SlateDbReadStore::open(std::sync::Arc::clone(&object_store), &prefix).unwrap();
-        assert_eq!(
-            ManifoldStoreRead::get(&reader, &key).unwrap().as_deref(),
-            Some(b"v1".as_slice())
+                    .map(|s| Box::new(s) as Box<dyn ManifoldStore>)
+            },
+            || {
+                SlateDbReadStore::open(std::sync::Arc::clone(&object_store), &prefix)
+                    .map(|s| std::sync::Arc::new(s) as std::sync::Arc<dyn ManifoldStoreRead>)
+            },
+            f,
         );
     }
 
     #[test]
-    fn slatedb_reopen_same_prefix_reads_flushed_keys() {
-        let object_store: std::sync::Arc<dyn object_store::ObjectStore> =
-            std::sync::Arc::new(object_store::memory::InMemory::new());
-        let prefix = unique_slate_prefix();
+    fn slatedb_file_conformance() {
+        let root = tempfile::tempdir().unwrap();
+        let uri = format!("file://{}/slatedb", root.path().display());
         let f = fence();
-        let key = StoreFamily::Offsets.key(b"ns-part");
-        {
-            let store =
-                SlateDbManifoldStore::open(std::sync::Arc::clone(&object_store), &prefix, f)
-                    .unwrap();
-            ManifoldStore::commit(
-                &store,
-                &[KvOp::Put {
-                    key: key.clone(),
-                    value: b"one".to_vec(),
-                }],
-                f,
-            )
-            .unwrap();
-            ManifoldStore::flush_durable(&store).unwrap();
-        }
-        let store = SlateDbManifoldStore::open(object_store, &prefix, f).unwrap();
-        assert_eq!(
-            ManifoldStoreRead::get(&store, &key).unwrap().as_deref(),
-            Some(b"one".as_slice())
+        let store = SlateDbManifoldStore::open_uri(&uri, &StoreObjectOpts::default(), f).unwrap();
+        assert_mfd_store_full(&store, f);
+        drop(store);
+        assert_mfd_store_durable(
+            || {
+                Box::new(
+                    SlateDbManifoldStore::open_uri(&uri, &StoreObjectOpts::default(), f).unwrap(),
+                )
+            },
+            || {
+                SlateDbManifoldStore::open_uri(&uri, &StoreObjectOpts::default(), f)
+                    .map(|s| Box::new(s) as Box<dyn ManifoldStore>)
+            },
+            || {
+                SlateDbReadStore::open_uri(&uri, &StoreObjectOpts::default())
+                    .map(|s| std::sync::Arc::new(s) as std::sync::Arc<dyn ManifoldStoreRead>)
+            },
+            f,
         );
     }
 
@@ -300,60 +199,18 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let f = fence();
         let store = FjallManifoldStore::open(dir.path(), f).unwrap();
-        conformance::assert_wal_catalog_conformance(&store, f);
-        kv_conformance::assert_mfd_store_conformance(&store, f);
-        ManifoldStore::flush_durable(&store).unwrap();
-    }
-
-    #[test]
-    fn fjall_second_writer_fail_closed() {
-        let dir = tempfile::tempdir().unwrap();
-        let f = fence();
-        let _first = FjallManifoldStore::open(dir.path(), f).unwrap();
-        let err = match FjallManifoldStore::open(dir.path(), f) {
-            Ok(_) => panic!("second writer must fail closed"),
-            Err(err) => err,
-        };
-        assert!(
-            matches!(err, CatalogError::Io(ref msg) if msg.contains("already writing")),
-            "second writer must fail closed, got {err}"
-        );
-    }
-
-    #[test]
-    fn fjall_reader_pins_committed_keys_while_writer_holds_lock() {
-        let dir = tempfile::tempdir().unwrap();
-        let f = fence();
-        let writer = FjallManifoldStore::open(dir.path(), f).unwrap();
-        ManifoldStore::commit(
-            &writer,
-            &[KvOp::Put {
-                key: StoreFamily::Catalog.key(b"wal#seq"),
-                value: b"v1".to_vec(),
-            }],
+        assert_mfd_store_full(&store, f);
+        drop(store);
+        let path = dir.path().to_path_buf();
+        assert_mfd_store_durable(
+            || Box::new(FjallManifoldStore::open(&path, f).unwrap()),
+            || FjallManifoldStore::open(&path, f).map(|s| Box::new(s) as Box<dyn ManifoldStore>),
+            || {
+                FjallReadStore::open(&path)
+                    .map(|s| std::sync::Arc::new(s) as std::sync::Arc<dyn ManifoldStoreRead>)
+            },
             f,
-        )
-        .unwrap();
-        ManifoldStore::flush_durable(&writer).unwrap();
-        let reader = FjallReadStore::open(dir.path()).unwrap();
-        assert_eq!(
-            ManifoldStoreRead::get(&reader, &StoreFamily::Catalog.key(b"wal#seq"))
-                .unwrap()
-                .as_deref(),
-            Some(b"v1".as_slice())
         );
-        assert!(
-            FjallManifoldStore::open(dir.path(), f).is_err(),
-            "reader pin must not drop the writer lock"
-        );
-    }
-
-    #[test]
-    fn fjall_open_read_pin_does_not_see_later_writes() {
-        let dir = tempfile::tempdir().unwrap();
-        let f = fence();
-        let store = FjallManifoldStore::open(dir.path(), f).unwrap();
-        kv_conformance::assert_mfd_store_conformance(&store, f);
     }
 
     fn seed_offset_keys(sled_path: &std::path::Path, n: u32) {

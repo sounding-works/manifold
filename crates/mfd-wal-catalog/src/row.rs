@@ -1,6 +1,6 @@
+use mfd_lease::{LeaseEpoch, NodeId, SegmentId};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use mfd_lease::{LeaseEpoch, NodeId, SegmentId};
 
 use crate::error::CatalogError;
 use crate::key::CompactionId;

@@ -194,6 +194,29 @@ impl SlateDbManifoldStore {
     }
 }
 
+/// Shared in-process object store so DST can reopen / second-write without naming `object_store`.
+pub struct SlateDbMemoryBackend {
+    object_store: Arc<dyn ObjectStore>,
+    prefix: String,
+}
+
+impl SlateDbMemoryBackend {
+    pub fn new(prefix: impl Into<String>) -> Self {
+        Self {
+            object_store: Arc::new(InMemory::new()),
+            prefix: prefix.into(),
+        }
+    }
+
+    pub fn open(&self, fence: CatalogFence) -> Result<SlateDbManifoldStore, CatalogError> {
+        SlateDbManifoldStore::open(Arc::clone(&self.object_store), &self.prefix, fence)
+    }
+
+    pub fn open_reader(&self) -> Result<SlateDbReadStore, CatalogError> {
+        SlateDbReadStore::open(Arc::clone(&self.object_store), &self.prefix)
+    }
+}
+
 pub struct SlateDbReadStore {
     reader: DbReader,
 }
