@@ -9,6 +9,8 @@ mod alter;
 #[cfg(test)]
 mod append;
 #[cfg(test)]
+mod apply_pending;
+#[cfg(test)]
 mod catalog;
 #[cfg(test)]
 mod cdc;
@@ -25,8 +27,6 @@ mod failpoints;
 #[cfg(test)]
 mod inventory;
 #[cfg(test)]
-mod leases;
-#[cfg(test)]
 mod processor;
 #[cfg(test)]
 mod proptest_schedules;
@@ -41,8 +41,6 @@ mod s3_list;
 #[cfg(test)]
 mod scripts;
 #[cfg(test)]
-mod store;
-#[cfg(test)]
 mod store_backends;
 #[cfg(test)]
 mod telemetry;
@@ -53,7 +51,7 @@ use std::sync::Arc;
 use arrow::array::{Array, Int64Array, StringArray};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
-use mfd_lease::{LeaseEpoch, NodeId, SegmentId};
+use mfd_identity::{CatalogEpoch, NodeId, SegmentId};
 use mfd_wal_catalog::{
     query_all, CatalogFence, CatalogKey, CatalogPrefix, CatalogRow, CatalogSeq, CatalogTxn,
     CompactionId, CompactionRow, CompactionState, MemoryWalCatalog, PayloadLocation, PutCond,
@@ -204,7 +202,7 @@ impl World {
     pub fn new() -> Self {
         let catalog = MemoryWalCatalog::new();
         let owner = NodeId::generate();
-        let epoch = LeaseEpoch::new(1);
+        let epoch = CatalogEpoch::new(1);
         catalog.set_writer_fence(owner, epoch);
         Self {
             catalog,

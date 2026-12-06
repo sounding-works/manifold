@@ -14,8 +14,7 @@ object_store = { version = "0.14.2", features = ["aws"] }
 serde = { workspace = true, features = ["derive"] }
 sha2.workspace = true
 slatedb = "0.18"
-mfd-lease = { path = "../mfd-lease" }
-sled = "=0.34.4"
+mfd-identity = { path = "../mfd-identity" }
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true

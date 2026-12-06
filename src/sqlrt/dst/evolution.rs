@@ -446,7 +446,7 @@ fn e_leaf_split_then_fast_apply() {
 
 #[test]
 fn j_flatten_json_schema_names_agree_when_namespace_named() {
-    use crate::discover::{Metadata, OutputMetadata, ManifoldDataType};
+    use crate::discover::{ManifoldDataType, Metadata, OutputMetadata};
     fn leaf(out: &str, ty: ManifoldDataType) -> Metadata {
         Metadata::new_with_type(ty, out)
     }

@@ -7961,7 +7961,7 @@ dependencies = [
  "mfd-iceberg-catalog-fs",
  "mfd-iceberg-catalog-glue",
  "mfd-iceberg-rest",
- "mfd-lease",
+ "mfd-identity",
  "mfd-object-writer",
  "mfd-query-plan",
  "mfd-runtime-sdk",
@@ -8150,7 +8150,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "mfd-lease"
+name = "mfd-identity"
 version = "0.1.0"
 dependencies = [
  "serde",
@@ -9491,6 +9491,7 @@ dependencies = [
  "datafusion 55.2.0",
  "futures",
  "libc",
+ "mfd-cdc",
  "mfd-core",
  "mfd-plugin-macros",
  "serde",
@@ -9507,12 +9508,11 @@ dependencies = [
  "bincode",
  "bytes",
  "fjall",
- "mfd-lease",
+ "mfd-identity",
  "object_store 0.14.2",
  "serde",
  "sha2 0.10.9",
  "slatedb",
- "sled",
  "tempfile",
  "thiserror 1.0.69",
  "tokio",

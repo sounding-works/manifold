@@ -65,7 +65,7 @@ pub enum OffsetPublishError {
     FenceRegression,
 }
 
-/// Shared fence tuple compare for sled sibling keys and DynamoDB attributes.
+/// Shared fence tuple compare for catalog keys.
 pub fn decide_wal_publish(
     stored: Option<(u64, u64, &str)>,
     epoch: u64,

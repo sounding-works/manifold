@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use mfd_lease::{LeaseEpoch, NodeId};
+use mfd_identity::{CatalogEpoch, NodeId};
 
 use crate::apply::{eval_ops, Applied};
 use crate::error::CatalogError;
@@ -42,7 +42,7 @@ impl MemoryManifoldStore {
         store
     }
 
-    pub fn set_writer_fence(&self, owner: NodeId, epoch: LeaseEpoch) {
+    pub fn set_writer_fence(&self, owner: NodeId, epoch: CatalogEpoch) {
         let mut inner = self.lock();
         inner.fence = Some(CatalogFence { owner, epoch });
         inner.released = false;
@@ -181,6 +181,10 @@ impl WalCatalogRead for MemoryManifoldStore {
     ) -> Result<Vec<(CatalogKey, CatalogRow)>, CatalogError> {
         catalog_query_prefix(self, prefix, after, limit)
     }
+
+    fn catalog_sk_prefix_occupied(&self, sk_prefix: &str) -> Result<bool, CatalogError> {
+        catalog_sk_prefix_occupied(self, sk_prefix)
+    }
 }
 
 impl WalCatalogStore for MemoryManifoldStore {
@@ -199,6 +203,14 @@ impl WalCatalogStore for MemoryManifoldStore {
     fn flush_durable(&self) -> Result<(), CatalogError> {
         ManifoldStore::flush_durable(self)
     }
+}
+
+pub fn catalog_sk_prefix_occupied(
+    store: &dyn ManifoldStoreRead,
+    sk_prefix: &str,
+) -> Result<bool, CatalogError> {
+    let prefix = StoreFamily::Catalog.key(sk_prefix.as_bytes());
+    Ok(!store.query_prefix(&prefix, None, 1)?.is_empty())
 }
 
 pub fn catalog_get(
@@ -276,6 +288,10 @@ impl WalCatalogRead for CatalogView {
         limit: usize,
     ) -> Result<Vec<(CatalogKey, CatalogRow)>, CatalogError> {
         catalog_query_prefix(self.store.as_ref(), prefix, after, limit)
+    }
+
+    fn catalog_sk_prefix_occupied(&self, sk_prefix: &str) -> Result<bool, CatalogError> {
+        catalog_sk_prefix_occupied(self.store.as_ref(), sk_prefix)
     }
 }
 

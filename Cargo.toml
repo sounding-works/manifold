@@ -10,7 +10,7 @@ members = [
     "crates/mfd-cdc",
     "crates/mfd-core",
     "crates/mfd-object-writer",
-    "crates/mfd-lease",
+    "crates/mfd-identity",
     "crates/mfd-wal-catalog",
     "crates/mfd-iceberg-catalog",
     "crates/mfd-iceberg-writer",
@@ -95,7 +95,7 @@ aws-config = "1.5.1"
 aws-sdk-s3 = "1.32.0"
 aws-types = "1.3.1"
 mfd-cdc.workspace = true
-mfd-lease = { path = "crates/mfd-lease" }
+mfd-identity = { path = "crates/mfd-identity" }
 mfd-wal-catalog = { path = "crates/mfd-wal-catalog" }
 mfd-iceberg-catalog = { path = "crates/mfd-iceberg-catalog" }
 mfd-object-writer.workspace = true
@@ -129,7 +129,6 @@ urldecode = "0.1.1"
 url = "2.3.1"
 aws-sdk-glue = "1.38.0"
 md5 = "0.7.0"
-sled = { version = "=0.34.4" }
 zerocopy = "0.6.1"
 byteorder = "1.4.3"
 ctrlc = "3.2.5"

@@ -8,8 +8,8 @@ pub enum CatalogError {
     ConditionFailed,
     #[error("catalog put version must be expected plus one")]
     VersionMustAdvance,
-    #[error("legacy catalog slice rows are read-only")]
-    LegacyRowWrite,
+    #[error("unsupported catalog row")]
+    UnsupportedRow,
     #[error("catalog transaction conflict")]
     Conflict,
     #[error("catalog codec: {0}")]

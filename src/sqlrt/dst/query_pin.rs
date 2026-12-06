@@ -1,11 +1,11 @@
 use crate::buffer::wal_reader::PinReadError;
 use crate::query_flight::service::sql_is_within_ceiling;
-use mfd_lease::CONTROL_FRAME_MAX_BYTES;
+use mfd_identity::CONTROL_FRAME_MAX_BYTES;
 
 #[test]
 fn b_reclaim_between_getflight_and_doget_wal_pin_lost() {
     use crate::buffer::wal_reader::WalCatalogReader;
-    use mfd_lease::PipelineKey;
+    use mfd_identity::PipelineKey;
     use mfd_wal_catalog::MemoryWalCatalog;
     use std::sync::Arc;
     let reader = WalCatalogReader::new(
@@ -124,7 +124,7 @@ fn h_query_pin_retry_ceiling() {
     use crate::buffer::wal_reader::WalPinLost;
     use crate::sqlrt::wal_table::{is_wal_pin_lost, QUERY_PIN_RETRY_CEILING};
     use datafusion::error::DataFusionError;
-    use mfd_lease::SegmentId;
+    use mfd_identity::SegmentId;
     assert_eq!(QUERY_PIN_RETRY_CEILING, 3);
     let lost = DataFusionError::External(Box::new(WalPinLost {
         segment_id: SegmentId::new("gone").unwrap(),
@@ -146,7 +146,7 @@ fn h_query_pin_retry_ceiling() {
 #[test]
 fn h_illegal_sql() {
     use crate::query_flight::service::sql_is_within_ceiling;
-    use mfd_lease::CONTROL_FRAME_MAX_BYTES;
+    use mfd_identity::CONTROL_FRAME_MAX_BYTES;
     assert!(sql_is_within_ceiling("SELECT 1"));
     assert!(!sql_is_within_ceiling(
         &"x".repeat(CONTROL_FRAME_MAX_BYTES + 1)

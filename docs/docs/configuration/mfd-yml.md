@@ -151,12 +151,11 @@ Mfd rejects any other root key, and any unknown key inside these sections, with 
 |---|---|---|---|
 | `workspace` | string | `default` | Groups related pipelines. The workspace and pipeline name together identify a pipeline's saved progress, so changing either one starts that pipeline from the beginning. Falls back to `WORKSPACE_NAME`. |
 | `tenant` | string | `default` | Top-level owner of the workspace. Leave unset for self-hosted runs. Falls back to `TENANT`. |
-| `mfd_el_storage_mode` | `s3` or `local` | `s3` | Where leftover whole-document schema is imported from on first start. Live schema lives in Manifold Store. Falls back to `MFD_EL_STORAGE_MODE`. |
-| `mfd_s3_bucket` | string | none | Optional Manifold Store snapshots, leftover schema import when `mfd_el_storage_mode` is `s3`, and the default bucket for the WAL when `WAL_STORAGE=s3`. Falls back to `SKIPPR_S3_BUCKET`. |
+| `mfd_el_storage_mode` | `s3` or `local` | `s3` | Live local vs S3 dispatch for WAL/lake adapters. Live schema lives in Manifold Store. Falls back to `MFD_EL_STORAGE_MODE`. |
+| `mfd_s3_bucket` | string | none | Optional Manifold Store snapshots and the default bucket for the WAL when `WAL_STORAGE=s3`. Falls back to `SKIPPR_S3_BUCKET`. |
 | `wal_s3_bucket` | string | `mfd_s3_bucket` | Dedicated bucket for the write-ahead log when `WAL_STORAGE=s3`. See [WAL and buffering](/configuration/buffering). |
-| `store.type` | `fjall`, `slatedb`, leftover `sled` | `fjall` | Default local Manifold Store on `DATA_DIR`. `slatedb` needs `store.uri`. Leftover `sled` maps to `fjall`. `dynamodb` is an error. See [Manifold Store](/configuration/manifold-store). |
+| `store.type` | `fjall` or `slatedb` | `fjall` | Default local Manifold Store on `DATA_DIR`. `slatedb` needs `store.uri`. `sled` and `dynamodb` are errors. See [Manifold Store](/configuration/manifold-store). |
 | `store.uri` | `s3://…` or `file://…` | none | Required when `store.type` is `slatedb`. `file://` is laptop/test. |
-| `store.name` | string | none | Leftover YAML. Ignored. Not a remote table. |
 | `perf_profile` | bool | `false` | Time COPY ingest and compact hot paths and emit `copy_profile` / `copy_ingest` PERF_EVENT lines. Falls back to `SKIPPR_PERF_PROFILE`. Also on with `--log perf`. Leave unset in production. |
 | `telemetry` | bool | `true` | Anonymous usage rollup to manifold.soundingworks.uk. Falls back to `SKIPPR_TELEMETRY`. CI still posts as `origin=ci`. See [Telemetry](/operations/telemetry). |
 

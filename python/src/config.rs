@@ -4,11 +4,11 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use mfd::connect;
-use mfd::connect::SinkRegistry;
-use mfd::helpers::configuration::{is_env_name, Config, Manifold, Registry, ENV_NAME_GRAMMAR};
-use mfd::helpers::plugin_config::{DataSinkEntry, PluginConfigEntry};
-use mfd::helpers::wal_storage::{ElStorageMode, ManifoldStore};
+use ::mfd::connect;
+use ::mfd::connect::SinkRegistry;
+use ::mfd::helpers::configuration::{is_env_name, Config, Manifold, Registry, ENV_NAME_GRAMMAR};
+use ::mfd::helpers::plugin_config::{DataSinkEntry, PluginConfigEntry};
+use ::mfd::helpers::wal_storage::{ElStorageMode, ManifoldStore};
 use pyo3::exceptions::{PyKeyError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{

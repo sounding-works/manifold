@@ -24,7 +24,7 @@ use mfd_runtime_sdk::plugins::{
 };
 use mfd_runtime_sdk::progress::OffsetKey;
 use mfd_runtime_sdk::snapshot::encode_arrow_ipc;
-use mfd_runtime_sdk::source_compat::{
+use mfd_runtime_sdk::{
     load_checkpoint_payload, store_checkpoint_payload, submit_payload_batches_durable, IngestBatch,
     SourceSyncContext,
 };
@@ -799,7 +799,7 @@ fn parse_pg_lsn(lsn_str: &str) -> io::Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mfd_runtime_sdk::source_compat::take_row_count_batch;
+    use mfd_runtime_sdk::take_row_count_batch;
     use pgwire_replication::Lsn;
 
     fn plugin(cdc_mode: SourceCdcMode) -> DataSourcePostgresPlugin {

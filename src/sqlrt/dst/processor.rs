@@ -201,19 +201,19 @@ fn g_filter_keeps_cdc_sidecar() {
 
 #[test]
 fn g_transform_error_does_not_advance_offsets() {
-    use crate::helpers::offset_store::{
-        apply_offset_field, memory_offset_store, OffsetStore, StoreOffsetStore,
-    };
     use crate::helpers::offsets::OffsetTypes;
-    use mfd_lease::PublishMode;
+    use crate::helpers::resume_overlay::{
+        apply_offset_field, memory_resume_overlay, ResumeOverlay, StoreResumeOverlay,
+    };
+    use mfd_identity::PublishMode;
     use sha2::{Digest, Sha256};
     let select = crate::compute::StatelessSelect {
         filter: Some("not_a_column > 0".into()),
         derive: Vec::new(),
     };
     let batch = invoice_batch(&["a"], &[1], &["i1"]);
-    let store = crate::helpers::offset_store::memory_offset_store();
-    let sk = StoreOffsetStore::offset_key("ns", "p");
+    let store = crate::helpers::resume_overlay::memory_resume_overlay();
+    let sk = StoreResumeOverlay::offset_key("ns", "p");
     let before = apply_offset_field(None, OffsetTypes::Position, 9, false).unwrap();
     let sha = hex::encode(Sha256::digest(&before));
     store

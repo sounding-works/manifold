@@ -1,12 +1,12 @@
-use crate::helpers::offset_store::apply_offset_field;
 use crate::helpers::offsets::OffsetTypes;
+use crate::helpers::resume_overlay::apply_offset_field;
 use crate::plugins::cdc::{CheckpointAuthority, CheckpointEnvelope, CheckpointKind};
 
 fn dst_migrate_config(
     root: &std::path::Path,
     pipeline: &str,
 ) -> crate::helpers::configuration::Config {
-    use crate::helpers::configuration::{Pipeline, Manifold};
+    use crate::helpers::configuration::{Manifold, Pipeline};
     use crate::helpers::wal_storage::ElStorageMode;
     std::fs::create_dir_all(root).unwrap();
     let mut config = crate::helpers::configuration::Config::new();
@@ -64,17 +64,17 @@ fn i_exclusive_writer_open_fail_closed() {
 
 #[test]
 fn i_stale_catalog_fence_rejected() {
-    use mfd_lease::{LeaseEpoch, NodeId};
+    use mfd_identity::{CatalogEpoch, NodeId};
     use mfd_wal_catalog::{
         CatalogFence, CatalogKey, CatalogRow, CatalogTxn, FormatPhase, FormatRow, MemoryWalCatalog,
         PutCond, WalCatalogStore, FORMAT_VERSION,
     };
     let store = MemoryWalCatalog::new();
     let owner = NodeId::generate();
-    store.set_writer_fence(owner, LeaseEpoch::new(2));
+    store.set_writer_fence(owner, CatalogEpoch::new(2));
     let stale = CatalogFence {
         owner,
-        epoch: LeaseEpoch::new(1),
+        epoch: CatalogEpoch::new(1),
     };
     let mut txn = CatalogTxn::new();
     txn.put(

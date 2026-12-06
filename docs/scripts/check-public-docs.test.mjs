@@ -76,7 +76,7 @@ test('required sections follow page type', () => {
 test('internal wording is rejected; leftover `sled` and live `fjall` as config values are allowed', () => {
   const base = '---\ntitle: t\ndescription: d\n---\n\n# Store\n\n## Next steps\n\n'
   assert.deepEqual(checkPage('configuration/manifold-store.md', `${base}Set \`store.type\` to \`fjall\`.\n`), [])
-  assert.deepEqual(checkPage('configuration/manifold-store.md', `${base}Leftover \`store.type: sled\` maps to fjall.\n`), [])
+  assert.deepEqual(checkPage('configuration/manifold-store.md', `${base}\`store.type: sled\` is a load error.\n`), [])
   assert.deepEqual(
     checkPage(
       'concepts/materialised-views.md',

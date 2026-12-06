@@ -1,9 +1,7 @@
 use std::collections::BTreeMap;
 use std::io;
 
-use crate::source_compat::{
-    partition_already_closed, submit_payload_batches_durable, SourceSyncContext,
-};
+use crate::{partition_already_closed, submit_payload_batches_durable, SourceSyncContext};
 use arrow::buffer::Buffer;
 use arrow::ipc::reader::StreamDecoder;
 use arrow::record_batch::RecordBatch;

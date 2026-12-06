@@ -7,7 +7,7 @@ use crate::migration::{load_sql_file, MigrationChecksum, MigrationDirection, Mig
 use crate::plugins::AlterSupport;
 use crate::query_flight::service::sql_is_within_ceiling;
 use crate::sqlrt::parser::{SParser, Statement};
-use mfd_lease::CONTROL_FRAME_MAX_BYTES;
+use mfd_identity::CONTROL_FRAME_MAX_BYTES;
 
 fn alter_stmt(sql: &str) -> crate::sqlrt::parser::AlterTableStatement {
     let mut parser = SParser::new(sql).unwrap();
@@ -379,7 +379,7 @@ fn f_iceberg_replace_schema_rename_field_id() {
 
 #[test]
 fn f_migrate_reuses_open_store() {
-    use crate::helpers::configuration::{Pipeline, Manifold};
+    use crate::helpers::configuration::{Manifold, Pipeline};
     use crate::helpers::wal_storage::ElStorageMode;
     use crate::migration::{apply_pending_on, MigrationDirection};
     use std::sync::Arc;

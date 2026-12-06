@@ -163,7 +163,7 @@ use mfd_runtime_sdk::plugins::{
 use mfd_runtime_sdk::protocol::{
     RuntimeBinding, RuntimeExecutionContext, RuntimeSchemaState, SchemaDelta, SinkWriteStats,
 };
-use mfd_runtime_sdk::sink_compat::{deadletter, BufferChunker};
+use mfd_runtime_sdk::{deadletter, BufferChunker};
 use mfd_runtime_sdk::sink_idempotency::{manifest_object_name, ObjectWriteManifest};
 
 /// Everything the writer needs that is not the catalog itself. Plugins resolve their own

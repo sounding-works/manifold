@@ -13,7 +13,7 @@ use datafusion_distributed::{
     ChannelResolver, DistributedExt, SessionStateBuilderExt, Worker, WorkerChannel,
     WorkerQueryContext, WorkerResolver,
 };
-use mfd_lease::DurableError;
+use mfd_identity::DurableError;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio_stream::wrappers::TcpListenerStream;

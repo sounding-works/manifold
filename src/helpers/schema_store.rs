@@ -2,15 +2,14 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use sha2::{Digest, Sha256};
-use mfd_wal_catalog::{
-    CatalogFence, KvOp, ManifoldStore, ManifoldStoreRead, StoreFamily, STORE_FORMAT_VERSION,
-};
+use mfd_wal_catalog::{CatalogFence, KvOp, ManifoldStore, ManifoldStoreRead, StoreFamily};
 
 use crate::discover::schema_alter::CommittedAlter;
 use crate::discover::{Metadata, PipelineMetadata};
 
-const IMPORT_CURSOR: &[u8] = b"schema_import/cursor";
+pub fn leftover_metadata_json_unsupported(path: &str) -> String {
+    format!("{path} is not supported; delete or re-discover")
+}
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, Eq, PartialEq)]
 struct SchemaHead {
@@ -230,44 +229,15 @@ pub fn load_pipeline_schema(
     }))
 }
 
-pub fn import_metadata_json_if_needed(
-    store: &dyn ManifoldStore,
-    fence: CatalogFence,
-    pipeline: &str,
-    local: Option<&[u8]>,
-    remote: Option<&[u8]>,
-) -> Result<Option<PipelineMetadata>, String> {
-    if load_pipeline_schema(store, pipeline)?.is_some() {
-        return Ok(None);
+pub fn reject_leftover_metadata_json(
+    schema_empty: bool,
+    leftover_exists: bool,
+    path: &str,
+) -> Result<(), String> {
+    if schema_empty && leftover_exists {
+        return Err(leftover_metadata_json_unsupported(path));
     }
-    let chosen = match (local, remote) {
-        (Some(a), Some(b)) if Sha256::digest(a) != Sha256::digest(b) => {
-            return Err(
-                "local and S3 metadata.json checksums differ; fail closed (no winner)".into(),
-            );
-        }
-        (Some(a), Some(_)) | (Some(a), None) => a,
-        (None, Some(b)) => b,
-        (None, None) => return Ok(None),
-    };
-    let metadata: PipelineMetadata =
-        serde_json::from_slice(chosen).map_err(|err| format!("metadata.json parse: {err}"))?;
-    persist_pipeline_schema(store, fence, &metadata)?;
-    store
-        .commit(
-            &[KvOp::Put {
-                key: StoreFamily::StoreMeta.key(IMPORT_CURSOR),
-                value: STORE_FORMAT_VERSION.to_le_bytes().to_vec(),
-            }],
-            fence,
-        )
-        .map_err(|err| err.to_string())?;
-    tracing::info!(pipeline, "imported metadata.json into schema family");
-    Ok(Some(metadata))
-}
-
-pub fn checksum_bytes(bytes: &[u8]) -> [u8; 32] {
-    Sha256::digest(bytes).into()
+    Ok(())
 }
 
 #[cfg(test)]
@@ -481,17 +451,13 @@ mod tests {
     }
 
     #[test]
-    fn checksum_mismatch_fail_closed() {
-        let fence = CatalogFence::local();
-        let store = mfd_wal_catalog::MemoryManifoldStore::open(fence);
-        let err = import_metadata_json_if_needed(
-            &store,
-            fence,
-            "p",
-            Some(br#"{"name":"a","metadata":{},"enabled":true}"#),
-            Some(br#"{"name":"b","metadata":{},"enabled":true}"#),
-        )
-        .unwrap_err();
-        assert!(err.contains("checksums differ"), "{err}");
+    fn leftover_metadata_json_fails_closed_when_schema_empty() {
+        let err = reject_leftover_metadata_json(true, true, "acme/ws/p/metadata/metadata.json")
+            .unwrap_err();
+        assert!(err.contains("is not supported"), "{err}");
+        assert!(err.contains("delete or re-discover"), "{err}");
+        assert!(!err.to_lowercase().contains("migrat"), "{err}");
+        reject_leftover_metadata_json(false, true, "acme/ws/p/metadata/metadata.json").unwrap();
+        reject_leftover_metadata_json(true, false, "acme/ws/p/metadata/metadata.json").unwrap();
     }
 }

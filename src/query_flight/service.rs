@@ -23,7 +23,7 @@ use datafusion::arrow::datatypes::{Schema, SchemaRef};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::SessionContext;
 use futures::{Stream, StreamExt, TryStreamExt};
-use mfd_lease::{DurableError, CONTROL_FRAME_MAX_BYTES};
+use mfd_identity::{DurableError, CONTROL_FRAME_MAX_BYTES};
 
 pub(crate) fn sql_is_within_ceiling(sql: &str) -> bool {
     sql.len() <= CONTROL_FRAME_MAX_BYTES
@@ -703,7 +703,7 @@ pub(crate) fn pin_live_wal(scope: &TenantScope, pin: &LiveWalPinRequest) -> Resu
             "live WAL pin tenant/workspace does not match session",
         ));
     }
-    let key = mfd_lease::PipelineKey::new(&pin.tenant, &pin.workspace, &pin.pipeline)
+    let key = mfd_identity::PipelineKey::new(&pin.tenant, &pin.workspace, &pin.pipeline)
         .map_err(|err| Status::invalid_argument(err.to_string()))?;
     let reader = crate::buffer::wal_reader::wal_reader_for(&key)
         .ok_or_else(|| Status::not_found(format!("unknown pipeline {}", key.pipeline())))?;
@@ -748,7 +748,7 @@ async fn execute_live_wal_ticket(
             "live WAL ticket tenant/workspace does not match session",
         ));
     }
-    let key = mfd_lease::PipelineKey::new(&target.tenant, &target.workspace, &target.pipeline)
+    let key = mfd_identity::PipelineKey::new(&target.tenant, &target.workspace, &target.pipeline)
         .map_err(|err| Status::invalid_argument(err.to_string()))?;
     let reader = crate::buffer::wal_reader::wal_reader_for(&key)
         .ok_or_else(|| Status::not_found(format!("unknown pipeline {}", key.pipeline())))?;
@@ -797,7 +797,7 @@ async fn execute_live_wal_ticket(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mfd_lease::PipelineKey;
+    use mfd_identity::PipelineKey;
 
     #[tokio::test]
     async fn query_flight_server_binds_ephemeral() {
@@ -834,7 +834,7 @@ mod tests {
             .unwrap();
         let sql = format!(
             "SELECT '{}'",
-            "x".repeat(mfd_lease::CONTROL_FRAME_MAX_BYTES)
+            "x".repeat(mfd_identity::CONTROL_FRAME_MAX_BYTES)
         );
         let err = mfd_query_plan::fetch_statement_batches_plain(
             &server.bind_addr().to_string(),
@@ -931,11 +931,11 @@ mod tests {
         crate::buffer::wal_reader::clear_query_readers();
         let dir = tempfile::tempdir().unwrap();
         let key = PipelineKey::new("t", "w", "pinlost").unwrap();
-        let paths = mfd_lease::PipelinePaths::disk(dir.path());
+        let paths = mfd_identity::PipelinePaths::disk(dir.path());
         let fence = mfd_wal_catalog::CatalogFence::local();
         let catalog = crate::buffer::wal_handle::memory_catalog_for_test(fence);
-        let offsets: Arc<dyn crate::helpers::offset_store::OffsetStore> =
-            crate::helpers::offset_store::memory_offset_store();
+        let offsets: Arc<dyn crate::helpers::resume_overlay::ResumeOverlay> =
+            crate::helpers::resume_overlay::memory_resume_overlay();
         let handle = crate::buffer::wal_handle::PipelineWalHandle::new(
             key.clone(),
             paths,
@@ -1047,11 +1047,11 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let key = PipelineKey::new("t", "w", "flightsqllive").unwrap();
-        let paths = mfd_lease::PipelinePaths::disk(dir.path());
+        let paths = mfd_identity::PipelinePaths::disk(dir.path());
         let fence = mfd_wal_catalog::CatalogFence::local();
         let catalog = crate::buffer::wal_handle::memory_catalog_for_test(fence);
-        let offsets: Arc<dyn crate::helpers::offset_store::OffsetStore> =
-            crate::helpers::offset_store::memory_offset_store();
+        let offsets: Arc<dyn crate::helpers::resume_overlay::ResumeOverlay> =
+            crate::helpers::resume_overlay::memory_resume_overlay();
         let handle = crate::buffer::wal_handle::PipelineWalHandle::new(
             key.clone(),
             paths,

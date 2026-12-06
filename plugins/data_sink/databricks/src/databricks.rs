@@ -14,7 +14,7 @@ use mfd_runtime_sdk::plugins::alter_ddl::{
     PublishedBatchColumns, PublishedColumn,
 };
 use mfd_runtime_sdk::plugins::DataSink;
-use mfd_runtime_sdk::sink_compat::BufferChunker;
+use mfd_runtime_sdk::BufferChunker;
 use once_cell::sync::Lazy;
 use reqwest::Client;
 use serde_derive::Deserialize;

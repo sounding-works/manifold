@@ -6,7 +6,7 @@ use serde_derive::Deserialize;
 
 use crate::helpers::plugin_config::PluginConfigEntry;
 use mfd_runtime_sdk::plugins::DataSource;
-use mfd_runtime_sdk::source_compat::SourceSyncContext;
+use mfd_runtime_sdk::SourceSyncContext;
 
 #[derive(Debug, Deserialize, ManifoldConfig, Clone, Default)]
 pub struct DataSourcePcapPluginConfig {}

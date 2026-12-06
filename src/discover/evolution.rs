@@ -1,6 +1,6 @@
 use crate::discover::PipelineMetadata;
 pub(crate) use crate::discover::SchemaUpdate;
-use crate::discover::{AnalyseSchema, Metadata, ManifoldDataType, LAST_SUCCESSFUL_EVOLUTION};
+use crate::discover::{AnalyseSchema, ManifoldDataType, Metadata, LAST_SUCCESSFUL_EVOLUTION};
 use crate::helpers::configuration::Config;
 use crate::ingest::fast_ingest::fast_set_value;
 use crate::ingest::ingest::{discover_ingest, ResolvedFieldValue};
@@ -1592,7 +1592,11 @@ mod tests_evolution_type_matrix {
         root
     }
 
-    fn assert_evolves_ok(source: ManifoldDataType, target: ManifoldDataType, value: serde_json::Value) {
+    fn assert_evolves_ok(
+        source: ManifoldDataType,
+        target: ManifoldDataType,
+        value: serde_json::Value,
+    ) {
         let target_str = target.as_str();
         let mut root = setup_field("f", source.clone(), target);
         let expected_field = format!("f_{}", target_str);
@@ -1608,7 +1612,11 @@ mod tests_evolution_type_matrix {
         assert_eq!(res.unwrap().field, expected_field);
     }
 
-    fn assert_no_panic(source: ManifoldDataType, target: ManifoldDataType, value: serde_json::Value) {
+    fn assert_no_panic(
+        source: ManifoldDataType,
+        target: ManifoldDataType,
+        value: serde_json::Value,
+    ) {
         let mut root = setup_field("f", source, target);
         let _ = Evolution::apply_evolution_factory(&Config::new(), "f", &value, &mut root, false);
     }
@@ -1617,22 +1625,38 @@ mod tests_evolution_type_matrix {
 
     #[test]
     fn string_to_long() {
-        assert_evolves_ok(ManifoldDataType::String, ManifoldDataType::Long, json!(42i64));
+        assert_evolves_ok(
+            ManifoldDataType::String,
+            ManifoldDataType::Long,
+            json!(42i64),
+        );
     }
 
     #[test]
     fn string_to_integer() {
-        assert_evolves_ok(ManifoldDataType::String, ManifoldDataType::Integer, json!(42));
+        assert_evolves_ok(
+            ManifoldDataType::String,
+            ManifoldDataType::Integer,
+            json!(42),
+        );
     }
 
     #[test]
     fn string_to_double() {
-        assert_evolves_ok(ManifoldDataType::String, ManifoldDataType::Double, json!(3.15));
+        assert_evolves_ok(
+            ManifoldDataType::String,
+            ManifoldDataType::Double,
+            json!(3.15),
+        );
     }
 
     #[test]
     fn string_to_boolean() {
-        assert_evolves_ok(ManifoldDataType::String, ManifoldDataType::Boolean, json!(true));
+        assert_evolves_ok(
+            ManifoldDataType::String,
+            ManifoldDataType::Boolean,
+            json!(true),
+        );
     }
 
     #[test]
@@ -1692,7 +1716,11 @@ mod tests_evolution_type_matrix {
 
     #[test]
     fn integer_to_double() {
-        assert_evolves_ok(ManifoldDataType::Integer, ManifoldDataType::Double, json!(3.15));
+        assert_evolves_ok(
+            ManifoldDataType::Integer,
+            ManifoldDataType::Double,
+            json!(3.15),
+        );
     }
 
     #[test]
@@ -1744,17 +1772,29 @@ mod tests_evolution_type_matrix {
 
     #[test]
     fn long_to_double() {
-        assert_evolves_ok(ManifoldDataType::Long, ManifoldDataType::Double, json!(3.15));
+        assert_evolves_ok(
+            ManifoldDataType::Long,
+            ManifoldDataType::Double,
+            json!(3.15),
+        );
     }
 
     #[test]
     fn long_to_string() {
-        assert_evolves_ok(ManifoldDataType::Long, ManifoldDataType::String, json!("hello"));
+        assert_evolves_ok(
+            ManifoldDataType::Long,
+            ManifoldDataType::String,
+            json!("hello"),
+        );
     }
 
     #[test]
     fn long_to_boolean() {
-        assert_no_panic(ManifoldDataType::Long, ManifoldDataType::Boolean, json!(false));
+        assert_no_panic(
+            ManifoldDataType::Long,
+            ManifoldDataType::Boolean,
+            json!(false),
+        );
     }
 
     #[test]
@@ -1793,17 +1833,29 @@ mod tests_evolution_type_matrix {
 
     #[test]
     fn double_to_long() {
-        assert_evolves_ok(ManifoldDataType::Double, ManifoldDataType::Long, json!(42i64));
+        assert_evolves_ok(
+            ManifoldDataType::Double,
+            ManifoldDataType::Long,
+            json!(42i64),
+        );
     }
 
     #[test]
     fn double_to_boolean() {
-        assert_no_panic(ManifoldDataType::Double, ManifoldDataType::Boolean, json!(true));
+        assert_no_panic(
+            ManifoldDataType::Double,
+            ManifoldDataType::Boolean,
+            json!(true),
+        );
     }
 
     #[test]
     fn double_to_integer() {
-        assert_evolves_ok(ManifoldDataType::Double, ManifoldDataType::Integer, json!(42));
+        assert_evolves_ok(
+            ManifoldDataType::Double,
+            ManifoldDataType::Integer,
+            json!(42),
+        );
     }
 
     #[test]
@@ -1826,12 +1878,20 @@ mod tests_evolution_type_matrix {
 
     #[test]
     fn float_to_string() {
-        assert_evolves_ok(ManifoldDataType::Float, ManifoldDataType::String, json!("20mm"));
+        assert_evolves_ok(
+            ManifoldDataType::Float,
+            ManifoldDataType::String,
+            json!("20mm"),
+        );
     }
 
     #[test]
     fn short_to_string() {
-        assert_evolves_ok(ManifoldDataType::Short, ManifoldDataType::String, json!("BWL"));
+        assert_evolves_ok(
+            ManifoldDataType::Short,
+            ManifoldDataType::String,
+            json!("BWL"),
+        );
     }
 
     // ── boolean → X ─────────────────────────────────────────
@@ -1847,17 +1907,29 @@ mod tests_evolution_type_matrix {
 
     #[test]
     fn boolean_to_integer() {
-        assert_evolves_ok(ManifoldDataType::Boolean, ManifoldDataType::Integer, json!(1));
+        assert_evolves_ok(
+            ManifoldDataType::Boolean,
+            ManifoldDataType::Integer,
+            json!(1),
+        );
     }
 
     #[test]
     fn boolean_to_long() {
-        assert_evolves_ok(ManifoldDataType::Boolean, ManifoldDataType::Long, json!(1i64));
+        assert_evolves_ok(
+            ManifoldDataType::Boolean,
+            ManifoldDataType::Long,
+            json!(1i64),
+        );
     }
 
     #[test]
     fn boolean_to_double() {
-        assert_evolves_ok(ManifoldDataType::Boolean, ManifoldDataType::Double, json!(3.15));
+        assert_evolves_ok(
+            ManifoldDataType::Boolean,
+            ManifoldDataType::Double,
+            json!(3.15),
+        );
     }
 
     // ── record → X ──────────────────────────────────────────
@@ -1873,7 +1945,11 @@ mod tests_evolution_type_matrix {
 
     #[test]
     fn record_to_long() {
-        assert_no_panic(ManifoldDataType::Record, ManifoldDataType::Long, json!(42i64));
+        assert_no_panic(
+            ManifoldDataType::Record,
+            ManifoldDataType::Long,
+            json!(42i64),
+        );
     }
 
     // ── timestamp → X ───────────────────────────────────────
@@ -1918,7 +1994,11 @@ mod tests_evolution_type_matrix {
 
     #[test]
     fn null_to_string() {
-        assert_no_panic(ManifoldDataType::Null, ManifoldDataType::String, json!("hello"));
+        assert_no_panic(
+            ManifoldDataType::Null,
+            ManifoldDataType::String,
+            json!("hello"),
+        );
     }
 
     #[test]
@@ -1928,7 +2008,11 @@ mod tests_evolution_type_matrix {
 
     #[test]
     fn null_to_boolean() {
-        assert_no_panic(ManifoldDataType::Null, ManifoldDataType::Boolean, json!(true));
+        assert_no_panic(
+            ManifoldDataType::Null,
+            ManifoldDataType::Boolean,
+            json!(true),
+        );
     }
 
     #[test]
@@ -1944,12 +2028,20 @@ mod tests_evolution_type_matrix {
 
     #[test]
     fn null_value_falls_through() {
-        assert_no_panic(ManifoldDataType::Integer, ManifoldDataType::String, json!(null));
+        assert_no_panic(
+            ManifoldDataType::Integer,
+            ManifoldDataType::String,
+            json!(null),
+        );
     }
 
     #[test]
     fn empty_object_evolves_to_record() {
-        assert_evolves_ok(ManifoldDataType::String, ManifoldDataType::Record, json!({}));
+        assert_evolves_ok(
+            ManifoldDataType::String,
+            ManifoldDataType::Record,
+            json!({}),
+        );
     }
 
     #[test]
@@ -2109,7 +2201,11 @@ mod tests_evolution_depth_matrix {
         root.insert("outer".to_string(), outer);
         root.insert(
             "outer_record".to_string(),
-            make_record_with_child_evolution("leaf", ManifoldDataType::String, ManifoldDataType::Long),
+            make_record_with_child_evolution(
+                "leaf",
+                ManifoldDataType::String,
+                ManifoldDataType::Long,
+            ),
         );
 
         let r0 = Evolution::apply_evolution_factory(
@@ -2157,7 +2253,11 @@ mod tests_evolution_depth_matrix {
         a_rec.fields.insert("b".to_string(), b);
         a_rec.fields.insert(
             "b_record".to_string(),
-            make_record_with_child_evolution("c", ManifoldDataType::String, ManifoldDataType::Double),
+            make_record_with_child_evolution(
+                "c",
+                ManifoldDataType::String,
+                ManifoldDataType::Double,
+            ),
         );
         root.insert("a_record".to_string(), a_rec);
 
@@ -2223,7 +2323,11 @@ mod tests_evolution_depth_matrix {
         d1_rec.fields.insert("d2".into(), d2);
         d1_rec.fields.insert(
             "d2_record".into(),
-            make_record_with_child_evolution("leaf", ManifoldDataType::String, ManifoldDataType::Long),
+            make_record_with_child_evolution(
+                "leaf",
+                ManifoldDataType::String,
+                ManifoldDataType::Long,
+            ),
         );
         d0_rec.fields.insert("d1_record".into(), d1_rec);
         root.insert("d0_record".into(), d0_rec);
@@ -2355,7 +2459,11 @@ mod tests_evolution_depth_matrix {
         root.insert("outer".into(), outer);
         root.insert(
             "outer_record".into(),
-            make_record_with_child_evolution("inner", ManifoldDataType::String, ManifoldDataType::Long),
+            make_record_with_child_evolution(
+                "inner",
+                ManifoldDataType::String,
+                ManifoldDataType::Long,
+            ),
         );
 
         let res = Evolution::apply_evolution_factory(

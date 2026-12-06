@@ -1168,7 +1168,7 @@ async fn iceberg_stamps_posix_millis_on_numeric_time_field() {
 
 #[tokio::test]
 async fn iceberg_deadletter_does_not_identity_partition_by_time() {
-    let namespace = mfd_runtime_sdk::sink_compat::deadletter::table_name_for_pipeline("p");
+    let namespace = mfd_runtime_sdk::deadletter::table_name_for_pipeline("p");
     let harness = time_partition_harness_for(
         deadletter_metadata(),
         RuntimeBinding::Deadletter,

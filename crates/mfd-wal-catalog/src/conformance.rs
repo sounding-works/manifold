@@ -1,10 +1,10 @@
-use mfd_lease::{LeaseEpoch, NodeId, SegmentId};
+use mfd_identity::{CatalogEpoch, NodeId, SegmentId};
 
 use crate::error::CatalogError;
 use crate::key::{CatalogKey, CatalogPrefix, CompactionId};
 use crate::row::{
     CatalogFence, CatalogRow, CatalogSeq, CompactionRow, CompactionState, FormatPhase, FormatRow,
-    LegacySliceRow, PayloadLocation, PutCond, SegmentRow, SeqRow, SliceBitmap, FORMAT_VERSION,
+    PayloadLocation, PutCond, SegmentRow, SeqRow, SliceBitmap, FORMAT_VERSION,
 };
 use crate::store::{query_all, WalCatalogStore};
 use crate::txn::CatalogTxn;
@@ -15,7 +15,7 @@ pub fn assert_wal_catalog_conformance(store: &dyn WalCatalogStore, fence: Catalo
     seq_advance(store, fence);
     stale_fence_rejected(store, fence);
     pagination_and_delete_prefix(store, fence);
-    legacy_slice_put_is_rejected(store, fence);
+    leftover_slice_key_fails_closed();
     condition_failed_does_not_write_siblings(store, fence);
 }
 
@@ -105,7 +105,7 @@ fn version_must_advance(store: &dyn WalCatalogStore, fence: CatalogFence) {
         done: SliceBitmap::new(1),
         offsets: vec![],
         checkpoints: vec![],
-        epoch: LeaseEpoch::new(1),
+        epoch: CatalogEpoch::new(1),
         version: 0,
     };
     let mut create = CatalogTxn::new();
@@ -204,7 +204,7 @@ fn stale_fence_rejected(store: &dyn WalCatalogStore, fence: CatalogFence) {
     );
     let stale = CatalogFence {
         owner: fence.owner,
-        epoch: LeaseEpoch::new(fence.epoch.get().saturating_add(1)),
+        epoch: CatalogEpoch::new(fence.epoch.get().saturating_add(1)),
     };
     assert_eq!(store.commit(&txn, stale).unwrap_err(), CatalogError::Fenced);
 }
@@ -242,6 +242,11 @@ fn pagination_and_delete_prefix(store: &dyn WalCatalogStore, fence: CatalogFence
     assert!(query_all(store, CatalogPrefix::Compaction)
         .unwrap()
         .is_empty());
+}
+
+fn leftover_slice_key_fails_closed() {
+    let err = CatalogKey::decode("wal#slice#legacy-seg#0").unwrap_err();
+    assert!(err.to_string().contains("is not supported"), "{err}");
 }
 
 fn condition_failed_does_not_write_siblings(store: &dyn WalCatalogStore, fence: CatalogFence) {
@@ -292,38 +297,9 @@ fn segment_named(id: &str, seq: u64, version: u64) -> SegmentRow {
         done: SliceBitmap::new(1),
         offsets: vec![],
         checkpoints: vec![],
-        epoch: LeaseEpoch::new(1),
+        epoch: CatalogEpoch::new(1),
         version,
     }
-}
-
-fn legacy_slice_put_is_rejected(store: &dyn WalCatalogStore, fence: CatalogFence) {
-    let key = CatalogKey::LegacySlice {
-        segment_id: SegmentId::new("legacy-seg").unwrap(),
-        ordinal: 0,
-    };
-    let mut txn = CatalogTxn::new();
-    txn.put(
-        key,
-        CatalogRow::LegacySlice(LegacySliceRow {
-            segment_id: SegmentId::new("legacy-seg").unwrap(),
-            ordinal: 0,
-            namespace: "ns".into(),
-            partition: "p".into(),
-            start: 0,
-            len: 1,
-            codec: 0,
-            part_meta_start: 0,
-            part_meta_len: 0,
-            version: 0,
-        }),
-        PutCond::NotExists,
-    )
-    .unwrap();
-    assert_eq!(
-        store.commit(&txn, fence).unwrap_err(),
-        CatalogError::LegacyRowWrite
-    );
 }
 
 fn segment(seq: u64, version: u64) -> SegmentRow {

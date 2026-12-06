@@ -22,7 +22,7 @@ use mfd_runtime_sdk::plugins::alter_ddl::{
 };
 use mfd_runtime_sdk::plugins::cdc::MutationKind;
 use mfd_runtime_sdk::plugins::DataSink;
-use mfd_runtime_sdk::sink_compat::BufferChunker;
+use mfd_runtime_sdk::BufferChunker;
 
 const VERSION_COL: &str = "_mfd_version";
 const DELETED_COL: &str = "_mfd_is_deleted";

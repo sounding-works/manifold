@@ -259,7 +259,8 @@ scenarios:
     profile: none
     required_perf: [ingest_profile, plugin_ipc, sync, wal_persist]
     asserts:
-      exact_arrow_rows: 0
+      exact_arrow_eq_total: true
+      exact_fallback_rows: 0
       bronze_count: true
 
   ingest-sql-compose-duckdb:

@@ -22,7 +22,7 @@ use mfd_runtime_sdk::helpers::snapshot_chunk::snapshot_batch_rows;
 use mfd_runtime_sdk::progress::{OffsetKey, OffsetTypes};
 use mfd_runtime_sdk::serdes::input_format::InputFormat;
 use mfd_runtime_sdk::snapshot::ParquetSnapshotEmitter;
-use mfd_runtime_sdk::source_compat::{
+use mfd_runtime_sdk::{
     ByteBoundedPrefetch, IngestBatch, SourcePayloadTask, SourceSyncContext,
 };
 use mfd_runtime_sdk::source_sync::{collect_open_list_keys, offset_validation_entry};

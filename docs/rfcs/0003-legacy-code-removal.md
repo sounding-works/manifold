@@ -135,7 +135,7 @@ Hive keys on **lake parquet** (sinks, `partition_time.rs`) are destination layou
 | `WalStorage` fail-closed on `clustered` / unknown | Already no variant; keep the error |
 | Memory + fjall `ManifoldStore` | Live. SlateDB is RFC 0002, not a leftover |
 | `METADATA` process overlay | Live ingest/query cache in front of the `schema` family — dual *cache*, not a discarded product. Out of this RFC unless a later cut makes Store the only reader |
-| `ElStorageMode` **after** metadata.json import is gone | Re-evaluate; if unused, delete in the same change as the import |
+| `ElStorageMode` | Live local vs S3 dispatch (`mfd.mfd_el_storage_mode`, adapters, CLI, Python). Not leftover import-only. Keep. |
 
 ## 4. Motivation
 
@@ -152,13 +152,13 @@ These are locked. Implementation must not re-open them.
 | # | Lock |
 |---|---|
 | C1 | **No sled.** Delete `sled_migrate.rs`, the `sled` crate dependency, YAML/CLI/`FromStr` alias `sled` → fjall, `SLED_NAME` / sled comments. `mfd.store.type` is `fjall` only (RFC 0002 adds `slatedb` later as a real variant, not an alias). Leftover `{DATA_DIR}/db`: **fail closed** with a short operator message (delete the directory or restore from a fjall snapshot). MUST NOT call migrate from production. |
-| C2 | **No WAL file-catalog import.** Delete `wal_catalog_import.rs` import of `mutation.log`, snapshots, SEGC `.seg.commit`, SCBL bitmaps, compaction JSON, and `legacy-wal-archive`. `wal_startup` hydrates from Manifold Store catalog only. If leftover files exist (`mutation.log`, `*.seg.commit`, `completions/`, pre-catalog `durable/`), **fail closed**. Delete `CatalogKey::LegacySlice`, `CatalogPrefix::LegacySlice`, `CatalogRow::LegacySlice`, `LegacySliceRow`. A leftover `wal#slice#` key in fjall is **fail closed** (operator: wipe store / re-ingest), not a decode-and-rewrite. |
-| C3 | **No `metadata.json` import.** Schema authority is the shredded `schema` family only. Delete `import_metadata_json_if_needed` and startup fetch of local/S3 `metadata/metadata.json`. If that object or file exists and the schema family is empty, **fail closed**. If the schema family is present, leftover `metadata.json` is ignored and MAY be deleted by the operator; the engine MUST NOT import it. Delete `ElStorageMode` in the same change if nothing else reads it. |
+| C2 | **No WAL file-catalog import.** Delete `wal_catalog_import.rs` import of `mutation.log`, snapshots, SEGC `.seg.commit`, SCBL bitmaps, compaction JSON, and `legacy-wal-archive`. `wal_startup` hydrates from Manifold Store catalog only. If leftover files exist (`mutation.log`, `*.seg.commit`, `completions/`, pre-catalog `durable/`, `legacy-wal-archive`), **fail closed**. Delete `CatalogKey::LegacySlice`, `CatalogPrefix::LegacySlice`, `LegacySliceRow`, and the `CatalogRow::LegacySlice` *name*. A leftover `wal#slice#` key in fjall is **fail closed** at a KV prefix probe (operator: wipe store / re-ingest), not a decode-and-rewrite. `CatalogRow` keeps a reserved unused discriminant at index 2 so Compaction/Control/Seq/Format stay at 3+; observing that discriminant is an error, never a slice row. |
+| C3 | **No `metadata.json` import.** Schema authority is the shredded `schema` family only. Delete `import_metadata_json_if_needed` and startup fetch of local/S3 `metadata/metadata.json`. If that object or file exists and the schema family is empty, **fail closed**. If the schema family is present, leftover `metadata.json` is ignored and MAY be deleted by the operator; the engine MUST NOT import it. **`ElStorageMode` stays:** it is live local vs S3 dispatch for WAL/lake (`get_storage_mode`, adapters, CLI, Python), not leftover import-only. |
 | C4 | **One ingest encode path.** Delete `enqueue_legacy_record`, `FORCE_LEGACY_INGEST_FOR_BENCHMARK`, and the benchmark switch. Ingest builds Arrow (today’s exact path). JSON-only sources convert to Arrow **once** at the plugin/host boundary, not via a parked JSON enqueue. Slow-ingest evolution stays one worker; it MUST NOT keep a second row encoder. |
 | C5 | **One SEGF version on the read path.** Writer stays v4. Reader accepts **v4 only**. v3 bytes fail closed (`unsupported SEGF version`). Copy codec: accept **codec 2** only; unknown (including 1) fail closed without a named “codec 1 leftover” branch. |
 | C6 | **No ignored store YAML.** Delete `ManifoldStore.name`. Unknown field `name` is a load error (`deny_unknown_fields` already on the struct once `name` is gone). `mfd.store.type` must match what `store_for_config` opens (today: always fjall; YAML type is dead dispatch — either honor it or drop the field until 0002). This RFC: keep `type: fjall` as the only value; `store_for_config` opens fjall. |
 | C7 | **Reject-only tombstones stay reject-only, then drop the special cases when tests prove unknown keys already fail.** `offset_store` / `offset_dynamodb_table` / `SKIPPR_OFFSET_STORE` / `SKIPPR_OFFSET_DYNAMODB_TABLE` are already errors. After C1–C6, do not add new named reject lists for removed products. Unknown YAML keys already fail. Named tests that only exist to mention Dynamo table keys MAY fold into generic unknown-key tests. |
-| C8 | **Rename leftover names in the same change** (not adapters): `mfd-lease` → identity/paths crate (`mfd-identity` or fold into `mfd-wal-catalog` / `mfd-core` — pick **one**; do not leave a lease crate with no leases). `LeaseEpoch` → catalog epoch type if it is not a lease. `src/sqlrt/dst/leases.rs` → `apply_pending.rs` (or colocate under `migration/`). `OffsetStore` trait → a name that is the overlay + `offsets` family, or flatten into `ManifoldStore` so there is one KV trait. `source_compat.rs` / `sink_compat.rs`: rename to what they are, or delete if they only re-export. |
+| C8 | **Rename leftover names in the same change** (not adapters): `mfd-lease` → `mfd-identity` (paths + `PipelineKey` + `SegmentId` + `DurableError`). `LeaseEpoch` → `CatalogEpoch`. `src/sqlrt/dst/leases.rs` → `dst/apply_pending.rs`. `OffsetStore` trait → `ResumeOverlay` (in-process overlay + `offsets` family; not a second KV). `source_compat.rs` / `sink_compat.rs`: merge re-exports into `mfd-runtime-sdk` `lib.rs`; delete the modules. |
 | C9 | **No module-wide `#![allow(dead_code)]`.** `discover/mod.rs` (and `filter_float.rs`): wire unused types into the live discover/schema path or delete them **in the same change**. Remaining function-level `allow(dead_code)` is a punch list in §8; each item is delete or use, not a new allow. |
 | C10 | **Docs match the code in the same change.** CHANGELOG: leftover `db` is rejected, not migrated; product names are Manifold / `mfd` / `mfd.yml` / Manifold Store. Fix the dead `skippr-store-kv.md` link. `docs/docs/configuration/mfd-yml.md`: no `store.name`, no `type: sled`. Maintainer store doc: no migrate paragraph. |
 
@@ -198,6 +198,8 @@ Fail-closed messages are **short and operator-facing** (path + “not supported;
 - `wal_startup`: `hydrate_from_catalog` + `republish_all` + optional GC. **No** `import_if_needed`.
 - Startup probe: if `mutation.log`, `*.seg.commit`, or `legacy-wal-archive` is present, return `DurableError` / protocol mismatch.
 - Catalog decode: prefix `wal#slice#` → error, not `LegacySlice`.
+- Startup KV probe: `ManifoldStore::query_prefix` on `catalog/wal#slice#` → error if any key exists.
+- `CatalogRow` discriminant 2 stays reserved (never written; decode is an error) so live Compaction+ discriminants do not shift.
 
 **Operator:** installs that never ran a catalog-format start cannot boot this cut. That is the cutover. There is no dual-read.
 
@@ -207,7 +209,7 @@ Fail-closed messages are **short and operator-facing** (path + “not supported;
 
 - `import_metadata_json_if_needed` and its tests in `schema_store.rs`
 - Fetch/import block in `configuration.rs` (~local + S3 metadata.json)
-- `ElStorageMode` if unused after that
+- `ElStorageMode` **stays** (live local vs S3). Do not delete.
 
 **Keep**
 
@@ -226,7 +228,8 @@ Fail-closed messages are **short and operator-facing** (path + “not supported;
 
 **Keep**
 
-- Exact Arrow path
+- Exact Arrow path. **One dest schema:** `published_output_metadata` → `convert_mfd_to_arrow` (cached as `ARROW_SCHEMA`). Exact Arrow plans from that published dest; WAL RecordBatch schema **is** that Arrow schema; compact `project_batch`s onto it. `PipelineMetadata::output` is the alter fold that published dest already uses — MUST NOT flatten `output()` a second time into a parallel Metadata map. JSON flatten still reads the nested `output()` tree (`out_field_name` after flatten, else `source_field_name`). Unknown JSON keys miss on the first pass (evolution) and are ignored after the dest fold is current (DROP leftovers). Do not restore `enqueue_legacy_record`.
+- Fast ingest coerce (`fast_path_ingest` / published sibling dest). Exact Arrow miss → fast coerce → Exact Arrow retry. Fast miss → slow evolution → Exact Arrow retry on the evolved JSON. Fast ingest is not a second WAL encoder.
 - Slow-ingest worker + `EVOLUTION_LOCKS` (schema evolution, not a second encoder)
 - Deadletter records on evolution failure
 
@@ -255,8 +258,8 @@ Preferred (simplest that leaves one crate per job):
 
 | Today | Cut |
 |---|---|
-| `mfd-lease` | Rename to `mfd-identity` (paths + `PipelineKey` + `SegmentId` + `DurableError`) **or** fold `paths`/`identity` into `mfd-wal-catalog` if that crate is the only consumer. Do not keep the word `lease` in crate or type names. |
-| `LeaseEpoch` | `CatalogEpoch` (already the catalog fence generation) |
+| `mfd-lease` | Rename to `mfd-identity` (paths + `PipelineKey` + `SegmentId` + `DurableError`). Do not keep the word `lease` in crate or type names. |
+| `LeaseEpoch` | `CatalogEpoch` (catalog fence generation) |
 | `dst/leases.rs` | `dst/apply_pending.rs` |
 | `OffsetStore` | Keep the overlay trait only if it is not a second KV. If every method is `ManifoldStore` + in-process map, flatten and delete the trait. |
 | `*_compat.rs` in runtime-sdk | Merge re-exports into `lib.rs`; delete the modules |

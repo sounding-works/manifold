@@ -366,6 +366,10 @@ impl WalCatalogRead for SlateDbManifoldStore {
     ) -> Result<Vec<(CatalogKey, CatalogRow)>, CatalogError> {
         catalog_query_prefix(self, prefix, after, limit)
     }
+
+    fn catalog_sk_prefix_occupied(&self, sk_prefix: &str) -> Result<bool, CatalogError> {
+        crate::memory_kv::catalog_sk_prefix_occupied(self, sk_prefix)
+    }
 }
 
 impl WalCatalogStore for SlateDbManifoldStore {
@@ -398,5 +402,9 @@ impl WalCatalogRead for SlateDbReadStore {
         limit: usize,
     ) -> Result<Vec<(CatalogKey, CatalogRow)>, CatalogError> {
         catalog_query_prefix(self, prefix, after, limit)
+    }
+
+    fn catalog_sk_prefix_occupied(&self, sk_prefix: &str) -> Result<bool, CatalogError> {
+        crate::memory_kv::catalog_sk_prefix_occupied(self, sk_prefix)
     }
 }

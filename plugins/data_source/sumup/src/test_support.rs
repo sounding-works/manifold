@@ -5,7 +5,7 @@ use serde_json::Value;
 use mfd_runtime_sdk::plugins::cdc::CheckpointEnvelope;
 use mfd_runtime_sdk::plugins::{OffsetValidationEntry, SourcePayloadTask, SourceSyncContext};
 use mfd_runtime_sdk::protocol::RuntimeOffsetMaterializationHint;
-use mfd_runtime_sdk::source_compat::ThroughputMetrics;
+use mfd_runtime_sdk::ThroughputMetrics;
 
 use crate::privacy::{PrivacyConfig, PrivacyMode, PrivacyProfile};
 use crate::streams::StreamProfile;

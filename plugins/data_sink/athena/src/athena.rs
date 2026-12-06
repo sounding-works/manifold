@@ -26,7 +26,7 @@ use mfd_runtime_sdk::plugins::alter_ddl::{
     reject_unpublished_batch_columns, DestPublishCache, InstalledDestSchema,
 };
 use mfd_runtime_sdk::plugins::SinkWriteOutcome;
-use mfd_runtime_sdk::sink_compat::BufferChunker;
+use mfd_runtime_sdk::BufferChunker;
 use mfd_runtime_sdk::sink_idempotency::{
     legacy_chunk_idempotency_key, sidecar_manifest_object_key, GroupedWriteReceipt,
     ObjectWriteManifest,
@@ -65,7 +65,7 @@ use mfd_runtime_sdk::protocol::{
     GluePartitionCatalogIntentV1, RuntimeBinding, RuntimeExecutionContext, RuntimeOutputLayout,
     SinkWriteStats, CATALOG_INTENT_VERSION, GLUE_PARTITION_CATALOG_INTENT_VERSION,
 };
-use mfd_runtime_sdk::sink_compat::partition_time::TimePartitioner;
+use mfd_runtime_sdk::partition_time::TimePartitioner;
 use std::sync::atomic::Ordering;
 use tokio::sync::{Mutex, RwLock, Semaphore};
 use tokio::time::{sleep as tokio_sleep, Duration as TokioDuration};
@@ -482,7 +482,7 @@ mfd_runtime_sdk::declare_sink_spec!(
 fn is_deadletter_athena_target(binding: RuntimeBinding, namespace: &str, pipeline: &str) -> bool {
     binding == RuntimeBinding::Deadletter
         && namespace
-            == mfd_runtime_sdk::sink_compat::deadletter::table_name_for_pipeline(pipeline)
+            == mfd_runtime_sdk::deadletter::table_name_for_pipeline(pipeline)
 }
 
 fn require_glue_database(config: &DataSinkAthenaPluginConfig) -> io::Result<()> {

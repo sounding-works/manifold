@@ -20,7 +20,7 @@ pub mod dotenv;
 pub mod fsync;
 pub mod logger;
 pub mod logging;
-pub mod offset_store;
+pub mod resume_overlay;
 pub mod offsets;
 pub mod perf;
 pub mod plugin_config;
@@ -611,7 +611,7 @@ impl Helpers {
         Self::parse_time_field_with_fields(message, &config.get_transform_batch_time_fields())
     }
 
-    fn posix_seconds_from_json(value: &Value) -> Option<i64> {
+    pub(crate) fn posix_seconds_from_json(value: &Value) -> Option<i64> {
         match value {
             Value::String(s) => Helpers::posix_seconds_from_str(s),
             Value::Number(n) => {

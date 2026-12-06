@@ -14,7 +14,7 @@ use crate::migration::migrations_dir;
 use crate::plugins::DataSink;
 use crate::sqlrt::parser::AlterTableStatement;
 use crate::METADATA;
-use mfd_lease::DurableError;
+use mfd_identity::DurableError;
 use mfd_wal_catalog::{CatalogFence, ManifoldStore};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -303,7 +303,7 @@ fn config_columns(config: &Config, mode: FlattenMode) -> Result<Vec<OutputName>,
 async fn alter_wal_handle(
     config: &Config,
     offsets: &Arc<Offsets>,
-    pipeline: &mfd_lease::PipelineKey,
+    pipeline: &mfd_identity::PipelineKey,
 ) -> Result<Arc<crate::buffer::wal_handle::PipelineWalHandle>, MigrationError> {
     if let Some(handle) = crate::buffer::wal_handle::wal_handle_for(pipeline) {
         return Ok(handle);
@@ -395,7 +395,7 @@ mod tests {
             dest_meta: &OutputMetadata,
             alter: &CommittedAlter,
         ) -> Result<(), std::io::Error> {
-            let key = mfd_lease::PipelineKey::new("default", "migtest", "trips").unwrap();
+            let key = mfd_identity::PipelineKey::new("default", "migtest", "trips").unwrap();
             *self.saw_gate.lock().unwrap() = gate::is_exclusive(&key);
             if self.fail_dest {
                 return Err(std::io::Error::other("warehouse unavailable"));

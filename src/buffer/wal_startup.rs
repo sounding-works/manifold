@@ -1,9 +1,9 @@
 use std::sync::Arc;
 
-use mfd_lease::DurableError;
+use mfd_identity::DurableError;
 use mfd_wal_catalog::{CatalogRow, FormatPhase, FormatRow};
 
-use crate::buffer::wal_catalog_import::{gc_orphan_payloads, import_if_needed};
+use crate::buffer::wal_gc::gc_orphan_payloads;
 use crate::buffer::wal_handle::PipelineWalHandle;
 use crate::helpers::configuration::Config;
 
@@ -13,7 +13,8 @@ pub async fn wal_startup(
     gc_orphans: bool,
 ) -> Result<(), DurableError> {
     let started = std::time::Instant::now();
-    import_if_needed(handle, config)?;
+    reject_leftover_wal_files(handle)?;
+    reject_leftover_slice_keys(config)?;
     crate::buffer::ingest_buffer::Buffers::hydrate_from_catalog(handle, config);
     let acked = handle.apply_acked_in_memory()?;
     tracing::info!(compactions = acked.len(), "WAL catalog redo_acked begin");
@@ -41,6 +42,61 @@ pub async fn wal_startup(
     Ok(())
 }
 
+fn leftover_not_supported(path: impl std::fmt::Display) -> DurableError {
+    DurableError::ProtocolMismatch(format!("{path} is not supported; delete or re-discover"))
+}
+
+fn reject_leftover_wal_files(handle: &PipelineWalHandle) -> Result<(), DurableError> {
+    match handle.catalog().get(&mfd_wal_catalog::CatalogKey::Format) {
+        Ok(Some(CatalogRow::Format(FormatRow {
+            phase: FormatPhase::Imported,
+            ..
+        }))) => {
+            return Err(leftover_not_supported("wal#format Imported"));
+        }
+        Ok(_) => {}
+        Err(err) => return Err(DurableError::Io(err.to_string())),
+    }
+    let paths = handle.paths();
+    let mutation = paths.durable.join("mutation.log");
+    if mutation.exists() {
+        return Err(leftover_not_supported(mutation.display()));
+    }
+    let archive = paths.root.join("segment_buffer").join("legacy-wal-archive");
+    if archive.exists() {
+        return Err(leftover_not_supported(archive.display()));
+    }
+    if paths.completions.exists() {
+        return Err(leftover_not_supported(paths.completions.display()));
+    }
+    if paths.durable.exists() {
+        return Err(leftover_not_supported(paths.durable.display()));
+    }
+    if paths.segs.exists() {
+        for entry in std::fs::read_dir(&paths.segs).map_err(DurableError::from)? {
+            let path = entry.map_err(DurableError::from)?.path();
+            let name = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default();
+            if name.ends_with(".seg.commit") {
+                return Err(leftover_not_supported(path.display()));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn reject_leftover_slice_keys(config: &Config) -> Result<(), DurableError> {
+    let Some((kv, _)) = crate::helpers::offsets::live_kv_for(&config.mfd_store_dir()) else {
+        return Ok(());
+    };
+    mfd_wal_catalog::reject_leftover_slice_keys(kv.as_ref()).map_err(|err| match err {
+        mfd_wal_catalog::CatalogError::Io(msg) => DurableError::ProtocolMismatch(msg),
+        other => DurableError::Io(other.to_string()),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -49,14 +105,14 @@ mod tests {
     };
     use crate::buffer::segment_file::{PartitionKey, WalPayload};
     use crate::buffer::wal_handle::memory_catalog_for_test;
-    use crate::helpers::offset_store::{memory_offset_store, StoreOffsetStore};
+    use crate::helpers::resume_overlay::{memory_resume_overlay, StoreResumeOverlay};
     use crate::plugins::source_contract::WritePolicy;
     use arrow::array::Int32Array;
     use arrow::record_batch::RecordBatch;
     use arrow_schema::{DataType, Field, Schema};
-    use serial_test::serial;
-    use mfd_lease::{PipelineKey, PipelinePaths, SegmentId};
+    use mfd_identity::{PipelineKey, PipelinePaths, SegmentId};
     use mfd_wal_catalog::{CatalogKey, CatalogRow, CompactionId, CompactionState};
+    use serial_test::serial;
     use std::collections::HashMap;
     use std::sync::Arc;
     use std::time::SystemTime;
@@ -66,8 +122,8 @@ mod tests {
         let paths = PipelinePaths::disk(dir);
         let fence = mfd_wal_catalog::CatalogFence::local();
         let catalog = memory_catalog_for_test(fence);
-        let offsets: Arc<dyn crate::helpers::offset_store::OffsetStore> =
-            crate::helpers::offset_store::memory_offset_store();
+        let offsets: Arc<dyn crate::helpers::resume_overlay::ResumeOverlay> =
+            crate::helpers::resume_overlay::memory_resume_overlay();
         PipelineWalHandle::new(key, paths, catalog, offsets, fence)
     }
 
@@ -289,7 +345,6 @@ mod tests {
     fn wal_startup_log_lines_are_counts_and_progress() {
         let hydrate = include_str!("ingest_buffer.rs");
         let redo = include_str!("wal_handle.rs");
-        let import = include_str!("wal_catalog_import.rs");
         let startup = include_str!("wal_startup.rs")
             .split("#[cfg(test)]")
             .next()
@@ -317,7 +372,6 @@ mod tests {
         assert!(redo.contains("WAL catalog republish begin"));
         assert!(redo.contains("WAL catalog republish complete"));
         assert!(!redo.contains("acked compaction redo deferred; catalog row kept"));
-        assert!(import.contains("WAL_CATALOG_PROGRESS_EVERY"));
         assert!(startup.contains("WAL startup complete"));
         assert!(startup.contains("apply_acked_in_memory"));
         assert!(startup.contains("spawn_durable_redo"));
@@ -355,5 +409,60 @@ mod tests {
             other => panic!("expected live segment row, got {other:?}"),
         }
         assert!(handle.paths().segs.join("live-seg.seg").exists());
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn leftover_mutation_log_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let handle = test_handle(dir.path());
+        std::fs::create_dir_all(&handle.paths().durable).unwrap();
+        let leftover = handle.paths().durable.join("mutation.log");
+        std::fs::write(&leftover, b"legacy").unwrap();
+        let err = wal_startup(&handle, &Config::new(), false)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("is not supported"), "{err}");
+        assert!(err.contains("delete or re-discover"), "{err}");
+        assert!(!err.to_lowercase().contains("migrat"), "{err}");
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn leftover_slice_kv_fails_closed() {
+        crate::helpers::offsets::reset_live_kv();
+        let dir = tempfile::tempdir().unwrap();
+        let handle = test_handle(dir.path());
+        let fence = mfd_wal_catalog::CatalogFence::local();
+        let store = mfd_wal_catalog::MemoryManifoldStore::open(fence);
+        mfd_wal_catalog::ManifoldStore::commit(
+            &store,
+            &[mfd_wal_catalog::KvOp::Put {
+                key: mfd_wal_catalog::StoreFamily::Catalog.key(b"wal#slice#leftover#0"),
+                value: vec![1],
+            }],
+            fence,
+        )
+        .unwrap();
+        let config = Config::new();
+        crate::helpers::offsets::install_live_kv(
+            config.mfd_store_dir(),
+            std::sync::Arc::new(store),
+            fence,
+        );
+        let err = wal_startup(&handle, &config, false)
+            .await
+            .unwrap_err()
+            .to_string();
+        crate::helpers::offsets::reset_live_kv();
+        assert!(err.contains("is not supported"), "{err}");
+        assert!(err.contains("delete or re-discover"), "{err}");
+        assert_eq!(
+            err.matches("is not supported").count(),
+            1,
+            "operator message must not wrap twice: {err}"
+        );
+        assert!(!err.to_lowercase().contains("migrat"), "{err}");
     }
 }

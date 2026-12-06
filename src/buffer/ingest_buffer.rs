@@ -249,13 +249,31 @@ struct CompactionEntry {
 }
 
 struct CompactionWork {
-    pipeline: mfd_lease::PipelineKey,
+    pipeline: mfd_identity::PipelineKey,
     txn: CompactionTransaction,
     entries: Vec<CompactionEntry>,
 }
 
+fn dest_schema_for_compaction(work: &CompactionWork) -> Option<SchemaRef> {
+    let namespace = work.entries.first()?.idx.key.namespace.as_str();
+    crate::ARROW_SCHEMA
+        .get(namespace)
+        .map(|swap| SchemaRef::clone(&swap.load()))
+}
+
+fn align_compaction_batch(batch: RecordBatch, dest: Option<&SchemaRef>) -> io::Result<RecordBatch> {
+    let Some(dest) = dest else {
+        return Ok(batch);
+    };
+    if batch.schema().as_ref() == dest.as_ref() {
+        return Ok(batch);
+    }
+    crate::sqlrt::wal_table::project_batch(batch, dest)
+        .map_err(|err| io::Error::other(err.to_string()))
+}
+
 fn derive_compaction_sync_phase(
-    pipeline: &mfd_lease::PipelineKey,
+    pipeline: &mfd_identity::PipelineKey,
     cdc_ctx: Option<&crate::plugins::cdc::SyncContext>,
 ) -> io::Result<crate::plugins::cdc::SyncPhase> {
     let source_phase = crate::plugins::cdc::pipeline_ingest_phase(pipeline)
@@ -1020,18 +1038,6 @@ pub struct OffsetKeySerialize {
     pub(crate) position: u64,
 }
 
-use crate::ingest::record_types::{NormalizedRecord, SourceRecord};
-
-#[derive(Debug, Clone)]
-pub struct IngestRecord {
-    pub(crate) _namespace: String,
-    pub(crate) _partition: String,
-    pub(crate) _time: Option<i64>,
-    pub(crate) source: SourceRecord,
-    pub(crate) normalized: NormalizedRecord,
-    pub(crate) _offset_pos: u64,
-}
-
 pub struct IngestBufferBatch {
     pub(crate) offsets: HashMap<OffsetKey, u64>,
     pub(crate) sink_ref: String,
@@ -1188,7 +1194,7 @@ impl Buffers {
         handle: &crate::buffer::wal_handle::PipelineWalHandle,
         config: &Config,
         row: &mfd_wal_catalog::SegmentRow,
-    ) -> Result<(), mfd_lease::DurableError> {
+    ) -> Result<(), mfd_identity::DurableError> {
         let meta = handle.load_or_build_index_meta(row)?;
         let source = match &row.location {
             mfd_wal_catalog::PayloadLocation::Disk { path } => {
@@ -2471,7 +2477,7 @@ impl Buffers {
 
     fn manifest_payload_source(wal_ref: &WalPartRef) -> Option<SegmentSource> {
         if let Some(handle) = crate::buffer::wal_store::ingest_wal_handle() {
-            if let Ok(id) = mfd_lease::SegmentId::new(&wal_ref.segment_id) {
+            if let Ok(id) = mfd_identity::SegmentId::new(&wal_ref.segment_id) {
                 if let Ok(Some(mfd_wal_catalog::CatalogRow::Segment(row))) = handle
                     .catalog()
                     .get(&mfd_wal_catalog::CatalogKey::Segment(id))
@@ -2513,7 +2519,7 @@ impl Buffers {
         let Some(handle) = crate::buffer::wal_store::ingest_wal_handle() else {
             return false;
         };
-        let Ok(id) = mfd_lease::SegmentId::new(segment_id) else {
+        let Ok(id) = mfd_identity::SegmentId::new(segment_id) else {
             return false;
         };
         match handle
@@ -2628,7 +2634,7 @@ impl Buffers {
         })
     }
 
-    fn compaction_pipeline_key(config: &Config) -> Option<mfd_lease::PipelineKey> {
+    fn compaction_pipeline_key(config: &Config) -> Option<mfd_identity::PipelineKey> {
         match crate::pipeline_backend::pipeline_key(config) {
             Ok(pipeline) => Some(pipeline),
             Err(err) => {
@@ -3030,13 +3036,16 @@ impl Buffers {
             work.entries.clone(),
             Self::read_entry_batches,
         ));
+        let dest = dest_schema_for_compaction(work);
         while let Some(part) = parts.next().await {
             let (entry, entry_batches) = part?;
             Self::check_cdc_entry_rows(&entry, &entry_batches)?;
-            batches.extend(entry_batches);
+            for batch in entry_batches {
+                batches.push(align_compaction_batch(batch, dest.as_ref())?);
+            }
         }
 
-        let mut schema: Option<SchemaRef> = None;
+        let mut schema: Option<SchemaRef> = dest.clone();
         let mut seen_rows = 0u64;
         for batch in batches.iter() {
             if let Some(existing) = &schema {
@@ -3363,6 +3372,7 @@ impl Buffers {
 
         struct GroupedWalBatchStream {
             schema: Option<SchemaRef>,
+            dest: Option<SchemaRef>,
             rx: mpsc::Receiver<Result<GroupedStreamMsg, DataFusionError>>,
             producer_handle: tokio::task::JoinHandle<()>,
             next_entry_index: usize,
@@ -3409,6 +3419,13 @@ impl Buffers {
                         .remove(&(self.next_entry_index, self.next_batch_index))
                     {
                         Some(batch) => {
+                            let batch = match align_compaction_batch(batch, self.dest.as_ref()) {
+                                Ok(batch) => batch,
+                                Err(err) => {
+                                    self.finished = true;
+                                    return Some(Err(DataFusionError::External(Box::new(err))));
+                                }
+                            };
                             if let Some(existing) = &self.schema {
                                 if existing.as_ref() != batch.schema().as_ref() {
                                     self.finished = true;
@@ -3478,6 +3495,15 @@ impl Buffers {
                         if entry_index == self.next_entry_index
                             && batch_index == self.next_batch_index
                         {
+                            let batch = match align_compaction_batch(batch, self.dest.as_ref()) {
+                                Ok(batch) => batch,
+                                Err(err) => {
+                                    self.finished = true;
+                                    return TaskPoll::Ready(Some(Err(DataFusionError::External(
+                                        Box::new(err),
+                                    ))));
+                                }
+                            };
                             if let Some(existing) = &self.schema {
                                 if existing.as_ref() != batch.schema().as_ref() {
                                     self.finished = true;
@@ -3552,8 +3578,10 @@ impl Buffers {
             }
         }
 
+        let dest = dest_schema_for_compaction(work);
         let stream = Box::pin(GroupedWalBatchStream {
-            schema: None,
+            schema: dest.clone(),
+            dest,
             rx,
             producer_handle,
             next_entry_index: 0,
@@ -4432,7 +4460,7 @@ mod tests_wal_commit {
     }
 
     struct IngestStoreGuard {
-        key: mfd_lease::PipelineKey,
+        key: mfd_identity::PipelineKey,
     }
     impl Drop for IngestStoreGuard {
         fn drop(&mut self) {
@@ -4444,15 +4472,15 @@ mod tests_wal_commit {
         use crate::buffer::wal_handle::{
             install_wal_handle, memory_catalog_for_test, PipelineWalHandle,
         };
-        use crate::helpers::offset_store::OffsetStore;
-        use mfd_lease::{PipelineKey, PipelinePaths};
+        use crate::helpers::resume_overlay::ResumeOverlay;
+        use mfd_identity::{PipelineKey, PipelinePaths};
 
         let key = PipelineKey::new("t", "w", "wal-commit").unwrap();
         let root = PathBuf::from(config.get_data_dir());
         let paths = PipelinePaths::disk(&root);
         let fence = mfd_wal_catalog::CatalogFence::local();
         let catalog = memory_catalog_for_test(fence);
-        let store: Arc<dyn OffsetStore> =
+        let store: Arc<dyn ResumeOverlay> =
             offsets.bytes_store().cloned().expect("test offset store");
         let handle = PipelineWalHandle::new(key.clone(), paths, catalog, store, fence);
         install_wal_handle(handle);
@@ -4483,7 +4511,7 @@ mod tests_wal_commit {
     fn setup_data_dir() -> (PathBuf, EnvGuard) {
         // NOTE: Config/Data-dir is env-backed and process-global; tests run in parallel by default.
         // Hold a global lock so concurrent tests don't stomp each other's DATA_DIR and end up opening
-        // the same sled DB concurrently (sled forbids that and returns AlreadyOpenError).
+        // the same store concurrently (fjall forbids a second writer).
         let lock = env_lock();
         let td = temp_dir();
         let old_data_dir = std::env::var("DATA_DIR").ok();
@@ -4586,7 +4614,7 @@ mod tests_wal_commit {
                 format!("synthetic-{}.parquet", first.wal_ref.segment_id),
             );
             CompactionWork {
-                pipeline: mfd_lease::PipelineKey::new("t", "w", "synthetic").unwrap(),
+                pipeline: mfd_identity::PipelineKey::new("t", "w", "synthetic").unwrap(),
                 txn,
                 entries,
             }
@@ -5504,7 +5532,7 @@ mod tests_wal_commit {
             vec![wal_ref],
             "out.parquet".into(),
         );
-        let id = mfd_lease::SegmentId::new("leftoverseg").unwrap();
+        let id = mfd_identity::SegmentId::new("leftoverseg").unwrap();
         let mut drop_row = mfd_wal_catalog::CatalogTxn::new();
         drop_row
             .delete(

@@ -15,7 +15,7 @@ use mfd_runtime_sdk::plugins::source_contract::{
 use mfd_runtime_sdk::plugins::{
     DataSource, SourceExecutionContract, SourceOnceContract, SourceSyncContext,
 };
-use mfd_runtime_sdk::source_compat::{
+use mfd_runtime_sdk::{
     load_checkpoint_payload, submit_payload_batches_durable, IngestBatch,
 };
 use mfd_runtime_sdk::ManifoldConfig;

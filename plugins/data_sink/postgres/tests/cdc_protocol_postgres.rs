@@ -15,7 +15,7 @@ use mfd_plugin_data_sink_postgres::{
     CdcApplyMutation, CdcApplyRow, CdcApplyRowMetadata, CdcApplyValue, PostgresCdcBackend,
 };
 use mfd_runtime_sdk::plugins::cdc::{MutationKind, WalPartKind, WalPartMeta, WalRowMeta};
-use mfd_runtime_sdk::sink_compat::segment_file::{PartitionKey, SegmentFile, WalPayload};
+use mfd_runtime_sdk::segment_file::{PartitionKey, SegmentFile, WalPayload};
 
 fn incoming_hex(hex: &str) -> mfd_cdc::StoredWinner {
     mfd_cdc::StoredWinner::new(
