@@ -237,4 +237,31 @@ mod tests {
         assert!(!crate::memory_kv::catalog_sk_prefix_occupied(&empty, "wal#slice#").unwrap());
         reject_leftover_slice_keys(&empty).unwrap();
     }
+
+    #[test]
+    fn slatedb_leftover_slice_prefix_probe_fails_closed() {
+        let object_store: std::sync::Arc<dyn object_store::ObjectStore> =
+            std::sync::Arc::new(object_store::memory::InMemory::new());
+        let prefix = unique_slate_prefix();
+        let f = fence();
+        let store =
+            SlateDbManifoldStore::open(std::sync::Arc::clone(&object_store), &prefix, f).unwrap();
+        ManifoldStore::commit(
+            &store,
+            &[KvOp::Put {
+                key: StoreFamily::Catalog.key(b"wal#slice#leftover#0"),
+                value: vec![1],
+            }],
+            f,
+        )
+        .unwrap();
+        ManifoldStore::flush_durable(&store).unwrap();
+        assert!(WalCatalogRead::catalog_sk_prefix_occupied(&store, "wal#slice#").unwrap());
+        let err = reject_leftover_slice_keys(&store).unwrap_err().to_string();
+        assert!(err.contains("is not supported"), "{err}");
+        let reader = SlateDbReadStore::open(std::sync::Arc::clone(&object_store), &prefix).unwrap();
+        assert!(WalCatalogRead::catalog_sk_prefix_occupied(&reader, "wal#slice#").unwrap());
+        let empty = SlateDbManifoldStore::open(object_store, unique_slate_prefix(), f).unwrap();
+        assert!(!WalCatalogRead::catalog_sk_prefix_occupied(&empty, "wal#slice#").unwrap());
+    }
 }
