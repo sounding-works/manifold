@@ -19,7 +19,7 @@ export PATH="${HOME}/.duckdb/cli/latest:${PATH}"
 export AWS_EC2_METADATA_DISABLED=true
 
 work="${RUNNER_TEMP:-/tmp}/mfd-file-duckdb-${STORE_KIND}"
-mkdir -p "${work}/source" "${work}/warehouse" "${work}/data" "${work}/manifests" "${work}/slatedb"
+mkdir -p "${work}/source" "${work}/warehouse" "${work}/data" "${work}/manifests"
 cp tests/fixtures/formats/people.csv "${work}/source/people.csv"
 warehouse_uri="file://${work}/warehouse"
 

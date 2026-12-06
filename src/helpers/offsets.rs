@@ -1075,6 +1075,24 @@ mod tests {
 
     #[test]
     #[serial]
+    fn slatedb_reader_on_fresh_uri_is_empty() {
+        let root = tempfile::tempdir().unwrap();
+        let uri = format!("file://{}/slatedb", root.path().display());
+        let config = store_test_config(
+            root.path(),
+            crate::helpers::wal_storage::ManifoldStore::slatedb(&uri),
+        );
+        let reader = crate::helpers::store_open::open_configured_reader(&config)
+            .expect("fresh slatedb extra reader must not fail closed");
+        assert!(
+            reader.is_none(),
+            "first sync has no schema family until the writer creates the Store"
+        );
+        super::reset_live_kv();
+    }
+
+    #[test]
+    #[serial]
     fn slatedb_without_uri_fail_closed() {
         let root = tempfile::tempdir().unwrap();
         let config = store_test_config(
