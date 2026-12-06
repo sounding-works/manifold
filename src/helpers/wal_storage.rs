@@ -83,13 +83,16 @@ impl FromStr for ElStorageMode {
     }
 }
 
-/// ManifoldStore kind. Live engine is always fjall; leftover YAML `sled` maps here.
+/// ManifoldStore kind. Default is fjall; leftover YAML `sled` maps here. `slatedb` is explicit.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum, Deserialize, Serialize)]
 pub enum ManifoldStoreKind {
     #[default]
     #[serde(rename = "fjall", alias = "sled")]
     #[value(name = "fjall", alias = "sled")]
     Fjall,
+    #[serde(rename = "slatedb")]
+    #[value(name = "slatedb")]
+    SlateDb,
 }
 
 /// Durable Manifold KV store. Lock: `docs/docs/maintainers/manifold-store-kv.md`.
@@ -101,11 +104,50 @@ pub struct ManifoldStore {
     /// Leftover YAML; ignored. Not a remote table.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// Required when `kind` is slatedb. `file://` is dev/test; production is S3/R2.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uri: Option<String>,
+    /// Optional S3-compatible endpoint (R2). Ignored for fjall.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    /// Optional region for the Store object client. Ignored for fjall.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+    /// Path-style S3 (R2 default). Ignored for fjall.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_style: Option<bool>,
+}
+
+impl ManifoldStore {
+    pub fn fjall() -> Self {
+        Self {
+            kind: ManifoldStoreKind::Fjall,
+            name: None,
+            uri: None,
+            endpoint: None,
+            region: None,
+            path_style: None,
+        }
+    }
+
+    pub fn slatedb(uri: impl Into<String>) -> Self {
+        Self {
+            kind: ManifoldStoreKind::SlateDb,
+            name: None,
+            uri: Some(uri.into()),
+            endpoint: None,
+            region: None,
+            path_style: None,
+        }
+    }
 }
 
 impl ManifoldStoreKind {
     pub fn as_str(self) -> &'static str {
-        "fjall"
+        match self {
+            Self::Fjall => "fjall",
+            Self::SlateDb => "slatedb",
+        }
     }
 
     pub fn default_for_wal(_storage: WalStorage) -> Self {
@@ -119,9 +161,142 @@ impl FromStr for ManifoldStoreKind {
     fn from_str(raw: &str) -> Result<Self, Self::Err> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "" | "sled" | "fjall" => Ok(Self::Fjall),
+            "slatedb" => Ok(Self::SlateDb),
             other => Err(ConfigError::InvalidManifoldStore(other.to_owned())),
         }
     }
+}
+
+impl ManifoldStore {
+    pub fn from_kind(kind: ManifoldStoreKind) -> Self {
+        Self {
+            kind,
+            name: None,
+            uri: None,
+            endpoint: None,
+            region: None,
+            path_style: None,
+        }
+    }
+
+    pub fn object_opts(&self) -> mfd_wal_catalog::StoreObjectOpts {
+        mfd_wal_catalog::StoreObjectOpts {
+            endpoint: self.endpoint.clone(),
+            region: self.region.clone(),
+            path_style: self.path_style,
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        match self.kind {
+            ManifoldStoreKind::Fjall => Ok(()),
+            ManifoldStoreKind::SlateDb => match self.uri.as_deref().map(str::trim) {
+                Some(uri) if !uri.is_empty() => mfd_wal_catalog::StoreLocation::parse(uri)
+                    .map(|_| ())
+                    .map_err(|err| ConfigError::InvalidStore(err.to_string())),
+                _ => Err(ConfigError::SlateDbUriRequired),
+            },
+        }
+    }
+}
+
+/// S5: one live engine on a DATA_DIR. Fjall dir + slatedb type (or a live
+/// slatedb prefix + fjall type) fail closed. No migrate in this RFC.
+pub fn reject_engine_mix(
+    kind: ManifoldStoreKind,
+    store_dir: &std::path::Path,
+    uri: Option<&str>,
+) -> Result<(), ConfigError> {
+    let fjall_dir = store_dir.join("fjall");
+    match kind {
+        ManifoldStoreKind::SlateDb => {
+            if fjall_dir.is_dir() {
+                return Err(ConfigError::InvalidStore(format!(
+                    "DATA_DIR Manifold Store already has fjall at {}; type slatedb is a hard cutover, not a migrate",
+                    fjall_dir.display()
+                )));
+            }
+            if let Some(data_dir) = store_dir.parent() {
+                let sled = data_dir.join("db");
+                if sled.exists() {
+                    return Err(ConfigError::InvalidStore(format!(
+                        "leftover sled db at {} ; migrate on fjall first, then slatedb",
+                        sled.display()
+                    )));
+                }
+            }
+            Ok(())
+        }
+        ManifoldStoreKind::Fjall => {
+            if let Some(data_dir) = store_dir.parent() {
+                let slate = data_dir.join("slatedb");
+                if slate.is_dir()
+                    && slate
+                        .read_dir()
+                        .map(|mut d| d.next().is_some())
+                        .unwrap_or(false)
+                {
+                    return Err(ConfigError::InvalidStore(format!(
+                        "DATA_DIR {} has a slatedb directory while type is fjall; one live engine, no migrate",
+                        data_dir.display()
+                    )));
+                }
+            }
+            if let Some(uri) = uri.map(str::trim).filter(|u| !u.is_empty()) {
+                let loc = mfd_wal_catalog::StoreLocation::parse(uri)
+                    .map_err(|err| ConfigError::InvalidStore(err.to_string()))?;
+                if loc.is_file() {
+                    if let mfd_wal_catalog::StoreLocation::File { root } = &loc {
+                        if root.exists()
+                            && root
+                                .read_dir()
+                                .map(|mut d| d.next().is_some())
+                                .unwrap_or(false)
+                        {
+                            return Err(ConfigError::InvalidStore(format!(
+                                "SlateDB prefix at {} is non-empty; type fjall is a hard cutover, not a migrate",
+                                root.display()
+                            )));
+                        }
+                    }
+                } else {
+                    return Err(ConfigError::InvalidStore(
+                        "mfd.store.uri is set while type is fjall; one live engine per DATA_DIR"
+                            .into(),
+                    ));
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+/// S6: Store object prefix ≠ WAL payload prefix ≠ Iceberg warehouse.
+pub fn reject_store_prefix_clash(
+    uri: &str,
+    wal_prefix: &str,
+    warehouses: &[String],
+) -> Result<(), ConfigError> {
+    let loc = mfd_wal_catalog::StoreLocation::parse(uri)
+        .map_err(|err| ConfigError::InvalidStore(err.to_string()))?;
+    if mfd_wal_catalog::store_clashes_with_wal_prefix(&loc, wal_prefix) {
+        return Err(ConfigError::InvalidStore(format!(
+            "mfd.store.uri {uri} collides with WAL prefix {wal_prefix}"
+        )));
+    }
+    for warehouse in warehouses {
+        if mfd_wal_catalog::store_clashes_with_warehouse(&loc, warehouse) {
+            return Err(ConfigError::InvalidStore(format!(
+                "mfd.store.uri {uri} collides with Iceberg warehouse {warehouse}"
+            )));
+        }
+        if mfd_wal_catalog::warehouse_clashes_with_wal_prefix(warehouse, wal_prefix) {
+            return Err(ConfigError::InvalidStore(format!(
+                "Iceberg warehouse {warehouse} collides with WAL prefix {wal_prefix}"
+            )));
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
@@ -130,8 +305,12 @@ pub enum ConfigError {
     InvalidWalStorage(String),
     #[error("invalid mfd_el_storage_mode value '{0}'; expected local or s3")]
     InvalidElStorageMode(String),
-    #[error("invalid mfd.store.type value '{0}'; dynamodb is not Manifold Store (local fjall on DATA_DIR)")]
+    #[error("invalid mfd.store.type value '{0}'; expected fjall or slatedb (leftover sled maps to fjall); dynamodb is not Manifold Store")]
     InvalidManifoldStore(String),
+    #[error("mfd.store.type=slatedb requires mfd.store.uri")]
+    SlateDbUriRequired,
+    #[error("{0}")]
+    InvalidStore(String),
     #[error("Iceberg sink config is invalid: {0}")]
     IcebergConfigInvalid(String),
     #[error("pipeline '{0}' not found")]
@@ -226,6 +405,10 @@ mod tests {
             "fjall".parse::<ManifoldStoreKind>().unwrap(),
             ManifoldStoreKind::Fjall
         );
+        assert_eq!(
+            "slatedb".parse::<ManifoldStoreKind>().unwrap(),
+            ManifoldStoreKind::SlateDb
+        );
     }
 
     #[test]
@@ -233,6 +416,60 @@ mod tests {
         let store: ManifoldStore = serde_yaml::from_str("type: sled\n").unwrap();
         assert_eq!(store.kind, ManifoldStoreKind::Fjall);
         assert!(serde_yaml::from_str::<ManifoldStore>("type: dynamodb\nname: offsets\n").is_err());
+    }
+
+    #[test]
+    fn mfd_store_yaml_slatedb_requires_uri() {
+        let missing: ManifoldStore = serde_yaml::from_str("type: slatedb\n").unwrap();
+        assert_eq!(missing.kind, ManifoldStoreKind::SlateDb);
+        assert_eq!(missing.validate(), Err(ConfigError::SlateDbUriRequired));
+        let store: ManifoldStore =
+            serde_yaml::from_str("type: slatedb\nuri: s3://acme-mfd-store/tenants/acme/prod\n")
+                .unwrap();
+        assert_eq!(store.kind, ManifoldStoreKind::SlateDb);
+        store.validate().unwrap();
+    }
+
+    #[test]
+    fn data_dir_mix_fail_closed() {
+        let root = tempfile::tempdir().unwrap();
+        let store_dir = root.path().join("manifold-store");
+        std::fs::create_dir_all(store_dir.join("fjall")).unwrap();
+        assert!(reject_engine_mix(
+            ManifoldStoreKind::SlateDb,
+            &store_dir,
+            Some("file:///tmp/slatedb")
+        )
+        .is_err());
+        let empty = tempfile::tempdir().unwrap();
+        reject_engine_mix(
+            ManifoldStoreKind::SlateDb,
+            empty.path(),
+            Some("file:///tmp/slatedb"),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn store_prefix_clash_is_fail_closed() {
+        reject_store_prefix_clash(
+            "s3://acme/ten/ws/pipe/segments",
+            "ten/ws/pipe/segments",
+            &[],
+        )
+        .unwrap_err();
+        reject_store_prefix_clash(
+            "s3://acme/tenants/acme/prod",
+            "ten/ws/pipe/segments",
+            &["s3://acme".to_string()],
+        )
+        .unwrap();
+        reject_store_prefix_clash(
+            "s3://lake/wh",
+            "ten/ws/pipe/segments",
+            &["s3://lake/wh".to_string()],
+        )
+        .unwrap_err();
     }
 
     #[test]
@@ -273,8 +510,11 @@ mod tests {
             lock.contains("checksums differ, fail closed"),
             "local vs S3 metadata.json conflict must be fail-closed"
         );
-        assert!(lock
-            .contains("Ephemeral hosts without a durable DATA_DIR are unsupported this milestone"));
+        assert!(
+            lock.contains("unsupported for fjall") && lock.contains("supported for slatedb"),
+            "ephemeral hosts are fjall-unsupported and slatedb-supported on a durable Store URI"
+        );
+        assert!(lock.contains("slatedb"), "live trait impls include slatedb");
         assert!(lock.contains("MUST NOT select an Iceberg catalog backend via mfd.store.type"));
         assert!(
             lock.contains("Writer OCC is CatalogFence on trait commit"),
@@ -417,6 +657,58 @@ mod tests {
             "Python stub must export FjallStore"
         );
         assert!(
+            include_str!("../../mfd.pyi").contains("class SlateDbStore"),
+            "Python stub must export SlateDbStore"
+        );
+        assert!(
+            !include_str!("../../src/helpers/store_open.rs").contains("slatedb::Db"),
+            "host callers MUST NOT name slatedb::Db"
+        );
+        let tables_prod = include_str!("../../src/sqlrt/tables.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap();
+        let apply_prod = include_str!("../../src/compute/apply.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap();
+        assert!(
+            tables_prod.contains("open_configured_reader")
+                && !tables_prod.contains("FjallReadStore::open"),
+            "query extra readers share store_open, not a hard-coded fjall path"
+        );
+        assert!(
+            apply_prod.contains("open_configured_reader")
+                && !apply_prod.contains("FjallReadStore::open"),
+            "compute extra readers share store_open, not a hard-coded fjall path"
+        );
+        let ingest_prod = include_str!("../../src/ingest_work.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap();
+        assert!(
+            ingest_prod.contains("live_kv_for_config")
+                && !ingest_prod.contains("live_kv_for(&config.mfd_store_dir())"),
+            "ingest live writer lookup is store_cache_key, not DATA_DIR"
+        );
+        let telemetry_prod = include_str!("../../src/telemetry/mod.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap();
+        assert!(
+            telemetry_prod.contains("live_kv_for_config")
+                && !telemetry_prod.contains("live_kv_for(&config.mfd_store_dir())"),
+            "telemetry live writer lookup is store_cache_key, not DATA_DIR"
+        );
+        assert!(
+            !include_str!("../../crates/mfd-wal-catalog/src/slatedb_kv.rs").contains("SLATEDB_"),
+            "no SLATEDB_* impl knobs"
+        );
+        assert!(
+            include_str!("../../mfd.pyi").contains("Store: TypeAlias = FjallStore"),
+            "Store alias stays FjallStore (default)"
+        );
+        assert!(
             !include_str!("../../src/helpers/offsets.rs").contains("fn vacuum("),
             "sled vacuum is not Manifold Store"
         );
@@ -519,6 +811,7 @@ mod tests {
 
         let mut sled_opens = Vec::new();
         let mut builders = Vec::new();
+        let mut slatedb_dbs = Vec::new();
         for path in &files {
             let rel = path
                 .strip_prefix(root)
@@ -530,11 +823,15 @@ mod tests {
                 sled_opens.push(rel.clone());
             }
             if prod.contains("Database::builder") {
-                builders.push(rel);
+                builders.push(rel.clone());
+            }
+            if prod.contains("slatedb::Db") {
+                slatedb_dbs.push(rel);
             }
         }
         sled_opens.sort();
         builders.sort();
+        slatedb_dbs.sort();
         assert_eq!(
             sled_opens,
             vec![
@@ -547,6 +844,11 @@ mod tests {
             builders,
             vec!["crates/mfd-wal-catalog/src/fjall_kv.rs".to_string()],
             "Database::builder is the fjall impl only: {builders:?}"
+        );
+        assert_eq!(
+            slatedb_dbs,
+            vec!["crates/mfd-wal-catalog/src/slatedb_kv.rs".to_string()],
+            "callers MUST NOT name slatedb::Db: {slatedb_dbs:?}"
         );
     }
 }

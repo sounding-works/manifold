@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- `SlateDbManifoldStore` is a third `ManifoldStore` engine (`mfd.store.type: slatedb` plus `uri`). Default remains fjall. Python `SlateDbStore(uri=...)` sits next to `FjallStore()`.
+
 ### Changed
 
 - CDC is one plugin-to-sink construction: `OrderToken` / `EventId` / `IngestBatchId` newtypes, `WalRowMeta::new` write and `CdcEvent::from_wal` read, and one P5 Arrow spelling (`_mfd_cdc_mutation` Int32, `_mfd_cdc_order` Binary, `_mfd_cdc_seq`/`_mfd_cdc_row` Int64, `_mfd_cdc_ord` Int32). Query, Iceberg, and warehouse stage share that spelling.

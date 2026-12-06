@@ -17,6 +17,7 @@ from mfd import (
     DataSourcePostgres,
     DataSourceS3,
     FjallStore,
+    SlateDbStore,
     EnvRef,
     LocalStorage,
     Pipeline,
@@ -170,11 +171,20 @@ def test_store_writes_type_and_name():
     assert "offset_store" not in raw
 
 
+def test_slatedb_store_writes_type_and_uri():
+    raw = Config().store(SlateDbStore(uri="s3://acme-mfd-store/tenants/acme/prod")).to_yaml()
+    assert "type: slatedb" in raw
+    assert "uri: s3://acme-mfd-store/tenants/acme/prod" in raw
+    assert "dynamodb" not in raw
+
+
 def test_storage_and_store_reject_wrong_types():
     with pytest.raises(TypeError, match="LocalStorage"):
         Config().storage("local")  # type: ignore[arg-type]
     with pytest.raises(TypeError, match="FjallStore"):
         Config().store(LocalStorage())  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        SlateDbStore(uri="")  # type: ignore[arg-type]
 
 
 def test_env_ref_validates_name():

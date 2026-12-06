@@ -155,16 +155,7 @@ fn mfd_store_read(
     pipeline: &str,
 ) -> Result<Option<Arc<dyn mfd_wal_catalog::ManifoldStoreRead>>, DataFusionError> {
     let bound = config.bind_pipeline(pipeline);
-    let dir = bound.mfd_store_dir();
-    if let Some((kv, _)) = crate::helpers::offsets::live_kv_for(&dir) {
-        return Ok(Some(kv));
-    }
-    if !std::path::Path::new(&dir).exists() {
-        return Ok(None);
-    }
-    mfd_wal_catalog::FjallReadStore::open(&dir)
-        .map(|store| Some(Arc::new(store) as Arc<dyn mfd_wal_catalog::ManifoldStoreRead>))
-        .map_err(|err| DataFusionError::Plan(err.to_string()))
+    crate::helpers::store_open::open_configured_reader(&bound).map_err(DataFusionError::Plan)
 }
 
 pub async fn register_compute_tables(

@@ -5,8 +5,8 @@ use Result;
 use crate::helpers::configuration::Config;
 use crate::helpers::offset_store::{OffsetStore, StoreOffsetStore};
 use crate::plugins::cdc::CheckpointEnvelope;
-use serde_derive::{Deserialize, Serialize};
 use mfd_wal_catalog::ManifoldStoreRead;
+use serde_derive::{Deserialize, Serialize};
 use thiserror::Error;
 use {
     byteorder::LittleEndian,
@@ -136,11 +136,20 @@ impl From<OffsetsError> for std::io::Error {
     }
 }
 
-fn reject_leftover_sled_db(data_dir: &str) -> Result<(), OffsetsError> {
+fn reject_leftover_sled_db(
+    data_dir: &str,
+    kind: crate::helpers::wal_storage::ManifoldStoreKind,
+) -> Result<(), OffsetsError> {
     let sled_path = std::path::PathBuf::from(format!("{data_dir}/{SLED_NAME}"));
     if sled_path.exists() {
+        let detail = match kind {
+            crate::helpers::wal_storage::ManifoldStoreKind::SlateDb => {
+                " is not migrated; migrate on fjall first"
+            }
+            crate::helpers::wal_storage::ManifoldStoreKind::Fjall => " is not migrated",
+        };
         return Err(OffsetsError::Store(format!(
-            "leftover {SLED_NAME} at {} is not migrated",
+            "leftover {SLED_NAME} at {}{detail}",
             sled_path.display()
         )));
     }
@@ -188,6 +197,17 @@ pub fn reset_live_kv() {
     LIVE_KV.with(|slot| slot.borrow_mut().clear());
 }
 
+/// One live-writer lookup. The cache key is `store_cache_key` (fjall DATA_DIR or slatedb URI).
+pub fn live_kv_for_config(
+    config: &Config,
+) -> Option<(
+    Arc<dyn mfd_wal_catalog::ManifoldStore>,
+    mfd_wal_catalog::CatalogFence,
+)> {
+    let key = crate::helpers::store_open::store_cache_key(config).ok()?;
+    live_kv_for(&key)
+}
+
 pub fn live_kv_for(
     store_dir: &str,
 ) -> Option<(
@@ -217,15 +237,13 @@ pub fn store_for_config(
     ),
     String,
 > {
-    let dir = config.mfd_store_dir();
-    if let Some(live) = live_kv_for(&dir) {
+    let key = crate::helpers::store_open::store_cache_key(config)?;
+    if let Some(live) = live_kv_for(&key) {
         return Ok(live);
     }
     let fence = mfd_wal_catalog::CatalogFence::local();
-    let kv =
-        mfd_wal_catalog::FjallManifoldStore::open(&dir, fence).map_err(|err| err.to_string())?;
-    let kv: Arc<dyn mfd_wal_catalog::ManifoldStore> = Arc::new(kv);
-    install_live_kv(dir, Arc::clone(&kv), fence);
+    let kv = crate::helpers::store_open::open_configured_store(config, fence)?;
+    install_live_kv(key, Arc::clone(&kv), fence);
     Ok((kv, fence))
 }
 
@@ -274,9 +292,10 @@ impl Offsets {
     }
 
     pub fn init(config: &Config) -> Result<Offsets, OffsetsError> {
-        crate::pipeline_backend::configured_kind(config).map_err(OffsetsError::AlreadyOpenError)?;
+        let kind = crate::pipeline_backend::configured_kind(config)
+            .map_err(OffsetsError::AlreadyOpenError)?;
         let data_dir = config.get_data_dir();
-        reject_leftover_sled_db(&data_dir)?;
+        reject_leftover_sled_db(&data_dir, kind)?;
         let (kv, fence) = store_for_config(config).map_err(OffsetsError::AlreadyOpenError)?;
         let offsets_backend = StoreOffsetStore::new(Arc::clone(&kv), fence);
         let backend: Arc<dyn OffsetStore> = Arc::new(offsets_backend);
@@ -696,10 +715,18 @@ mod tests {
     fn leftover_sled_db_fails_closed() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join(crate::helpers::offsets::SLED_NAME)).unwrap();
-        let err = super::reject_leftover_sled_db(dir.path().to_str().unwrap()).unwrap_err();
+        let err = super::reject_leftover_sled_db(
+            dir.path().to_str().unwrap(),
+            crate::helpers::wal_storage::ManifoldStoreKind::Fjall,
+        )
+        .unwrap_err();
         assert!(err.to_string().contains("leftover db"), "{err}");
         let empty = tempfile::tempdir().unwrap();
-        super::reject_leftover_sled_db(empty.path().to_str().unwrap()).unwrap();
+        super::reject_leftover_sled_db(
+            empty.path().to_str().unwrap(),
+            crate::helpers::wal_storage::ManifoldStoreKind::Fjall,
+        )
+        .unwrap();
     }
 
     #[test]
@@ -980,6 +1007,129 @@ mod tests {
                 .contains("Remote offset operation failed authoritatively"),
             "{err}"
         );
+    }
+
+    fn store_test_config(
+        root: &std::path::Path,
+        store: crate::helpers::wal_storage::ManifoldStore,
+    ) -> crate::helpers::configuration::Config {
+        use crate::helpers::configuration::{Manifold, Pipeline};
+        use crate::helpers::wal_storage::ElStorageMode;
+        std::fs::create_dir_all(root).unwrap();
+        crate::helpers::offsets::reset_live_kv();
+        let mut config = crate::helpers::configuration::Config::new();
+        config.mfd = Some(Manifold {
+            workspace: Some("ws".into()),
+            tenant: Some("ten".into()),
+            mfd_el_storage_mode: Some(ElStorageMode::Local),
+            store: Some(store),
+            ..Manifold::default()
+        });
+        config.pipelines.insert(
+            "pipe".into(),
+            Pipeline {
+                data_dir: Some(root.display().to_string()),
+                ..Pipeline::default()
+            },
+        );
+        config.bind_pipeline("pipe")
+    }
+
+    #[test]
+    #[serial]
+    fn store_for_config_honors_slatedb_kind() {
+        let root = tempfile::tempdir().unwrap();
+        let uri = format!("file://{}/slatedb", root.path().display());
+        let config = store_test_config(
+            root.path(),
+            crate::helpers::wal_storage::ManifoldStore::slatedb(&uri),
+        );
+        let (store, fence) = super::store_for_config(&config).expect("slatedb store");
+        store
+            .commit(
+                &[mfd_wal_catalog::KvOp::Put {
+                    key: mfd_wal_catalog::StoreFamily::Offsets.key(b"k"),
+                    value: b"v".to_vec(),
+                }],
+                fence,
+            )
+            .unwrap();
+        store.flush_durable().unwrap();
+        assert_eq!(
+            store
+                .get(&mfd_wal_catalog::StoreFamily::Offsets.key(b"k"))
+                .unwrap()
+                .as_deref(),
+            Some(b"v".as_slice())
+        );
+        assert!(
+            super::live_kv_for_config(&config).is_some(),
+            "slatedb live writer is keyed by Store URI, not DATA_DIR"
+        );
+        assert!(
+            super::live_kv_for(&config.mfd_store_dir()).is_none(),
+            "DATA_DIR is not the slatedb live-kv identity"
+        );
+        super::reset_live_kv();
+    }
+
+    #[test]
+    #[serial]
+    fn slatedb_without_uri_fail_closed() {
+        let root = tempfile::tempdir().unwrap();
+        let config = store_test_config(
+            root.path(),
+            crate::helpers::wal_storage::ManifoldStore {
+                kind: crate::helpers::wal_storage::ManifoldStoreKind::SlateDb,
+                name: None,
+                uri: None,
+                endpoint: None,
+                region: None,
+                path_style: None,
+            },
+        );
+        let Err(err) = super::store_for_config(&config) else {
+            panic!("type slatedb without uri must fail closed");
+        };
+        assert!(err.contains("uri"), "{err}");
+    }
+
+    #[test]
+    #[serial]
+    fn data_dir_fjall_plus_slatedb_mix_fail_closed() {
+        let root = tempfile::tempdir().unwrap();
+        let store_dir = root.path().join("ws_pipe").join("manifold-store");
+        std::fs::create_dir_all(store_dir.join("fjall")).unwrap();
+        let uri = format!("file://{}/slatedb", root.path().display());
+        let config = store_test_config(
+            root.path(),
+            crate::helpers::wal_storage::ManifoldStore::slatedb(&uri),
+        );
+        let Err(err) = super::store_for_config(&config) else {
+            panic!("fjall dir plus slatedb type must fail closed");
+        };
+        assert!(err.contains("fjall") && err.contains("slatedb"), "{err}");
+        let Err(reader_err) = crate::helpers::store_open::open_configured_reader(&config) else {
+            panic!("extra reader must fail closed on DATA_DIR mix");
+        };
+        assert!(
+            reader_err.contains("fjall") && reader_err.contains("slatedb"),
+            "{reader_err}"
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn store_uri_wal_prefix_clash_fail_closed() {
+        let root = tempfile::tempdir().unwrap();
+        let config = store_test_config(
+            root.path(),
+            crate::helpers::wal_storage::ManifoldStore::slatedb("s3://acme/ten/ws/pipe/segments"),
+        );
+        let Err(err) = super::store_for_config(&config) else {
+            panic!("store URI colliding with WAL prefix must fail closed");
+        };
+        assert!(err.contains("WAL prefix"), "{err}");
     }
 
     // #[test]

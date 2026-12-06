@@ -1005,27 +1005,7 @@ pub fn published_stateless_select(
 fn journal_store_read(
     config: &Config,
 ) -> Result<Option<Arc<dyn ManifoldStoreRead>>, ComputeApplyError> {
-    let dir = journal_store_dir(config);
-    if let Some((kv, _)) = crate::helpers::offsets::live_kv_for(&dir) {
-        return Ok(Some(kv));
-    }
-    if !std::path::Path::new(&dir).exists() {
-        return Ok(None);
-    }
-    mfd_wal_catalog::FjallReadStore::open(&dir)
-        .map(|store| Some(Arc::new(store) as Arc<dyn ManifoldStoreRead>))
-        .map_err(|err| ComputeApplyError::Message(err.to_string()))
-}
-
-fn journal_store_dir(config: &Config) -> String {
-    let mut data_dir = config.get_pipeline_data_dir();
-    if data_dir.ends_with('/') {
-        data_dir.pop();
-    }
-    if !Config::truth_value(&Config::getenv("SKIPPR_PIPELINE_DATA_ROOT", "false")) {
-        data_dir = format!("{}/{}", data_dir, config.get_full_namespace_name());
-    }
-    format!("{data_dir}/manifold-store")
+    crate::helpers::store_open::open_configured_reader(config).map_err(ComputeApplyError::Message)
 }
 
 fn event_time_col(

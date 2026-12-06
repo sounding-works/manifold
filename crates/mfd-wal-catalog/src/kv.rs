@@ -1,4 +1,4 @@
-//! One Manifold Store trait. Families share this KV. Live impls: memory and fjall.
+//! One Manifold Store trait. Families share this KV. Live impls: memory, fjall, and slatedb.
 
 use std::sync::Arc;
 

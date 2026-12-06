@@ -50,7 +50,7 @@ Global flags work with every command. You can put them before or after the comma
 | `--log [LEVEL]` | Off | Print logs to stderr. `LEVEL` is `trace`, `debug`, `info`, `warn`, or `error`; `--log` on its own means `info`. Logs are always written to `logs/mfd.<date>.log`, with or without this flag. |
 | `--wal-storage <MODE>` | `disk` | Where the WAL keeps buffered batches: `disk` or `s3`. Same as `WAL_STORAGE`. See [WAL and buffering](/configuration/buffering). |
 | `--wal-s3-bucket <BUCKET>` | State bucket | S3 bucket for WAL segments when `--wal-storage s3`. Same as `SKIPPR_WAL_S3_BUCKET`. A `mfd.wal_s3_bucket` value in `mfd.yml` takes precedence. |
-| `--store-type <TYPE>` | `fjall` | Manifold Store engine is `fjall`. Leftover `sled` maps to `fjall` and is not a live engine choice. Same as `SKIPPR_STORE_TYPE`. A `mfd.store.type` value in `mfd.yml` takes precedence. `dynamodb` is an error. See [Manifold Store](/configuration/manifold-store). |
+| `--store-type <TYPE>` | `fjall` | Manifold Store engine: `fjall` (default) or `slatedb`. Leftover `sled` maps to `fjall` and is not a live engine choice. Same as `SKIPPR_STORE_TYPE`. A `mfd.store.type` value in `mfd.yml` takes precedence. `slatedb` needs `mfd.store.uri`. `dynamodb` is an error. See [Manifold Store](/configuration/manifold-store). |
 | `--workspace <NAME>` | None | Written to `mfd.workspace` by `mfd connect`. Other commands ignore it and read `mfd.yml`. |
 | `--storage-mode <MODE>` | None | `local` or `s3`. Written to `mfd.mfd_el_storage_mode` by `mfd connect`. Other commands ignore it. |
 | `--mfd-s3-bucket <BUCKET>` | None | Written to `mfd.mfd_s3_bucket` by `mfd connect`. Other commands ignore it. |

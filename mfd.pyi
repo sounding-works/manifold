@@ -42,6 +42,14 @@ class FjallStore:
 
     def __new__(cls) -> FjallStore: ...
 
+@final
+class SlateDbStore:
+    """Object-store ManifoldStore (`store.type: slatedb`). `file://` is dev/test."""
+
+    def __new__(cls, uri: str) -> SlateDbStore: ...
+    @property
+    def uri(self) -> str: ...
+
 Store: TypeAlias = FjallStore
 
 @final
@@ -116,8 +124,8 @@ class Config:
     def storage(self, value: Storage) -> Config:
         """Where engine state lives: `LocalStorage()` or `S3Storage(bucket)`."""
         ...
-    def store(self, value: Store) -> Config:
-        """ManifoldStore for offsets, WAL catalog, stream state, and schema: `FjallStore()`."""
+    def store(self, value: FjallStore | SlateDbStore) -> Config:
+        """ManifoldStore for offsets, WAL catalog, stream state, and schema: `FjallStore()` or `SlateDbStore(uri=...)`."""
         ...
     def wal_s3_bucket(self, value: str) -> Config:
         """Dedicated S3 bucket for WAL segments. Falls back to the storage bucket."""
@@ -661,12 +669,12 @@ DataSinkConfig: TypeAlias = (
     | DataSinkFile
     | DataSinkGcs
     | DataSinkKafka
+    | DataSinkManifoldLake
     | DataSinkMotherduck
     | DataSinkPostgres
     | DataSinkRedshift
     | DataSinkS3
     | DataSinkSftp
-    | DataSinkManifoldLake
     | DataSinkSnowflake
     | DataSinkStdout
     | DataSinkSynapse
@@ -4568,6 +4576,54 @@ class DataSinkKafka:
     """YAML key `sasl_password`."""
 
 @final
+class DataSinkManifoldLake:
+    """Config for the `ManifoldLake` data sink.
+    Query and serve wrap this in `ManifoldLakeOpen` (plus `ManifoldCatalogBackend`)
+    inside `IcebergCatalogSpec`, not as a standalone query backend.
+    The Manifold catalog is the only catalog: pointers live in `catalog_table`
+    (a DynamoDB Iceberg catalog table). That table is not Manifold Store and
+    MUST NOT be selected via `mfd.store.type`."""
+    def __new__(
+        cls,
+        *,
+        warehouse: str,
+        catalog_table: str,
+        region: str | None = None,
+        object_store: DataSinkManifoldLakeWarehouseObjectStore | None = None,
+        table_namespace: str | None = None,
+    ) -> DataSinkManifoldLake:
+        """Config for the `ManifoldLake` data sink.
+        Query and serve wrap this in `ManifoldLakeOpen` (plus `ManifoldCatalogBackend`)
+        inside `IcebergCatalogSpec`, not as a standalone query backend.
+        The Manifold catalog is the only catalog: pointers live in `catalog_table`
+        (a DynamoDB Iceberg catalog table). That table is not Manifold Store and
+        MUST NOT be selected via `mfd.store.type`.
+
+        Args:
+            warehouse: Iceberg warehouse root: `s3://bucket/path` or `file:///abs/path`.
+            catalog_table: DynamoDB table for Iceberg catalog pointers. Not Manifold Store.
+            region: YAML key `region`.
+            object_store: YAML key `object_store`.
+            table_namespace: Iceberg namespace for sink-managed tables. Unique per `(catalog_table, table_namespace)`."""
+        ...
+    warehouse: str
+    """Iceberg warehouse root: `s3://bucket/path` or `file:///abs/path`.
+
+    YAML key `warehouse`."""
+    catalog_table: str
+    """DynamoDB table for Iceberg catalog pointers. Not Manifold Store.
+
+    YAML key `catalog_table`."""
+    region: str | None
+    """YAML key `region`."""
+    object_store: DataSinkManifoldLakeWarehouseObjectStore | None
+    """YAML key `object_store`."""
+    table_namespace: str | None
+    """Iceberg namespace for sink-managed tables. Unique per `(catalog_table, table_namespace)`.
+
+    YAML key `table_namespace`."""
+
+@final
 class DataSinkMotherduck:
     def __new__(
         cls,
@@ -4754,54 +4810,6 @@ class DataSinkSftp:
     """YAML key `private_key_path`."""
     format: str | None
     """YAML key `format`."""
-
-@final
-class DataSinkManifoldLake:
-    """Config for the `ManifoldLake` data sink.
-    Query and serve wrap this in `ManifoldLakeOpen` (plus `ManifoldCatalogBackend`)
-    inside `IcebergCatalogSpec`, not as a standalone query backend.
-    The Manifold catalog is the only catalog: pointers live in `catalog_table`
-    (a DynamoDB Iceberg catalog table). That table is not Manifold Store and
-    MUST NOT be selected via `mfd.store.type`."""
-    def __new__(
-        cls,
-        *,
-        warehouse: str,
-        catalog_table: str,
-        region: str | None = None,
-        object_store: DataSinkManifoldLakeWarehouseObjectStore | None = None,
-        table_namespace: str | None = None,
-    ) -> DataSinkManifoldLake:
-        """Config for the `ManifoldLake` data sink.
-        Query and serve wrap this in `ManifoldLakeOpen` (plus `ManifoldCatalogBackend`)
-        inside `IcebergCatalogSpec`, not as a standalone query backend.
-        The Manifold catalog is the only catalog: pointers live in `catalog_table`
-        (a DynamoDB Iceberg catalog table). That table is not Manifold Store and
-        MUST NOT be selected via `mfd.store.type`.
-
-        Args:
-            warehouse: Iceberg warehouse root: `s3://bucket/path` or `file:///abs/path`.
-            catalog_table: DynamoDB table for Iceberg catalog pointers. Not Manifold Store.
-            region: YAML key `region`.
-            object_store: YAML key `object_store`.
-            table_namespace: Iceberg namespace for sink-managed tables. Unique per `(catalog_table, table_namespace)`."""
-        ...
-    warehouse: str
-    """Iceberg warehouse root: `s3://bucket/path` or `file:///abs/path`.
-
-    YAML key `warehouse`."""
-    catalog_table: str
-    """DynamoDB table for Iceberg catalog pointers. Not Manifold Store.
-
-    YAML key `catalog_table`."""
-    region: str | None
-    """YAML key `region`."""
-    object_store: DataSinkManifoldLakeWarehouseObjectStore | None
-    """YAML key `object_store`."""
-    table_namespace: str | None
-    """Iceberg namespace for sink-managed tables. Unique per `(catalog_table, table_namespace)`.
-
-    YAML key `table_namespace`."""
 
 @final
 class DataSinkSnowflake:

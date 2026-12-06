@@ -11,13 +11,13 @@ This file is the authority for Manifold Store. If this page and the issue body, 
 - **No clustered WAL, membership, writer leases, or write quorum.** Those left `main` for `poc/clustered-ha`. Do not put them back as a store family.
 - **No multi-writer.** One process writes the store for a `DATA_DIR`. Transforms, aggregations, materialized views, WAL catalog commits, and schema evolution share that writer.
 - **No sharding.** `PipelineKey` is identity. Do not add shard-scoped leases or entity-hash ownership “for later.” Multi-writer is not the plan, so sharding has no job.
-- **One live KV trait.** All live access (ingest, offsets, schema, stream_state, catalog, DDL migrate journal, extra readers, recovery reopen) is `ManifoldStore` / `ManifoldStoreRead`. Callers MUST NOT `sled::open`, `Database::builder`, or a second KV API. The only `sled::open` is leftover `{DATA_DIR}/db` inside `sled_migrate`. The only `Database::builder` is the fjall impl (`FjallManifoldStore` writer, `FjallReadStore` extra-reader pin). Recovery is drop+reopen that impl and replay **its** disk log — not a second access pattern.
+- **One live KV trait.** All live access (ingest, offsets, schema, stream_state, catalog, DDL migrate journal, extra readers, recovery reopen) is `ManifoldStore` / `ManifoldStoreRead`. Callers MUST NOT `sled::open`, `Database::builder`, `slatedb::Db`, or a second KV API. The only `sled::open` is leftover `{DATA_DIR}/db` inside `sled_migrate`. The only `Database::builder` is the fjall impl (`FjallManifoldStore` writer, `FjallReadStore` extra-reader pin). The only `slatedb::Db` is `SlateDbManifoldStore` / `SlateDbReadStore`. Recovery is drop+reopen that impl and replay **its** log — not a second access pattern.
 - **Reads may be many.** In-process today (ingest, instream transforms/aggs, client SQL). Extra reader processes later. Writes stay single-node.
-- **Ephemeral hosts without a durable DATA_DIR are unsupported this milestone.** Throwaway compute does not get a remote Manifold Store. WAL payloads MAY still be S3; the KV stays local.
+- **Ephemeral hosts without a durable DATA_DIR are unsupported for fjall.** They are **supported for slatedb** if the Store URI is durable object storage (S3/R2). WAL payloads still follow `WAL_STORAGE`. Same **bucket** as WAL is allowed; Store object prefix MUST NOT equal or nest with `{tenant}/{workspace}/{pipeline}/segments/` or the Iceberg warehouse (S6).
 
 ## Today on `main`
 
-This cutover is the live code. Clustered WAL, gossip membership, writer leases, and replica Flight WAL pins stay gone. Manifold Store live impls are **memory** and **fjall**. Leftover `{DATA_DIR}/db` is a read-only sled migrate, not a Store trait. `mfd.store.type=dynamodb` fails closed. WAL payloads are disk or S3. Writer OCC is `CatalogFence` on trait commit. `stream_state` and shredded `schema` are families on that trait. Leftover `metadata.json` is import-only.
+This cutover is the live code. Clustered WAL, gossip membership, writer leases, and replica Flight WAL pins stay gone. Manifold Store live impls are **memory**, **fjall**, and **slatedb**. Leftover `{DATA_DIR}/db` is a read-only sled migrate, not a Store trait. `mfd.store.type=dynamodb` fails closed. WAL payloads are disk or S3. Writer OCC is `CatalogFence` on trait commit. `stream_state` and shredded `schema` are families on that trait. Leftover `metadata.json` is import-only.
 
 This lock is not a return of HA writes.
 
@@ -26,14 +26,15 @@ This lock is not a return of HA writes.
 | Kind | Role | Store trait |
 |---|---|---|
 | **memory** | Tests and DST | Yes (process lifetime, writes) |
-| **fjall** | The durable local engine | Yes (writes). Auto-tune compaction in code. No `FJALL_*` / `ROCKSDB_*` env knobs. |
+| **fjall** | The durable local default | Yes (writes). Auto-tune compaction in code. No `FJALL_*` / `ROCKSDB_*` env knobs. |
+| **slatedb** | Object-store LSM (S3/R2; `file://` is dev/test) | Yes (writes). One `Db` per Store URI/prefix. No `SLATEDB_*` impl knobs. `flush_durable` waits for object durability. |
 | **sled** | Leftover `{DATA_DIR}/db` | **not a Store trait implementation.** Open read-only. Prefix-iterate trees into fjall. Never commit, never create new sled trees as the live store. |
 
-Live trait impls are **memory** and **fjall** only. Both MUST pass the same conformance suite (conditional commit, prefix scan, reader pin). Writer OCC is CatalogFence on trait commit. It is not a lease store, not membership, and not a Dynamo row. Readers do not take a write fence; they pin a seq / snapshot for the query.
+Live trait impls are **memory**, **fjall**, and **slatedb**. All MUST pass the same conformance suite (conditional commit, prefix scan, reader pin). Writer OCC is CatalogFence on trait commit. It is not a lease store, not membership, and not a Dynamo row. Readers do not take a write fence; they pin a seq / snapshot for the query. Extra fjall readers copy `fjall/`; slatedb readers use the crate read path (`DbReader`). Still one writer.
 
-RocksDB (including secondary) is out. Remote KV (Dynamo, Cloud Tables, FoundationDB, …) is out as Manifold Store.
+RocksDB (including secondary) is out. Remote KV (Dynamo, Cloud Tables, FoundationDB, …) is out as Manifold Store. SlateDB is an **embedded** LSM whose SSTs live on object storage, not a second catalog API. No `SlateDbCatalog` type beside `SlateDbManifoldStore`.
 
-Config after cutover: default is fjall on `DATA_DIR`. `mfd.store.type=dynamodb` fails closed. mfd.store.type=sled after cutover maps to fjall (leftover YAML; sled is detected on disk, not chosen as an engine). `sled` is not an operator live-engine choice.
+Config after cutover: default is fjall on `DATA_DIR`. `type: slatedb` is explicit and requires `mfd.store.uri`. `mfd.store.type=dynamodb` fails closed. mfd.store.type=sled after cutover maps to fjall (leftover YAML; sled is detected on disk, not chosen as an engine). `sled` is not an operator live-engine choice. One live engine per `DATA_DIR`: fjall dir + slatedb type (or a non-empty SlateDB prefix + fjall type) fail closed. No dual-write. A slatedb `DATA_DIR` with leftover sled fail-closes (“migrate on fjall first”).
 
 ## Keyspaces (same recovery)
 
@@ -58,9 +59,9 @@ Do not add a `leases` family, membership rows, or cluster ids. Single writer + `
 - Client SQL (`mfd query`, Flight SQL live-WAL tickets, Iceberg ∪ WAL)
 - Later: extra **reader processes** against the same catalog, MV, and other families (not writes)
 
-Those readers MUST share the trait (prefix scan + pin). They MUST NOT open a second store design, a replica Flight WAL leaf, or a central coordinator. Extra reader processes implement `ManifoldStoreRead` (`FjallReadStore` is that impl). Copying flushed `fjall/` is private to that impl, not a second KV API.
+Those readers MUST share the trait (prefix scan + pin). They MUST NOT open a second store design, a replica Flight WAL leaf, or a central coordinator. Extra reader processes implement `ManifoldStoreRead` (`FjallReadStore` / `SlateDbReadStore`). Copying flushed `fjall/` is private to the fjall impl, not a second KV API.
 
-This milestone: one OS writer opens fjall (`writer.lock`). Extra reader processes pin a flushed copy of `fjall/` and MUST NOT take `writer.lock` or commit. A second OS process that wants to **write** the same `DATA_DIR` fail-closes.
+This milestone: one OS writer. Fjall takes `writer.lock`. SlateDB writer is `Db::open` (object-store epoch fences the previous writer). Extra reader processes pin a flushed copy of `fjall/` or open SlateDB `DbReader` and MUST NOT take `writer.lock` or bump the writer epoch. A second OS process that wants to **write** the same fjall `DATA_DIR` fail-closes. On SlateDB, a second writer open fences the previous writer.
 
 Log replication is out of this ticket; the trait and key layout MUST NOT assume a single in-process reader, and MUST NOT grow write-side sharding to fake it.
 
@@ -103,13 +104,13 @@ Same transparent info log as sled migrate. After cutover there is no shadow `met
 
 ## Recovery
 
-Keep SEGF as the ingest log. KV is a checkpoint. On crash: reopen the live `ManifoldStore` impl, replay **its** disk log. MUST NOT recover via sled, a second fjall open outside the impl, OffsetStore journal methods, or a snapshot.
+Keep SEGF as the ingest log. KV is a checkpoint. On crash: reopen the live `ManifoldStore` impl, replay **its** log (fjall disk log, or SlateDB object WAL/SST). MUST NOT recover via sled, a second fjall open outside the impl, OffsetStore journal methods, or a fjall snapshot dump. SlateDB recovery is reopen+replay against the Store prefix.
 
 ## Snapshots
 
-`mfd.mfd_s3_bucket` / `SKIPPR_S3_BUCKET` is **optional store snapshots only**. If unset, `{DATA_DIR}/store-snapshots/`. WAL payloads stay on disk or `SKIPPR_WAL_S3_BUCKET`. Snapshot PUT is best-effort and MUST NOT fail ingest. Open ignores snapshots and replays the local log.
+`mfd.mfd_s3_bucket` / `SKIPPR_S3_BUCKET` is **optional fjall store snapshots only**. If unset, `{DATA_DIR}/store-snapshots/`. WAL payloads stay on disk or `SKIPPR_WAL_S3_BUCKET`. Snapshot PUT is best-effort and MUST NOT fail ingest. Open ignores snapshots and replays the local fjall log. Those dumps are **not** SlateDB SoT.
 
-S3 WAL is payload durability, not Manifold Store coordination.
+S3 WAL is payload durability, not Manifold Store coordination. Plugin ACK does not wait for SlateDB `await_durable` (RFC 0001).
 
 ## What is not Manifold Store
 
@@ -122,7 +123,7 @@ S3 WAL is payload durability, not Manifold Store coordination.
 
 ## DST
 
-Every family: fence/CAS/prefix; schema shred byte-size + reconstruct; stream_state cursor atomicity + reclaim-hold; before/during/after txn crash drop+reopen; snapshot written but recover from **log**; sled concurrent migrate; metadata.json local + S3 import including checksum-mismatch fail-closed; `dynamodb` store type fails closed; leftover `type: sled` maps to fjall; no `leases` family; no shard keys.
+Every family: fence/CAS/prefix; schema shred byte-size + reconstruct; stream_state cursor atomicity + reclaim-hold; before/during/after txn crash drop+reopen; snapshot written but recover from **log**; sled concurrent migrate; metadata.json local + S3 import including checksum-mismatch fail-closed; `dynamodb` store type fails closed; leftover `type: sled` maps to fjall; slatedb fence/CAS/prefix/pin/reopen cells; no `leases` family; no shard keys. No `SLATEDB_*` impl env knobs.
 
 ## Out of this ticket
 
@@ -134,7 +135,7 @@ This table is history of the cutover, not a second live design. The right column
 
 | Before | After (live) |
 |---|---|
-| sled exclusive open (Dynamo optional) | fjall live; leftover sled is a migrate reader (not a Store trait); Dynamo store gone |
+| sled exclusive open (Dynamo optional) | fjall default; slatedb when `type: slatedb` + uri; leftover sled is a migrate reader (not a Store trait); Dynamo store gone |
 | `metadata.json` local / S3 whole document | `schema` family, shredded; one-way import on start; checksum mismatch fail-closed |
 | `SKIPPR_S3_BUCKET` schema + misc | snapshots only |
 | `stream_state` raw sled tree | family on the trait |

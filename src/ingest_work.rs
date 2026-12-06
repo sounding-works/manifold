@@ -4719,8 +4719,7 @@ impl Ingest {
                         .get(&entry._namespace)
                         .map(Vec::as_slice)
                         .unwrap_or(&empty);
-                    let select = match crate::helpers::offsets::live_kv_for(&config.mfd_store_dir())
-                    {
+                    let select = match crate::helpers::offsets::live_kv_for_config(&config) {
                         Some((kv, _)) => {
                             match crate::compute::stateless_for_namespace(
                                 kv.as_ref(),

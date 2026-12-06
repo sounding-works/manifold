@@ -57,12 +57,12 @@ pub enum ConnectPlugin {
     DataSinkFile,
     DataSinkGcs,
     DataSinkKafka,
+    DataSinkManifoldLake,
     DataSinkMotherduck,
     DataSinkPostgres,
     DataSinkRedshift,
     DataSinkS3,
     DataSinkSftp,
-    DataSinkManifoldLake,
     DataSinkSnowflake,
     DataSinkStdout,
     DataSinkSynapse,
@@ -126,12 +126,12 @@ impl ConnectPlugin {
             Self::DataSinkFile => ConnectRole::DataSink,
             Self::DataSinkGcs => ConnectRole::DataSink,
             Self::DataSinkKafka => ConnectRole::DataSink,
+            Self::DataSinkManifoldLake => ConnectRole::DataSink,
             Self::DataSinkMotherduck => ConnectRole::DataSink,
             Self::DataSinkPostgres => ConnectRole::DataSink,
             Self::DataSinkRedshift => ConnectRole::DataSink,
             Self::DataSinkS3 => ConnectRole::DataSink,
             Self::DataSinkSftp => ConnectRole::DataSink,
-            Self::DataSinkManifoldLake => ConnectRole::DataSink,
             Self::DataSinkSnowflake => ConnectRole::DataSink,
             Self::DataSinkStdout => ConnectRole::DataSink,
             Self::DataSinkSynapse => ConnectRole::DataSink,
@@ -194,12 +194,12 @@ impl ConnectPlugin {
             Self::DataSinkFile => "File",
             Self::DataSinkGcs => "Gcs",
             Self::DataSinkKafka => "Kafka",
+            Self::DataSinkManifoldLake => "ManifoldLake",
             Self::DataSinkMotherduck => "Motherduck",
             Self::DataSinkPostgres => "Postgres",
             Self::DataSinkRedshift => "Redshift",
             Self::DataSinkS3 => "S3",
             Self::DataSinkSftp => "Sftp",
-            Self::DataSinkManifoldLake => "ManifoldLake",
             Self::DataSinkSnowflake => "Snowflake",
             Self::DataSinkStdout => "Stdout",
             Self::DataSinkSynapse => "Synapse",
@@ -304,12 +304,12 @@ impl ConnectPlugin {
             Self::DataSinkFile => &[],
             Self::DataSinkGcs => &[],
             Self::DataSinkKafka => &["sasl_password"],
+            Self::DataSinkManifoldLake => &["object_store.secret_access_key"],
             Self::DataSinkMotherduck => &["motherduck_token"],
             Self::DataSinkPostgres => &["password"],
             Self::DataSinkRedshift => &[],
             Self::DataSinkS3 => &[],
             Self::DataSinkSftp => &["password"],
-            Self::DataSinkManifoldLake => &["object_store.secret_access_key"],
             Self::DataSinkSnowflake => &[
                 "password",
                 "staging_azure_sas_token",
@@ -960,6 +960,22 @@ impl ConnectPlugin {
             (Self::DataSinkKafka, "sasl_mechanism") => Some("sasl_mechanism"),
             (Self::DataSinkKafka, "sasl_username") => Some("sasl_username"),
             (Self::DataSinkKafka, "sasl_password") => Some("sasl_password"),
+            (Self::DataSinkManifoldLake, "warehouse") => Some("warehouse"),
+            (Self::DataSinkManifoldLake, "catalog_table") => Some("catalog_table"),
+            (Self::DataSinkManifoldLake, "region") => Some("region"),
+            (Self::DataSinkManifoldLake, "object_store_type") => Some("object_store.type"),
+            (Self::DataSinkManifoldLake, "object_store_endpoint") => Some("object_store.endpoint"),
+            (Self::DataSinkManifoldLake, "object_store_region") => Some("object_store.region"),
+            (Self::DataSinkManifoldLake, "object_store_access_key_id") => {
+                Some("object_store.access_key_id")
+            }
+            (Self::DataSinkManifoldLake, "object_store_secret_access_key") => {
+                Some("object_store.secret_access_key")
+            }
+            (Self::DataSinkManifoldLake, "object_store_path_style") => {
+                Some("object_store.path_style")
+            }
+            (Self::DataSinkManifoldLake, "table_namespace") => Some("table_namespace"),
             (Self::DataSinkMotherduck, "motherduck_token") => Some("motherduck_token"),
             (Self::DataSinkMotherduck, "database") => Some("database"),
             (Self::DataSinkMotherduck, "table") => Some("table"),
@@ -992,22 +1008,6 @@ impl ConnectPlugin {
             (Self::DataSinkSftp, "private_key_path") => Some("private_key_path"),
             (Self::DataSinkSftp, "remote_path") => Some("remote_path"),
             (Self::DataSinkSftp, "format") => Some("format"),
-            (Self::DataSinkManifoldLake, "warehouse") => Some("warehouse"),
-            (Self::DataSinkManifoldLake, "catalog_table") => Some("catalog_table"),
-            (Self::DataSinkManifoldLake, "region") => Some("region"),
-            (Self::DataSinkManifoldLake, "object_store_type") => Some("object_store.type"),
-            (Self::DataSinkManifoldLake, "object_store_endpoint") => Some("object_store.endpoint"),
-            (Self::DataSinkManifoldLake, "object_store_region") => Some("object_store.region"),
-            (Self::DataSinkManifoldLake, "object_store_access_key_id") => {
-                Some("object_store.access_key_id")
-            }
-            (Self::DataSinkManifoldLake, "object_store_secret_access_key") => {
-                Some("object_store.secret_access_key")
-            }
-            (Self::DataSinkManifoldLake, "object_store_path_style") => {
-                Some("object_store.path_style")
-            }
-            (Self::DataSinkManifoldLake, "table_namespace") => Some("table_namespace"),
             (Self::DataSinkSnowflake, "account") => Some("account"),
             (Self::DataSinkSnowflake, "user") => Some("user"),
             (Self::DataSinkSnowflake, "password") => Some("password"),
@@ -1204,12 +1204,12 @@ pub enum DataSink {
     File,
     Gcs,
     Kafka,
+    ManifoldLake,
     Motherduck,
     Postgres,
     Redshift,
     S3,
     Sftp,
-    ManifoldLake,
     Snowflake,
     Stdout,
     Synapse,
@@ -1229,12 +1229,12 @@ impl DataSink {
             Self::File => ConnectPlugin::DataSinkFile,
             Self::Gcs => ConnectPlugin::DataSinkGcs,
             Self::Kafka => ConnectPlugin::DataSinkKafka,
+            Self::ManifoldLake => ConnectPlugin::DataSinkManifoldLake,
             Self::Motherduck => ConnectPlugin::DataSinkMotherduck,
             Self::Postgres => ConnectPlugin::DataSinkPostgres,
             Self::Redshift => ConnectPlugin::DataSinkRedshift,
             Self::S3 => ConnectPlugin::DataSinkS3,
             Self::Sftp => ConnectPlugin::DataSinkSftp,
-            Self::ManifoldLake => ConnectPlugin::DataSinkManifoldLake,
             Self::Snowflake => ConnectPlugin::DataSinkSnowflake,
             Self::Stdout => ConnectPlugin::DataSinkStdout,
             Self::Synapse => ConnectPlugin::DataSinkSynapse,
@@ -1253,12 +1253,12 @@ impl DataSink {
             "file" => Some(Self::File),
             "gcs" => Some(Self::Gcs),
             "kafka" => Some(Self::Kafka),
+            "manifoldlake" => Some(Self::ManifoldLake),
             "motherduck" => Some(Self::Motherduck),
             "postgres" => Some(Self::Postgres),
             "redshift" => Some(Self::Redshift),
             "s3" => Some(Self::S3),
             "sftp" => Some(Self::Sftp),
-            "manifoldlake" => Some(Self::ManifoldLake),
             "snowflake" => Some(Self::Snowflake),
             "stdout" => Some(Self::Stdout),
             "synapse" => Some(Self::Synapse),

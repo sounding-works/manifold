@@ -431,7 +431,7 @@ fn g_alter_rename_no_rebuild() {
 fn compute_yaml(
     items: Vec<crate::helpers::configuration::ComputeItem>,
 ) -> crate::helpers::configuration::Config {
-    use crate::helpers::configuration::{Config, Pipeline, Manifold, Transform};
+    use crate::helpers::configuration::{Config, Manifold, Pipeline, Transform};
     let mut config = Config::new();
     config.mfd = Some(Manifold {
         workspace: Some("ws".into()),
@@ -449,7 +449,7 @@ fn compute_yaml(
 fn invoice_metadata(
     config: &crate::helpers::configuration::Config,
 ) -> crate::discover::PipelineMetadata {
-    use crate::discover::{Metadata, PipelineMetadata, ManifoldDataType};
+    use crate::discover::{ManifoldDataType, Metadata, PipelineMetadata};
     use std::collections::HashMap;
     let mut ns = Metadata::new().unwrap();
     for (name, ty, id) in [
@@ -642,7 +642,7 @@ fn g_sdl_join_table_foreign_pipeline_fails() {
 
 #[test]
 fn g_live_kv_does_not_leak_across_pipelines() {
-    use crate::helpers::configuration::{Config, Pipeline, Manifold};
+    use crate::helpers::configuration::{Config, Manifold, Pipeline};
     crate::helpers::offsets::reset_live_kv();
     let fence = mfd_wal_catalog::CatalogFence::local();
     let store: Arc<dyn mfd_wal_catalog::ManifoldStore> = Arc::new(MemoryManifoldStore::open(fence));
@@ -658,11 +658,7 @@ fn g_live_kv_does_not_leak_across_pipelines() {
         .pipelines
         .insert("billing".into(), Pipeline::default());
     let invoices = config.bind_pipeline("invoices");
-    crate::helpers::offsets::install_live_kv(
-        invoices.mfd_store_dir(),
-        Arc::clone(&store),
-        fence,
-    );
+    crate::helpers::offsets::install_live_kv(invoices.mfd_store_dir(), Arc::clone(&store), fence);
     let kind = bind_sql(
         "SELECT customer_id, SUM(amount) AS invoice_total FROM invoices.orders GROUP BY customer_id",
         false,
@@ -689,12 +685,8 @@ fn g_query_join_pin() {
     let tables = include_str!("../tables.rs");
     let tables_prod = tables.split("#[cfg(test)]").next().unwrap();
     assert!(
-        tables_prod.contains("FjallReadStore::open"),
-        "query/serve must read the compute journal via FjallReadStore when live_kv is unset"
-    );
-    assert!(
-        tables_prod.contains("live_kv_for"),
-        "in-process query may reuse only this pipeline's live writer"
+        tables_prod.contains("open_configured_reader"),
+        "query/serve must read the compute journal via the kind-honoring reader factory when live_kv is unset"
     );
     assert!(
         !tables_prod.contains("offsets::live_kv()"),

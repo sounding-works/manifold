@@ -154,14 +154,15 @@ Mfd rejects any other root key, and any unknown key inside these sections, with 
 | `mfd_el_storage_mode` | `s3` or `local` | `s3` | Where leftover whole-document schema is imported from on first start. Live schema lives in Manifold Store. Falls back to `MFD_EL_STORAGE_MODE`. |
 | `mfd_s3_bucket` | string | none | Optional Manifold Store snapshots, leftover schema import when `mfd_el_storage_mode` is `s3`, and the default bucket for the WAL when `WAL_STORAGE=s3`. Falls back to `SKIPPR_S3_BUCKET`. |
 | `wal_s3_bucket` | string | `mfd_s3_bucket` | Dedicated bucket for the write-ahead log when `WAL_STORAGE=s3`. See [WAL and buffering](/configuration/buffering). |
-| `store.type` | `fjall`, leftover `sled` | `fjall` | Local Manifold Store on `DATA_DIR`. Leftover `sled` maps to `fjall`. `dynamodb` is an error. See [Manifold Store](/configuration/manifold-store). |
+| `store.type` | `fjall`, `slatedb`, leftover `sled` | `fjall` | Default local Manifold Store on `DATA_DIR`. `slatedb` needs `store.uri`. Leftover `sled` maps to `fjall`. `dynamodb` is an error. See [Manifold Store](/configuration/manifold-store). |
+| `store.uri` | `s3://…` or `file://…` | none | Required when `store.type` is `slatedb`. `file://` is laptop/test. |
 | `store.name` | string | none | Leftover YAML. Ignored. Not a remote table. |
 | `perf_profile` | bool | `false` | Time COPY ingest and compact hot paths and emit `copy_profile` / `copy_ingest` PERF_EVENT lines. Falls back to `SKIPPR_PERF_PROFILE`. Also on with `--log perf`. Leave unset in production. |
 | `telemetry` | bool | `true` | Anonymous usage rollup to manifold.soundingworks.uk. Falls back to `SKIPPR_TELEMETRY`. CI still posts as `origin=ci`. See [Telemetry](/operations/telemetry). |
 
 The WAL backend is not a YAML key. Set it with the `WAL_STORAGE` environment variable or the `--wal-storage` flag, because it describes the machine Mfd runs on rather than the data you move.
 
-In Python, `Config().storage(LocalStorage())` writes `mfd_el_storage_mode: local`, and `Config().storage(S3Storage("bucket"))` writes `mfd_el_storage_mode: s3` plus `mfd_s3_bucket`. `Config().store(FjallStore())` writes `store.type: fjall`.
+In Python, `Config().storage(LocalStorage())` writes `mfd_el_storage_mode: local`, and `Config().storage(S3Storage("bucket"))` writes `mfd_el_storage_mode: s3` plus `mfd_s3_bucket`. `Config().store(FjallStore())` writes `store.type: fjall`. `Config().store(SlateDbStore(uri="s3://…"))` writes `store.type: slatedb` plus `store.uri`.
 
 ## Connector entries
 

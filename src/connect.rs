@@ -8,7 +8,7 @@ use std::str::FromStr;
 
 use serde::Serialize;
 
-use crate::helpers::configuration::{is_env_ref, Config, Registry, Manifold, WholeConfigCheck};
+use crate::helpers::configuration::{is_env_ref, Config, Manifold, Registry, WholeConfigCheck};
 use crate::helpers::plugin_config::DataSinkEntry;
 use crate::helpers::wal_storage::{ElStorageMode, ManifoldStore, ManifoldStoreKind};
 
@@ -213,8 +213,8 @@ pub fn merge_config(root: &mut serde_yaml::Mapping, update: &Config) -> Result<(
         let fields = top_level_fields(mfd, "mfd")?;
         let mfd_map = child_mapping(root, "mfd")?;
         merge_fields(mfd_map, fields);
-        let local_without_bucket = mfd.mfd_el_storage_mode == Some(ElStorageMode::Local)
-            && mfd.mfd_s3_bucket.is_none();
+        let local_without_bucket =
+            mfd.mfd_el_storage_mode == Some(ElStorageMode::Local) && mfd.mfd_s3_bucket.is_none();
         if local_without_bucket {
             mfd_map.remove("mfd_s3_bucket");
         }
@@ -331,7 +331,7 @@ pub fn mfd_keys(
     mfd_s3_bucket: Option<&str>,
     tenant: Option<&str>,
 ) -> Result<Option<Manifold>, String> {
-    let store = store_type.map(|kind| ManifoldStore { kind, name: None });
+    let store = store_type.map(ManifoldStore::from_kind);
     let mfd = Manifold {
         workspace: workspace.map(str::to_string),
         tenant: tenant.map(str::to_string),
@@ -500,8 +500,8 @@ pub fn write_document(path: &Path, doc: &serde_yaml::Value) -> Result<(), String
                 .map_err(|err| format!("failed to create {}: {err}", parent.display()))?;
         }
     }
-    let rendered = serde_yaml::to_string(doc)
-        .map_err(|err| format!("failed to serialize mfd.yml: {err}"))?;
+    let rendered =
+        serde_yaml::to_string(doc).map_err(|err| format!("failed to serialize mfd.yml: {err}"))?;
     let tmp = path.with_extension("yml.tmp");
     let mut file = fs::File::create(&tmp)
         .map_err(|err| format!("failed to write {}: {err}", tmp.display()))?;
@@ -682,7 +682,10 @@ mod tests {
     fn data_sink_alter_support_is_the_table_vs_stream_catalog() {
         use crate::plugins::alter_ddl::WarehouseDialect;
         use crate::plugins::AlterSupport;
-        assert_eq!(DataSink::ManifoldLake.alter_support(), AlterSupport::Iceberg);
+        assert_eq!(
+            DataSink::ManifoldLake.alter_support(),
+            AlterSupport::Iceberg
+        );
         assert_eq!(
             DataSink::AthenaIceberg.alter_support(),
             AlterSupport::Iceberg
@@ -1639,10 +1642,7 @@ data_sinks:
             doc["data_sinks"]["db"]["Postgres"]["password"].as_str(),
             Some("${PG_PASSWORD}")
         );
-        assert_eq!(
-            mfd_keys(None, None, None, None, None, None).unwrap(),
-            None
-        );
+        assert_eq!(mfd_keys(None, None, None, None, None, None).unwrap(), None);
     }
 
     fn plain_fields(pairs: &[(&str, &str)]) -> YamlFields {
