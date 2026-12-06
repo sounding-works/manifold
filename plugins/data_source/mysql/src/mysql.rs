@@ -27,9 +27,7 @@ use mfd_runtime_sdk::plugins::{
     DataSource, SourceCdcMode, SourceExecutionContract, SourceOnceContract,
 };
 use mfd_runtime_sdk::progress::OffsetKey;
-use mfd_runtime_sdk::snapshot::{
-    encode_arrow_ipc, replicate_snapshot_meta, submit_snapshot_chunk,
-};
+use mfd_runtime_sdk::snapshot::{encode_arrow_ipc, replicate_snapshot_meta, submit_snapshot_chunk};
 use mfd_runtime_sdk::source_compat::{
     load_checkpoint_payload, store_checkpoint_payload, submit_payload_batches_durable,
     take_row_count_batch, IngestBatch, SourceSyncContext,
@@ -587,7 +585,11 @@ impl DataSourceMysqlPlugin {
         order_token: Vec<u8>,
         before: Option<BeforeImage>,
     ) -> Vec<WalRowMeta> {
-        let mut meta = WalRowMeta::new(mutation, event_id, order_token);
+        let mut meta = WalRowMeta::new(
+            mutation,
+            event_id,
+            mfd_cdc::OrderToken::new(order_token).unwrap(),
+        );
         if let Some(before) = before {
             meta = meta.with_before(before);
         }
@@ -670,7 +672,11 @@ impl DataSourceMysqlPlugin {
         let anchor_token = Self::binlog_order_token(0, binlog_pos);
         let anchor_event_id = format!("{}:{}", binlog_file, binlog_pos).into_bytes();
 
-        let meta = WalRowMeta::new(MutationKind::Snapshot, anchor_event_id, anchor_token);
+        let meta = WalRowMeta::new(
+            MutationKind::Snapshot,
+            anchor_event_id,
+            mfd_cdc::OrderToken::new(anchor_token).unwrap(),
+        );
         for table_fq in &tables {
             let parts: Vec<&str> = table_fq.splitn(2, '.').collect();
             let (schema, table) = if parts.len() == 2 {
@@ -952,7 +958,7 @@ impl DataSourceMysqlPlugin {
                 Some(WalRowMeta::new(
                     MutationKind::Snapshot,
                     table_fq.as_bytes().to_vec(),
-                    table_fq.as_bytes().to_vec(),
+                    mfd_cdc::OrderToken::new(table_fq.as_bytes().to_vec()).unwrap(),
                 ))
             } else {
                 None
@@ -1269,7 +1275,7 @@ mod tests {
             Some(vec![WalRowMeta::new(
                 MutationKind::Snapshot,
                 b"snap".to_vec(),
-                vec![0; 8],
+                mfd_cdc::OrderToken::new(vec![0; 8]).unwrap(),
             )]),
         )
         .unwrap()];

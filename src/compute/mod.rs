@@ -473,7 +473,7 @@ mod tests {
             Some(vec![WalRowMeta::new(
                 crate::plugins::cdc::MutationKind::Insert,
                 b"a".to_vec(),
-                vec![1],
+                mfd_cdc::OrderToken::new(vec![1]).unwrap(),
             )]),
         )
         .unwrap_err();

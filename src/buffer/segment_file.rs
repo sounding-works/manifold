@@ -1174,9 +1174,21 @@ mod tests_wal_writer {
             kind: WalPartKind::Cdc,
             row_count: 3,
             rows: vec![
-                WalRowMeta::new(MutationKind::Insert, vec![1], vec![0, 0, 0, 1]),
-                WalRowMeta::new(MutationKind::Update, vec![2], vec![0, 0, 0, 2]),
-                WalRowMeta::new(MutationKind::Delete, vec![3], vec![0, 0, 0, 3]),
+                WalRowMeta::new(
+                    MutationKind::Insert,
+                    vec![1],
+                    mfd_cdc::OrderToken::new(vec![0, 0, 0, 1]).unwrap(),
+                ),
+                WalRowMeta::new(
+                    MutationKind::Update,
+                    vec![2],
+                    mfd_cdc::OrderToken::new(vec![0, 0, 0, 2]).unwrap(),
+                ),
+                WalRowMeta::new(
+                    MutationKind::Delete,
+                    vec![3],
+                    mfd_cdc::OrderToken::new(vec![0, 0, 0, 3]).unwrap(),
+                ),
             ],
         };
         let meta_blob = bincode::serialize(&wal_part_meta).unwrap();
@@ -1225,8 +1237,8 @@ mod tests_wal_writer {
             .unwrap();
         assert_eq!(direct.kind, WalPartKind::Cdc);
         assert_eq!(direct.row_count, 3);
-        assert_eq!(direct.rows[0].event_id, vec![1]);
-        assert_eq!(direct.rows[2].event_id, vec![3]);
+        assert_eq!(direct.rows[0].event_id.as_bytes(), &[1]);
+        assert_eq!(direct.rows[2].event_id.as_bytes(), &[3]);
 
         let mut f = File::open(&seg.path).unwrap();
         let blobs = SegmentFile::read_part_meta_blobs_from_reader(&mut f).unwrap();
@@ -1263,7 +1275,13 @@ mod tests_wal_writer {
             kind: WalPartKind::Cdc,
             row_count: 3,
             rows: (0..3)
-                .map(|i| WalRowMeta::new(MutationKind::Snapshot, vec![i], vec![0, 0, 0, i]))
+                .map(|i| {
+                    WalRowMeta::new(
+                        MutationKind::Snapshot,
+                        vec![i],
+                        mfd_cdc::OrderToken::new(vec![0, 0, 0, i]).unwrap(),
+                    )
+                })
                 .collect(),
         };
         let meta_blob = bincode::serialize(&wal_meta).unwrap();

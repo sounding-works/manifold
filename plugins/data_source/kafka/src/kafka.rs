@@ -266,7 +266,11 @@ impl DataSource for DataSourceKafkaPlugin {
                                     msg.partition(),
                                     msg.offset(),
                                 );
-                                WalRowMeta::new(MutationKind::Insert, event_id.clone(), event_id)
+                                WalRowMeta::new(
+                                    MutationKind::Insert,
+                                    event_id.clone(),
+                                    mfd_cdc::OrderToken::new(event_id).unwrap(),
+                                )
                             }
                         };
                         Some(vec![meta])

@@ -3,12 +3,12 @@ use std::sync::Arc;
 
 use iceberg::io::FileIO;
 use iceberg::Catalog;
-use serde_derive::{Deserialize, Serialize};
 use mfd_iceberg_catalog_fs::FsCatalog;
 pub use mfd_iceberg_writer::{IcebergWriter, IcebergWriterConfig};
 use mfd_runtime_sdk::plugins::cdc::sink_capabilities;
 use mfd_runtime_sdk::plugins::source_contract::SinkWritePolicySupport;
 use mfd_runtime_sdk::ManifoldConfig;
+use serde_derive::{Deserialize, Serialize};
 
 mfd_runtime_sdk::declare_sink_spec!(
     DuckdbSinkSpec,
@@ -333,7 +333,7 @@ mod tests {
         let created = catalog.load_table(&ident).await.unwrap();
         let created_schema = created.metadata().current_schema();
         assert!(
-            created_schema.field_by_name("_mfd_mutation").is_none(),
+            created_schema.field_by_name("_mfd_cdc_mutation").is_none(),
             "DuckDB cannot manage Manifold CDC columns"
         );
         let field_id = created_schema.field_by_name("region").unwrap().id;

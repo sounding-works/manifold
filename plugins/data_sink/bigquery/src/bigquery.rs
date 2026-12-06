@@ -2,9 +2,9 @@ use async_trait::async_trait;
 use dashmap::DashSet;
 use datafusion::execution::SendableRecordBatchStream;
 use futures::StreamExt;
+use mfd_runtime_sdk::ManifoldConfig;
 use once_cell::sync::Lazy;
 use serde_derive::Deserialize;
-use mfd_runtime_sdk::ManifoldConfig;
 use tracing::{error, info, warn};
 
 use mfd_runtime_sdk::plugins::alter_ddl::{
@@ -62,12 +62,17 @@ impl super::cdc_apply::CdcApplyBackend for BigqueryCdcBackend {
     }
 
     fn ddl_add_order_token_column(fq_table: &str) -> String {
+        // BigQuery INTEGER is INT64; there is no INT32. P5 Int32 ordinal stores as INT64.
         format!(
-            "ALTER TABLE {fq_table} ADD COLUMN IF NOT EXISTS `_mfd_order_token` {};\n\
-             ALTER TABLE {fq_table} ADD COLUMN IF NOT EXISTS `_mfd_tie_seq` INT64;\n\
-             ALTER TABLE {fq_table} ADD COLUMN IF NOT EXISTS `_mfd_tie_ordinal` INT64;\n\
-             ALTER TABLE {fq_table} ADD COLUMN IF NOT EXISTS `_mfd_tie_row` INT64",
+            "ALTER TABLE {fq_table} ADD COLUMN IF NOT EXISTS `{}` {};\n\
+             ALTER TABLE {fq_table} ADD COLUMN IF NOT EXISTS `{}` INT64;\n\
+             ALTER TABLE {fq_table} ADD COLUMN IF NOT EXISTS `{}` INT64;\n\
+             ALTER TABLE {fq_table} ADD COLUMN IF NOT EXISTS `{}` INT64",
+            mfd_cdc::CDC_ORDER_COL,
             Self::ORDER_TOKEN_TYPE,
+            mfd_cdc::CDC_SEQ_COL,
+            mfd_cdc::CDC_ORD_COL,
+            mfd_cdc::CDC_ROW_COL,
         )
     }
 
@@ -82,12 +87,13 @@ impl super::cdc_apply::CdcApplyBackend for BigqueryCdcBackend {
             })
             .collect::<Vec<_>>();
         column_defs.push(format!(
-            "`_mfd_order_token` {} NOT NULL",
+            "`{}` {} NOT NULL",
+            mfd_cdc::CDC_ORDER_COL,
             Self::ORDER_TOKEN_TYPE
         ));
-        column_defs.push("`_mfd_tie_seq` INT64 NOT NULL".to_string());
-        column_defs.push("`_mfd_tie_ordinal` INT64 NOT NULL".to_string());
-        column_defs.push("`_mfd_tie_row` INT64 NOT NULL".to_string());
+        column_defs.push(format!("`{}` INT64 NOT NULL", mfd_cdc::CDC_SEQ_COL));
+        column_defs.push(format!("`{}` INT64 NOT NULL", mfd_cdc::CDC_ORD_COL));
+        column_defs.push(format!("`{}` INT64 NOT NULL", mfd_cdc::CDC_ROW_COL));
         let primary_key = business_key_cols
             .iter()
             .map(|(name, _)| format!("`{}`", name.replace('`', "\\`")))

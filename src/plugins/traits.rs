@@ -1334,7 +1334,13 @@ mod tests {
         use crate::plugins::cdc::{MutationKind, SyncContext, WalPartMeta, WalRowMeta};
 
         let rows = (0..4)
-            .map(|idx| WalRowMeta::new(MutationKind::Insert, vec![idx], vec![idx]))
+            .map(|idx| {
+                WalRowMeta::new(
+                    MutationKind::Insert,
+                    vec![idx],
+                    mfd_cdc::OrderToken::new(vec![idx]).unwrap(),
+                )
+            })
             .collect::<Vec<_>>();
         let cdc_ctx = SyncContext {
             part_meta: WalPartMeta::cdc(rows, 4).unwrap(),
@@ -1359,8 +1365,8 @@ mod tests {
             .unwrap()
             .expect("cdc context");
         assert_eq!(sliced.part_meta.row_count, 2);
-        assert_eq!(sliced.part_meta.rows[0].event_id, vec![2]);
-        assert_eq!(sliced.part_meta.rows[1].event_id, vec![3]);
+        assert_eq!(sliced.part_meta.rows[0].event_id.as_bytes(), &[2]);
+        assert_eq!(sliced.part_meta.rows[1].event_id.as_bytes(), &[3]);
     }
 }
 

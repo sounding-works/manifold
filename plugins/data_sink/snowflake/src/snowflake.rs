@@ -5,6 +5,7 @@ use aws_sdk_s3::Client as S3Client;
 use dashmap::{DashMap, DashSet};
 use datafusion::execution::SendableRecordBatchStream;
 use futures::StreamExt;
+use mfd_runtime_sdk::ManifoldConfig;
 use object_store::aws::AmazonS3Builder;
 use object_store::azure::MicrosoftAzureBuilder;
 use object_store::gcp::{GcpCredential, GcpCredentialProvider, GoogleCloudStorageBuilder};
@@ -14,7 +15,6 @@ use object_store::{
 };
 use once_cell::sync::Lazy;
 use serde_derive::Deserialize;
-use mfd_runtime_sdk::ManifoldConfig;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::future::Future;
@@ -2016,10 +2016,7 @@ impl DataSinkSnowflakePlugin {
                 match row.metadata.mutation {
                     CdcApplyMutation::Upsert => {
                         let mut all_names = col_names_quoted.clone();
-                        all_names.push("\"_mfd_order_token\"".to_string());
-                        all_names.push("\"_mfd_tie_seq\"".to_string());
-                        all_names.push("\"_mfd_tie_ordinal\"".to_string());
-                        all_names.push("\"_mfd_tie_row\"".to_string());
+                        all_names.extend(crate::cdc_apply::p5_apply_quoted());
                         let mut all_values: Vec<String> = row
                             .values
                             .iter()

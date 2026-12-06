@@ -151,7 +151,11 @@ impl DataSourceDynamodbPlugin {
     ) -> io::Result<IngestBatch> {
         let event_id = seq_number.as_bytes().to_vec();
         let order_token = Self::sequence_number_to_order_token(seq_number)?;
-        let mut meta = WalRowMeta::new(mutation, event_id, order_token);
+        let mut meta = WalRowMeta::new(
+            mutation,
+            event_id,
+            mfd_cdc::OrderToken::new(order_token).unwrap(),
+        );
         if let Some(before) = before {
             meta = meta.with_before(before);
         }
@@ -348,7 +352,7 @@ impl DataSourceDynamodbPlugin {
                             Some(vec![WalRowMeta::new(
                                 MutationKind::Snapshot,
                                 event_id,
-                                cfg.anchor_bytes.clone(),
+                                mfd_cdc::OrderToken::new(cfg.anchor_bytes.clone()).unwrap(),
                             )])
                         } else {
                             None
@@ -1205,7 +1209,7 @@ mod tests {
             Some(vec![WalRowMeta::new(
                 MutationKind::Snapshot,
                 b"k".to_vec(),
-                vec![0; 16],
+                mfd_cdc::OrderToken::new(vec![0; 16]).unwrap(),
             )]),
         )];
         let full = take_row_count_batch(&mut current, 1).unwrap();

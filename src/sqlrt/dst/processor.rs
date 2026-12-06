@@ -69,9 +69,16 @@ fn g_incompatible_ir_wipe_clears_measures() {
 fn g_dedup_keeps_higher_token() {
     let fixture = DiskFixture::new();
     let batch = invoice_batch(&["A", "A"], &[10, 20], &["inv", "inv"]);
-    let low = crate::plugins::cdc::WalRowMeta::new(MutationKind::Insert, b"same".to_vec(), vec![1]);
-    let high =
-        crate::plugins::cdc::WalRowMeta::new(MutationKind::Insert, b"same".to_vec(), vec![9]);
+    let low = crate::plugins::cdc::WalRowMeta::new(
+        MutationKind::Insert,
+        b"same".to_vec(),
+        mfd_cdc::OrderToken::new(vec![1]).unwrap(),
+    );
+    let high = crate::plugins::cdc::WalRowMeta::new(
+        MutationKind::Insert,
+        b"same".to_vec(),
+        mfd_cdc::OrderToken::new(vec![9]).unwrap(),
+    );
     fixture
         .apply_events(
             &fixture.spec,
@@ -165,9 +172,21 @@ fn g_filter_keeps_cdc_sidecar() {
     use crate::processor::test_support::invoice_batch;
     let batch = invoice_batch(&["a", "b", "c"], &[0, 5, 0], &["i1", "i2", "i3"]);
     let cdc = vec![
-        WalRowMeta::new(MutationKind::Insert, b"a".to_vec(), vec![1]),
-        WalRowMeta::new(MutationKind::Insert, b"b".to_vec(), vec![2]),
-        WalRowMeta::new(MutationKind::Insert, b"c".to_vec(), vec![3]),
+        WalRowMeta::new(
+            MutationKind::Insert,
+            b"a".to_vec(),
+            mfd_cdc::OrderToken::new(vec![1]).unwrap(),
+        ),
+        WalRowMeta::new(
+            MutationKind::Insert,
+            b"b".to_vec(),
+            mfd_cdc::OrderToken::new(vec![2]).unwrap(),
+        ),
+        WalRowMeta::new(
+            MutationKind::Insert,
+            b"c".to_vec(),
+            mfd_cdc::OrderToken::new(vec![3]).unwrap(),
+        ),
     ];
     let select = StatelessSelect {
         filter: Some("amount > 0".into()),
@@ -177,7 +196,7 @@ fn g_filter_keeps_cdc_sidecar() {
     assert_eq!(aligned.batch.num_rows(), 1);
     let cdc = aligned.cdc.unwrap();
     assert_eq!(cdc.len(), 1);
-    assert_eq!(cdc[0].event_id, b"b");
+    assert_eq!(cdc[0].event_id.as_bytes(), b"b");
 }
 
 #[test]
@@ -186,8 +205,8 @@ fn g_transform_error_does_not_advance_offsets() {
         apply_offset_field, memory_offset_store, OffsetStore, StoreOffsetStore,
     };
     use crate::helpers::offsets::OffsetTypes;
-    use sha2::{Digest, Sha256};
     use mfd_lease::PublishMode;
+    use sha2::{Digest, Sha256};
     let select = crate::compute::StatelessSelect {
         filter: Some("not_a_column > 0".into()),
         derive: Vec::new(),
@@ -318,7 +337,7 @@ fn g_keyed_delete() {
 }
 
 #[test]
-fn g_update_without_before_is_skipped() {
+fn g_update_without_before_is_rejected() {
     let fixture = DiskFixture::new();
     fixture
         .apply(
@@ -326,7 +345,7 @@ fn g_update_without_before_is_skipped() {
             WalCursor::default(),
         )
         .unwrap();
-    fixture
+    let err = fixture
         .apply(
             &SimEvent::new(MutationKind::Update, "B", 10, "inv", "e1"),
             WalCursor {
@@ -334,7 +353,8 @@ fn g_update_without_before_is_skipped() {
                 ..WalCursor::default()
             },
         )
-        .unwrap();
+        .unwrap_err();
+    assert!(err.contains("no before-image"), "{err}");
     assert_eq!(
         fixture
             .measure("customer_invoice_totals", "A", "invoice_total")

@@ -11,7 +11,6 @@ use iceberg::spec::{
     UnboundPartitionSpec,
 };
 use iceberg::TableCreation;
-use serde_json::json;
 use mfd_iceberg_catalog_fs::FsCatalog;
 use mfd_runtime_sdk::plugins::{
     DataSink, GroupedBatchReader, GroupedBatchReaderConfig, GroupedSinkWriteContext,
@@ -20,6 +19,7 @@ use mfd_runtime_sdk::plugins::{
 use mfd_runtime_sdk::protocol::RuntimeOutputLayout;
 use mfd_runtime_sdk::protocol::RuntimeWalPartRef;
 use mfd_runtime_sdk::wal_slice_ref::{decode_wal_slices, WalSliceRef, SNAPSHOT_WAL_SLICES};
+use serde_json::json;
 use std::collections::BTreeSet;
 
 mfd_runtime_sdk::declare_sink_spec!(
@@ -342,7 +342,12 @@ impl Harness {
             source_contract,
             sync_phase: mfd_runtime_sdk::plugins::cdc::derive_sync_phase_from_ctx(
                 cdc_ctx,
-                mfd_runtime_sdk::plugins::cdc::SourceIngestPhase::SnapshotOrFiniteBatch,
+                match source_contract.map(|c| c.write_policy) {
+                    Some(WritePolicy::MergeByKey) => {
+                        mfd_runtime_sdk::plugins::cdc::SourceIngestPhase::LiveStream
+                    }
+                    _ => mfd_runtime_sdk::plugins::cdc::SourceIngestPhase::SnapshotOrFiniteBatch,
+                },
             ),
         })
         .unwrap()

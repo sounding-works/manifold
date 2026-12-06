@@ -251,7 +251,8 @@ class RustCiTests(unittest.TestCase):
         self.assertIn("bronze/postgres_orders", postgres_cdc)
         self.assertIn("count(DISTINCT id)", postgres_cdc)
         self.assertIn("WHERE id = 2", postgres_cdc)
-        self.assertIn("_mfd_order_token", postgres_cdc)
+        self.assertIn("_mfd_cdc_order", postgres_cdc)
+        self.assertNotIn("_mfd_order_token", postgres_cdc)
         self.assertIn("timeout --signal=KILL 120", postgres_cdc)
         self.assertIn("query --plain", postgres_cdc)
         self.assertIn("hold_before_compaction_sink", postgres_cdc)
@@ -274,7 +275,7 @@ class RustCiTests(unittest.TestCase):
         self.assertIn("SKIPPR_RUNTIME_PLUGIN_DIR", dynamodb_cdc)
         self.assertIn("e2e_assert_downloaded", dynamodb_cdc)
         self.assertIn("mfd-plugin-data-source-dynamodb", dynamodb_cdc)
-        self.assertIn("_mfd_order_token", dynamodb_cdc_run)
+        self.assertIn("_mfd_cdc_order", dynamodb_cdc_run)
         self.assertIn("event_ts", dynamodb_cdc_run)
         self.assertIn("run_manifoldlake_unpartitioned", dynamodb_cdc_run)
         self.assertIn("assert_snapshot_day_partitions", dynamodb_cdc_run)
@@ -326,6 +327,8 @@ class RustCiTests(unittest.TestCase):
         self.assertNotIn("mysqladmin ping", mysql_cdc)
         self.assertIn("streak=$((streak + 1))", mysql_cdc)
         self.assertIn('[ "${streak}" -ge 5 ]', mysql_cdc)
+        self.assertIn("_mfd_cdc_order", mysql_cdc)
+        self.assertNotIn("_mfd_order_token", mysql_cdc)
         self.assertIn("snapshot_then_cdc", mysql_cdc_yml)
         self.assertIn("business_key_columns:\n        - id", mysql_cdc_yml)
         postgres_cdc_job = text.split("\n  e2e_postgres_cdc:", 1)[1].split(
@@ -484,6 +487,7 @@ class RustCiTests(unittest.TestCase):
         self.assertNotIn("event_ts != str(EVENT_TS_STREAM_UPDATE)", run_py)
         duckdb_fn = run_py[run_py.index("def run_duckdb") : run_py.index("def main")]
         self.assertNotIn("_mfd_order_token", duckdb_fn)
+        self.assertNotIn("_mfd_cdc_order", duckdb_fn)
         self.assertIn("SELECT name FROM iceberg_scan", duckdb_fn)
 
     def test_schema_alter_e2e_merge_string_stays_string_after_discover(self) -> None:

@@ -1127,9 +1127,10 @@ impl GlobalSegment {
     }
 }
 
-fn next_ingest_batch_id() -> u64 {
+fn next_ingest_batch_id() -> crate::plugins::cdc::IngestBatchId {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    crate::plugins::cdc::IngestBatchId::new(id).expect("ingest batch id counter starts at 1")
 }
 
 fn serialize_cdc_meta_to_blobs(
@@ -4202,19 +4203,23 @@ impl Buffers {
         let mut boundaries = std::collections::BTreeSet::new();
         if let Some(ctx) = cdc_ctx.as_ref() {
             for row in &ctx.part_meta.rows {
+                let ingest = row.ingest_batch_id().ok_or_else(|| {
+                    io::Error::other("CDC catalog publish requires a stamped ingest_batch_id")
+                })?;
                 boundaries.insert(mfd_cdc::range_boundary(
-                    row.source_transaction_id.as_deref(),
-                    row.ingest_batch_id(),
+                    row.source_transaction_id.as_ref(),
+                    ingest,
                 ));
             }
         }
         if boundaries.is_empty() {
-            boundaries.insert(mfd_cdc::RangeBoundary::Ingest(
-                work.entries
-                    .first()
-                    .map(|entry| entry.idx.start)
-                    .unwrap_or(0),
-            ));
+            if let Some(id) = work
+                .entries
+                .first()
+                .and_then(|entry| mfd_cdc::IngestBatchId::new(entry.idx.start))
+            {
+                boundaries.insert(mfd_cdc::RangeBoundary::Ingest(id));
+            }
         }
         crate::sqlrt::publish_catalog::publish(boundaries.into_iter().collect());
         info!(
@@ -4885,7 +4890,7 @@ mod tests_wal_commit {
                     WalRowMeta::new(
                         MutationKind::Insert,
                         vec![ordinal as u8, row],
-                        vec![ordinal as u8, row],
+                        mfd_cdc::OrderToken::new(vec![ordinal as u8, row]).unwrap(),
                     )
                 })
                 .collect();

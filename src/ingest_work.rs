@@ -4719,9 +4719,8 @@ impl Ingest {
                         .get(&entry._namespace)
                         .map(Vec::as_slice)
                         .unwrap_or(&empty);
-                    let select = match crate::helpers::offsets::live_kv_for(
-                        &config.mfd_store_dir(),
-                    ) {
+                    let select = match crate::helpers::offsets::live_kv_for(&config.mfd_store_dir())
+                    {
                         Some((kv, _)) => {
                             match crate::compute::stateless_for_namespace(
                                 kv.as_ref(),
@@ -5041,7 +5040,11 @@ mod cdc_sidecar_tests {
     use crate::plugins::cdc::{MutationKind, WalRowMeta};
 
     fn update_meta() -> WalRowMeta {
-        WalRowMeta::new(MutationKind::Update, b"e1".to_vec(), b"e1".to_vec())
+        WalRowMeta::new(
+            MutationKind::Update,
+            b"e1".to_vec(),
+            mfd_cdc::OrderToken::new(b"e1".to_vec()).unwrap(),
+        )
     }
 
     #[test]
@@ -5099,8 +5102,8 @@ mod cdc_sidecar_tests {
 #[cfg(test)]
 mod warm_output_schemas_tests {
     use super::*;
-    use crate::discover::{Metadata, PipelineMetadata, ManifoldDataType};
-    use crate::helpers::configuration::{Pipeline, Manifold};
+    use crate::discover::{ManifoldDataType, Metadata, PipelineMetadata};
+    use crate::helpers::configuration::{Manifold, Pipeline};
     use crate::helpers::wal_storage::ElStorageMode;
     use serial_test::serial;
     use std::path::Path;
@@ -5802,8 +5805,16 @@ mod offset_gate_tests {
     #[test]
     fn snapshot_sidecars_are_not_log_cdc() {
         use crate::plugins::cdc::{MutationKind, WalRowMeta};
-        let snapshot_meta = WalRowMeta::new(MutationKind::Snapshot, vec![1], vec![1]);
-        let insert = WalRowMeta::new(MutationKind::Insert, vec![2], vec![2]);
+        let snapshot_meta = WalRowMeta::new(
+            MutationKind::Snapshot,
+            vec![1],
+            mfd_cdc::OrderToken::new(vec![1]).unwrap(),
+        );
+        let insert = WalRowMeta::new(
+            MutationKind::Insert,
+            vec![2],
+            mfd_cdc::OrderToken::new(vec![2]).unwrap(),
+        );
         assert!(!cdc_log_batch(Some(&[snapshot_meta.clone()])));
         assert!(cdc_log_batch(Some(&[insert])));
         assert!(!cdc_log_batch(None));
@@ -5826,7 +5837,11 @@ mod offset_gate_tests {
     #[test]
     fn snapshot_sidecars_do_not_track_line_position() {
         use crate::plugins::cdc::{MutationKind, WalRowMeta};
-        let snapshot_meta = WalRowMeta::new(MutationKind::Snapshot, vec![1], vec![1]);
+        let snapshot_meta = WalRowMeta::new(
+            MutationKind::Snapshot,
+            vec![1],
+            mfd_cdc::OrderToken::new(vec![1]).unwrap(),
+        );
         assert!(!track_offset_position(
             cdc_log_batch(Some(&[snapshot_meta])),
             None
@@ -5862,7 +5877,11 @@ mod offset_gate_tests {
     #[test]
     fn schema_arrow_cdc_sidecars_align_or_reject() {
         use crate::plugins::cdc::{MutationKind, WalRowMeta};
-        let meta = WalRowMeta::new(MutationKind::Snapshot, vec![1], vec![1]);
+        let meta = WalRowMeta::new(
+            MutationKind::Snapshot,
+            vec![1],
+            mfd_cdc::OrderToken::new(vec![1]).unwrap(),
+        );
         assert!(schema_arrow_cdc_sidecars(None, 2).unwrap().is_none());
         let rows = vec![meta.clone(), meta];
         assert_eq!(
@@ -6046,7 +6065,8 @@ mod transform_inject_fields_tests {
             "datetime_posix_utc_seconds",
         );
         datetime.field_id = 2;
-        let mut system = Metadata::new_with_type(crate::discover::ManifoldDataType::Record, "system");
+        let mut system =
+            Metadata::new_with_type(crate::discover::ManifoldDataType::Record, "system");
         system.field_id = 1;
         system.set_field("datetime_posix_utc_seconds", datetime);
         let mut root = Metadata::new().unwrap();
@@ -6121,7 +6141,10 @@ mod transform_inject_fields_tests {
 
     #[test]
     fn merge_inject_fields_fills_missing_domain() {
-        let fields = std::collections::BTreeMap::from([("domain".to_string(), json!("manifold.soundingworks.uk"))]);
+        let fields = std::collections::BTreeMap::from([(
+            "domain".to_string(),
+            json!("manifold.soundingworks.uk"),
+        )]);
         let mut record = json!({"event": "click"});
         merge_inject_fields(&mut record, &fields);
         assert_eq!(record["domain"], "manifold.soundingworks.uk");

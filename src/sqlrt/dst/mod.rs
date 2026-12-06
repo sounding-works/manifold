@@ -1,7 +1,8 @@
 //! Deterministic simulation World for Iceberg ∪ WAL CDC using production merge.
 //!
-//! The current table is `reconcile_cdc`: `from_wal` then `collapse` against the
-//! stored incumbent (row slot ∪ tombstone slot). There is no second merge oracle.
+//! The current table is `reconcile_cdc`: `decode_p5_sidecar` then `collapse`
+//! against the stored incumbent (row slot ∪ tombstone slot). There is no
+//! second merge oracle.
 
 #[cfg(test)]
 mod alter;
@@ -58,7 +59,7 @@ use mfd_wal_catalog::{
 };
 
 use crate::failpoint::FailpointName;
-use crate::plugins::cdc::{MutationKind, StoredWinner};
+use crate::plugins::cdc::{MutationKind, OrderToken, StoredWinner};
 use crate::sqlrt::read_boundary::LakeSnapshot;
 
 use super::cdc_reconcile::{
@@ -276,7 +277,7 @@ fn wal_batch(event: &WalEvent) -> RecordBatch {
         Some(kind) => attach_cdc_sidecar(
             batch_from_row(&event.row),
             &[kind],
-            &[vec![event.order]],
+            &[OrderToken::new(vec![event.order]).unwrap()],
             event.seq,
             event.ordinal,
             event.row_i,
@@ -421,7 +422,7 @@ fn apply_dst_alter(world: &mut World, op: &crate::discover::schema_alter::Schema
         apply_log, canonicalize, AlterOrigin, CommittedAlter, FlattenMode, MigrationDirection,
         MigrationId,
     };
-    use crate::discover::{Metadata, ManifoldDataType};
+    use crate::discover::{ManifoldDataType, Metadata};
     let mut meta = Metadata::new().unwrap();
     for (name, ty, id) in [
         ("id", ManifoldDataType::Long, 1),

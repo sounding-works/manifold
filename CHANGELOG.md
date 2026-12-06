@@ -6,6 +6,7 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
+- CDC is one plugin-to-sink construction: `OrderToken` / `EventId` / `IngestBatchId` newtypes, `WalRowMeta::new` write and `CdcEvent::from_wal` read, and one P5 Arrow spelling (`_mfd_cdc_mutation` Int32, `_mfd_cdc_order` Binary, `_mfd_cdc_seq`/`_mfd_cdc_row` Int64, `_mfd_cdc_ord` Int32). Query, Iceberg, and warehouse stage share that spelling.
 - The Iceberg warehouse plugin is **`ManifoldLake`** (was SkipprLake).
 
 ### Fixed
@@ -55,7 +56,7 @@ All notable changes to this project will be documented in this file.
 - A blank Postgres `connection_string` falls through to `host` / `port` / `user` / `database`.
 - MySQL CDC e2e waits for five consecutive `SELECT 1` successes so container init restart cannot look ready then fail on `CREATE TABLE`.
 - Flattened schema ALTER e2e merges `detail_record_geofence_id` into `detail_geofence_id` (underscore names). Dotted SQL fail-closes on flattened pipelines.
-- DuckDB Iceberg compact drops unmanaged `_skippr_*` CDC columns instead of failing when dest schema omits them (`can_manage_skippr_columns` is false). DuckDB e2e asserts user columns, not order tokens.
+- DuckDB Iceberg compact drops unmanaged `_mfd_cdc_*` CDC columns instead of failing when dest schema omits them (`can_manage_mfd_columns` is false). DuckDB e2e asserts user columns, not order tokens.
 
 ## [16.0.12] - 2026-11-24
 

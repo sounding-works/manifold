@@ -884,7 +884,7 @@ mod tests {
     }
 
     #[test]
-    fn cleaned_mfd_event_time_column_resolves_configured_underscore_name() {
+    fn event_time_column_requires_the_configured_name() {
         let batch = RecordBatch::try_from_iter(vec![(
             "mfd_event_time",
             Arc::new(Int64Array::from(vec![1_794_063_845i64])) as ArrayRef,
@@ -892,8 +892,8 @@ mod tests {
         .unwrap();
         assert_eq!(
             event_time_posix_seconds(&batch, &["_mfd_event_time".into()], 0),
-            Some(1_794_063_845),
-            "Iceberg compact sees mfd-cleaned column names"
+            None,
+            "YAML name and Arrow field must be the same identifier"
         );
     }
 

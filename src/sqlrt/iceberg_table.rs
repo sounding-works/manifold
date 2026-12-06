@@ -656,16 +656,18 @@ pub async fn load_cdc_stored_winners(
             let order = hex::decode(&file.order).map_err(|err| {
                 DataFusionError::Execution(format!("CDC side-file token '{}': {err}", file.order))
             })?;
+            let order = crate::plugins::cdc::OrderToken::new(order)
+                .map_err(|err| DataFusionError::Execution(format!("CDC side-file token: {err}")))?;
             out.insert(
                 key,
-                crate::plugins::cdc::StoredWinner {
+                crate::plugins::cdc::StoredWinner::new(
                     order,
-                    tie: crate::plugins::cdc::Tie {
+                    crate::plugins::cdc::Tie {
                         seq: file.seq,
                         ordinal: file.ordinal,
                         row: file.row,
                     },
-                },
+                ),
             );
         }
     }

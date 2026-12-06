@@ -6,3 +6,6 @@ publish = false
 description = "The only CDC winner test. Query, Iceberg, and warehouse call this crate."
 
 [dependencies]
+arrow.workspace = true
+serde = { version = "1.0.105", features = ["derive"] }
+serde_derive = "1.0.105"

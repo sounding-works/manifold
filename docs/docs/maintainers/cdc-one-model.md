@@ -1,6 +1,6 @@
 # CDC one model
 
-One event, one winner test. Both live next to `WalRowMeta` in `src/plugins/cdc.rs`. Plugins import that module through the runtime SDK. The query engine uses it directly.
+One event, one winner test. Newtypes and `beats` live in `crates/mfd-cdc`. `WalRowMeta` / `CdcEvent` live in `src/plugins/cdc.rs`. Plugins import that module through the runtime SDK. The query engine uses it directly.
 
 `WalRowMeta` stays the bytes on the WAL part: mutation, event id, order-token bytes, and the before-image. `CdcEvent` is that meta once a reader knows the row's WAL address, including the before-image. Callers do not compare tokens themselves.
 
@@ -16,8 +16,9 @@ pub struct CdcEvent {
     pub tie: Option<Tie>,       // None only before the row has a WAL address
     /// Ingest batch transaction id. Assigned-by-write.
     /// The source never supplies it. The WAL write stamps it.
+    /// `None` until `cdc_stamped`. `from_wal` copies that Option; it does not stamp.
     /// Not a source transaction id, not an LSN, and not an event id.
-    pub ingest_batch_id: IngestBatchId,
+    pub ingest_batch_id: Option<IngestBatchId>,
     /// Source transaction id, when the plugin sent one.
     /// Not `ingest_batch_id`, not an LSN, and not an event id.
     pub source_transaction_id: Option<SourceTransactionId>,
@@ -43,13 +44,13 @@ pub struct StoredWinner {
 ```rust
 pub struct WalRowMeta {
     pub mutation: MutationKind,
-    pub event_id: Vec<u8>,
-    pub order_token: Vec<u8>,
+    pub event_id: EventId,
+    pub order_token: OrderToken,
     /// Ingest batch transaction id. Assigned-by-write.
     /// The source never sets this field. The WAL write stamps one value
     /// on every row of the submit.
     /// Not a source transaction id, not an LSN, and not an event id.
-    pub ingest_batch_id: IngestBatchId,
+    pub ingest_batch_id: Option<IngestBatchId>,
     /// Source transaction id, when the plugin sent one.
     /// Not `ingest_batch_id`, not an LSN, and not an event id.
     pub source_transaction_id: Option<SourceTransactionId>,
@@ -74,7 +75,7 @@ There is no cache of a last-seen key. Nothing rebuilds the old row from the lake
 
 `EventId` stays on the event. Computes dedup on it. It is not an order token.
 
-`OrderToken` rejects an empty token and a token whose width does not match the source. That check runs when the WAL part is written (`WalPartMeta::cdc`), so Iceberg, query, and the warehouse cannot each invent it.
+`OrderToken::new` rejects an empty token (unrepresentable). Token width is checked when the WAL part is written (`WalPartMeta::cdc`), so Iceberg, query, and the warehouse cannot each invent it.
 
 ## Two constructors
 
@@ -94,7 +95,7 @@ Ingest does not call `from_wal`. A source builds `WalRowMeta` before any segment
 
 ```rust
 pub enum Collapse {
-    Upsert(CdcEvent),
+    Upsert(StoredWinner),
     Tombstone { key: BusinessKey, winner: StoredWinner },
 }
 ```
@@ -109,7 +110,7 @@ There is no `apply_op`. Warehouse compaction calls `collapse`. `collapse` alread
 
 There is no `encode_row`. Changelog sinks call the shared projection and write every change. They do not call `collapse`. Any encoding of a row includes the mutation, the token, and the tie. A changelog can replay an equal-token pair in the order `beats` decided.
 
-Query helper columns are the Arrow spelling of one `CdcEvent`: mutation, token, and one tie. They are not a second schema. Append rows have no CDC meta and stay outside `from_wal`. `collapse` leaves them as appends.
+Query helper columns are the Arrow spelling of one `CdcEvent`: `_mfd_cdc_mutation` (`Int32` MutationKind 1–4), `_mfd_cdc_order` (`Binary` OrderToken), `_mfd_cdc_seq` / `_mfd_cdc_row` (`Int64`), `_mfd_cdc_ord` (`Int32`). Iceberg changelog and SQL stage use that same set. Iceberg scans store Binary as Arrow `LargeBinary`; `decode_p5_sidecar` still owns the token. ClickHouse ReplacingMergeTree `_mfd_version` / `_mfd_is_deleted` is dest-engine packing of tie + delete, not this Arrow spelling. Append rows have no CDC meta at WAL write and stay outside `from_wal`. Query serving may attach the P5 columns with mutation `0` (not a MutationKind code) and empty order bytes so one schema can union append and CDC. `collapse` is not called on those rows; they stay appends.
 
 Business-key identity is one encoder, shared by query and Iceberg. Arrow row keys and length-prefixed strings are not two identities.
 
@@ -149,11 +150,11 @@ Computes do not pin this range. They still apply the log in cursor order. Compac
 
 | Surface | What it calls | What it does not call |
 |---|---|---|
-| Ingest | Stores `WalRowMeta`. On an update, uses `before`, else rejects the update and logs the error (new key, event id, reason: no before-image). Width and empty-token checks on the WAL write. Ack is eventually consistent. The catalog trails committed segments and does not block the ack. Postgres is told the resume LSN when the WAL write is durable. | `from_wal`, `beats`, `collapse`, an ack that waits until a catalog entry is listable, an ack that waits on the offset high-water, a Postgres LSN held for the Skipper store, a deadletter hint that fails the request, a cached last-seen key, an insert when the old key is unknown, a before-image rebuilt from the lake, a reject logged as an ordinary ingest error, a reject log that names an entity |
-| Iceberg compaction | `from_wal`, `collapse`, `beats`, with the stored winner as incumbent. Commit checks the side-file version, reloads, re-runs `beats`, and retries when it is stale. One catalog entry pins that version with the slice removal and the snapshot (`BusinessKey → StoredWinner`). The slice removal is published only after the global minimum is past that segment. When no compute is running, there is no minimum and compaction proceeds. One run reads that minimum once and sizes only slices past it. | A private hex compare, a last-write-wins put, a lock around the shard, a snapshot load apart from the side file, compacting a segment the stored minimum has not passed, a store read of the minimum per slice |
+| Ingest | Stores `WalRowMeta`. On an update, uses `before`, else rejects the update and logs the error (new key, event id, reason: no before-image). Empty tokens are unrepresentable (`OrderToken::new`). Width is checked on the WAL write. Ack is eventually consistent. The catalog trails committed segments and does not block the ack. Postgres is told the resume LSN when the WAL write is durable. | `from_wal`, `beats`, `collapse`, an ack that waits until a catalog entry is listable, an ack that waits on the offset high-water, a Postgres LSN held for the Skipper store, a deadletter hint that fails the request, a cached last-seen key, an insert when the old key is unknown, a before-image rebuilt from the lake, a reject logged as an ordinary ingest error, a reject log that names an entity |
+| Iceberg compaction | `decode_p5_sidecar` then `collapse` / `beats`, with the stored winner as incumbent. Lake rows are the P5 Arrow spelling, not a second `from_wal`. Commit checks the side-file version, reloads, re-runs `beats`, and retries when it is stale. One catalog entry pins that version with the slice removal and the snapshot (`BusinessKey → StoredWinner`). The slice removal is published only after the global minimum is past that segment. When no compute is running, there is no minimum and compaction proceeds. One run reads that minimum once and sizes only slices past it. | `collapse_event`, a private hex compare, a last-write-wins put, a lock around the shard, a snapshot load apart from the side file, compacting a segment the stored minimum has not passed, a store read of the minimum per slice |
 | Warehouse compaction | `collapse`, then `beats` against the current row token, the current tombstone token, and the incoming event, in one transaction, published as one catalog entry. Act only on the winner. | A separate tombstone compare, SQL `ORDER BY` token, ordinal, removing a row that still wins, a result of tombstone 7 and no row when the row was at 10 |
 | Other CDC sinks (S3, GCS, Azure, SFTP, Athena, file, stdout) | The shared projection for every change. Any encoding includes the mutation, the token, and the tie. | `collapse`, `encode_row`, an encoding that drops the tie |
-| `mfd query` and `mfd serve` | Pin a contiguous range from a start entry through the tip. The tip is the latest committed entry. A start inside a `source_transaction_id`, or an `ingest_batch_id` when the source id is absent, rewinds to that batch's first entry. `from_wal`, `collapse`, and the same `beats` as Iceberg on that set. | A pin of one entry, a start left mid-batch, a tip stretched past the latest committed entry, a key-only anti-join, a second sidecar schema, a WAL list and a snapshot from two loads |
+| `mfd query` and `mfd serve` | Pin a contiguous range from a start entry through the tip. The tip is the latest committed entry. A start inside a `source_transaction_id`, or an `ingest_batch_id` when the source id is absent, rewinds to that batch's first entry. WAL scan builds `CdcEvent` via `from_wal` then the P5 sidecar. Lake/WAL Arrow batches decode with `decode_p5_sidecar` then `collapse`, the same `beats` as Iceberg. | `collapse_event`, a pin of one entry, a start left mid-batch, a tip stretched past the latest committed entry, a key-only anti-join, a second sidecar schema, a WAL list and a snapshot from two loads |
 | Computes | The pre-split event pair. Dedup one `event_id` with `beats`, keeping the copy that wins. Apply every other event in WAL order. Each cursor commit stores the global minimum, the lowest sequence any running compute still needs. | `collapse`, a minimum sequence that lives only in memory, a store write on the ingest path |
 
 ## Computes stay off collapse
@@ -211,7 +212,7 @@ There is exactly one data source plugin and one data sync at a time. Batches are
 
 The compactor runs many threads inside that one sync. `scheduler_jobs` is leftover cores while ingest is busy (`max(1, CPUs − active_ingest)`), or `2 × CPUs` (clamped 2 to 128) when ingest is idle, Drain, or Paused. Dest upload and multipart stay at machine caps unless a safeguard fires. Sink sessions are about 2 to 16.
 
-A lane is `(sink, namespace)`. A second job on that lane is not refused. `blocked_lanes` is only set after a failure. Two slices of one namespace can compact at the same time. The side file is 256 shards by key hash, so two keys, or the same key in two slices, can hit one shard. They share it by version, in [Side-file versions](#side-file-versions).
+A lane is `(sink, namespace)`. A second job on that lane is not refused. `blocked_lanes` is only set after a failure. Two slices of one namespace can compact at the same time. The side file is 64 shards by key hash (`ICEBERG_CDC_STATE_SHARDS`), so two keys, or the same key in two slices, can hit one shard. They share it by version, in [Side-file versions](#side-file-versions).
 
 Every catalog entry, from Iceberg compaction and from the warehouse, lands on one shared sequence. A single atomic append assigns the next sequence number. A range pin reads that sequence. The tip is the same entry for every sink. A start entry that holds the tails of two batch ids slides back to the earliest of their first entries, so neither batch is left split.
 

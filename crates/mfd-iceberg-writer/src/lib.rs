@@ -18,9 +18,9 @@ use std::task::{Context as TaskContext, Poll as TaskPoll};
 use std::time::Duration;
 
 use arrow::array::{
-    Array, ArrayRef, BooleanArray, Date32Array, Int32Array, Int64Array, RecordBatch, StringArray,
-    TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
-    TimestampSecondArray, UInt32Array,
+    Array, ArrayRef, BinaryArray, BooleanArray, Date32Array, Int32Array, Int64Array,
+    LargeBinaryArray, RecordBatch, StringArray, TimestampMicrosecondArray,
+    TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray, UInt32Array,
 };
 use arrow::compute::{filter_record_batch, take};
 use arrow::datatypes::{Schema as ArrowSchema, SchemaRef};
@@ -46,13 +46,13 @@ use iceberg::spec::{
 use iceberg::transaction::{ApplyTransactionAction, Transaction};
 use iceberg::transform::create_transform_function;
 use iceberg::{Catalog, NamespaceIdent, TableCreation, TableIdent};
-use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
-use serde_derive::{Deserialize, Serialize};
 use mfd_iceberg_catalog::to_iceberg_s3_uri;
 use mfd_object_writer::{
     CompletionMetadata, MultipartUpload, ObjectPartReceipt, ObjectWriteBackend, ObjectWriteError,
     ObjectWriteRequest, ObjectWriteSession, ObjectWriterConfig, PartMetadata,
 };
+use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
+use serde_derive::{Deserialize, Serialize};
 use tokio::sync::{Mutex, RwLock};
 use tracing::{info, warn};
 
@@ -92,9 +92,7 @@ use mfd_runtime_sdk::discover::schema_alter::{apply_alter, CanonicalAlter, Commi
 
 #[cfg(test)]
 fn test_origin() -> mfd_runtime_sdk::discover::schema_alter::AlterOrigin {
-    use mfd_runtime_sdk::discover::schema_alter::{
-        AlterOrigin, MigrationDirection, MigrationId,
-    };
+    use mfd_runtime_sdk::discover::schema_alter::{AlterOrigin, MigrationDirection, MigrationId};
     AlterOrigin {
         migration: MigrationId::new("test"),
         direction: MigrationDirection::Up,
@@ -151,7 +149,7 @@ fn committed_merge(
         },
     }
 }
-use mfd_runtime_sdk::discover::{OutputMetadata, ManifoldDataType};
+use mfd_runtime_sdk::discover::{ManifoldDataType, OutputMetadata};
 use mfd_runtime_sdk::plugins::alter_ddl::InstalledDestSchema;
 use mfd_runtime_sdk::plugins::cdc::SyncPhase;
 use mfd_runtime_sdk::plugins::source_contract::{
@@ -314,25 +312,27 @@ pub(crate) fn cdc_staged_object_may_delete(file_name: &str, age_ms: i64, grace_m
 impl StoredWinnerFile {
     fn stored(&self) -> Result<mfd_cdc::StoredWinner, String> {
         let order = hex::decode(&self.order).map_err(|err| err.to_string())?;
-        Ok(mfd_cdc::StoredWinner {
-            order,
-            tie: mfd_cdc::Tie {
+        Ok(mfd_cdc::StoredWinner::new(
+            mfd_cdc::OrderToken::new(order).map_err(|err| err.to_string())?,
+            mfd_cdc::Tie {
                 seq: self.seq,
                 ordinal: self.ordinal,
                 row: self.row,
             },
-        })
+        ))
     }
 
     fn incoming_replaces(&self, incoming: &Self) -> Result<bool, String> {
-        if self.order.len() != incoming.order.len() {
+        let incumbent = self.stored()?;
+        let candidate = incoming.stored()?;
+        if incumbent.order.len() != candidate.order.len() {
             return Err(format!(
                 "CDC order token width changed from {} to {}",
-                self.order.len(),
-                incoming.order.len()
+                incumbent.order.len(),
+                candidate.order.len()
             ));
         }
-        Ok(mfd_cdc::beats(&incoming.stored()?, &self.stored()?))
+        Ok(mfd_cdc::beats(&candidate, &incumbent))
     }
 }
 
@@ -2369,8 +2369,7 @@ impl<S: SinkSpec> IcebergWriter<S> {
             mfd_runtime_sdk::converters::parquet_ordering::build_writer_properties(
                 &schema,
                 &order_fields,
-                mfd_runtime_sdk::converters::parquet_ordering::default_streaming_row_group_size(
-                ),
+                mfd_runtime_sdk::converters::parquet_ordering::default_streaming_row_group_size(),
             );
         let prepared = prepared
             .into_iter()
@@ -3873,28 +3872,32 @@ struct CdcWinner {
     delete: bool,
 }
 
-fn stored_winner_file(batch: &RecordBatch, row: usize, token: &str) -> StoredWinnerFile {
-    let seq = batch
-        .column_by_name("_mfd_tie_seq")
-        .and_then(|col| col.as_any().downcast_ref::<Int64Array>())
-        .map(|col| col.value(row) as u64)
-        .unwrap_or(0);
-    let ordinal = batch
-        .column_by_name("_mfd_tie_ordinal")
-        .and_then(|col| col.as_any().downcast_ref::<Int32Array>())
-        .map(|col| col.value(row) as u32)
-        .unwrap_or(0);
-    let tie_row = batch
-        .column_by_name("_mfd_tie_row")
-        .and_then(|col| col.as_any().downcast_ref::<Int64Array>())
-        .map(|col| col.value(row) as u64)
-        .unwrap_or(row as u64);
-    StoredWinnerFile {
-        order: token.to_string(),
-        seq,
-        ordinal,
-        row: tie_row,
+fn required_i64(batch: &RecordBatch, name: &str, row: usize) -> Result<i64, io::Error> {
+    let col = batch
+        .column_by_name(name)
+        .ok_or_else(|| io::Error::other(format!("CDC lake row is missing {name}")))?;
+    let arr = col
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .ok_or_else(|| io::Error::other(format!("{name} must be Int64")))?;
+    if arr.is_null(row) {
+        return Err(io::Error::other(format!("{name} is null")));
     }
+    Ok(arr.value(row))
+}
+
+fn required_i32(batch: &RecordBatch, name: &str, row: usize) -> Result<i32, io::Error> {
+    let col = batch
+        .column_by_name(name)
+        .ok_or_else(|| io::Error::other(format!("CDC lake row is missing {name}")))?;
+    let arr = col
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .ok_or_else(|| io::Error::other(format!("{name} must be Int32")))?;
+    if arr.is_null(row) {
+        return Err(io::Error::other(format!("{name} is null")));
+    }
+    Ok(arr.value(row))
 }
 
 /// Collapse an envelope to one event per business key: the highest order token
@@ -3906,34 +3909,71 @@ fn final_state_cdc_batches(
 ) -> Result<CdcFinalState, io::Error> {
     let mut winners: HashMap<String, CdcWinner> = HashMap::new();
     for (batch_idx, batch) in batches.iter().enumerate() {
-        let mutations = utf8_column(batch, "_mfd_mutation")?;
-        let orders = utf8_column(batch, "_mfd_order_token")?;
+        let mutations = int32_column(batch, mfd_cdc::CDC_MUTATION_COL)?;
+        let order_col = batch
+            .column_by_name(mfd_cdc::CDC_ORDER_COL)
+            .ok_or_else(|| {
+                io::Error::other(format!(
+                    "CDC lake row is missing {}",
+                    mfd_cdc::CDC_ORDER_COL
+                ))
+            })?;
         for row in 0..batch.num_rows() {
             let key = business_key_for_row(batch, &contract.business_key_columns, row)?;
-            let token = validate_cdc_order_token(orders.value(row))?;
-            let incoming = stored_winner_file(batch, row, token);
-            let delete = match mutations.value(row) {
-                "delete" => true,
-                "snapshot" | "insert" | "update" => false,
-                other => {
-                    return Err(io::Error::other(format!(
-                        "unsupported CDC mutation '{}'",
-                        other
-                    )))
-                }
-            };
+            if order_col.is_null(row) || mutations.is_null(row) {
+                return Err(io::Error::other(
+                    "CDC lake row is missing a P5 sidecar value",
+                ));
+            }
+            let (kind, incoming_sw) =
+                mfd_runtime_sdk::plugins::cdc::MutationKind::decode_p5_sidecar(
+                    mutations.value(row),
+                    p5_order_bytes(order_col.as_ref(), row)?,
+                    required_i64(batch, mfd_cdc::CDC_SEQ_COL, row)?,
+                    required_i32(batch, mfd_cdc::CDC_ORD_COL, row)?,
+                    required_i64(batch, mfd_cdc::CDC_ROW_COL, row)?,
+                )
+                .map_err(io::Error::other)?;
             let seen = match winners.get(&key) {
                 Some(winner) => Some(winner.winner.clone()),
                 None => committed(&key),
             };
-            if let Some(seen) = seen {
-                if !seen
-                    .incoming_replaces(&incoming)
-                    .map_err(|err| io::Error::other(err))?
-                {
-                    continue;
+            let incumbent = seen
+                .as_ref()
+                .map(|file| file.stored())
+                .transpose()
+                .map_err(io::Error::other)?;
+            if let Some(inc) = incumbent.as_ref() {
+                if inc.order.len() != incoming_sw.order.len() {
+                    return Err(io::Error::other(format!(
+                        "CDC order token width changed from {} to {}",
+                        inc.order.len(),
+                        incoming_sw.order.len()
+                    )));
                 }
             }
+            let collapsed = mfd_cdc::collapse(
+                &incoming_sw,
+                kind.is_delete(),
+                incumbent.as_ref(),
+                false,
+                key.as_bytes().to_vec(),
+            );
+            let incoming_won = match &collapsed {
+                mfd_cdc::Collapse::Upsert(winner) | mfd_cdc::Collapse::Tombstone { winner, .. } => {
+                    incumbent.as_ref().map(|inc| winner != inc).unwrap_or(true)
+                }
+            };
+            if !incoming_won {
+                continue;
+            }
+            let incoming = StoredWinnerFile {
+                order: hex::encode(incoming_sw.order.as_bytes()),
+                seq: incoming_sw.tie.seq,
+                ordinal: incoming_sw.tie.ordinal,
+                row: incoming_sw.tie.row,
+            };
+            let delete = matches!(collapsed, mfd_cdc::Collapse::Tombstone { .. });
             if !winners.contains_key(&key) && winners.len() >= ICEBERG_MAX_ENVELOPE_KEYS {
                 return Err(io::Error::other(format!(
                     "Iceberg CDC envelope exceeds the {} unique-key session bound",
@@ -3992,7 +4032,7 @@ fn final_state_cdc_batches(
     })
 }
 
-fn utf8_column<'b>(batch: &'b RecordBatch, name: &str) -> Result<&'b StringArray, io::Error> {
+fn int32_column<'b>(batch: &'b RecordBatch, name: &str) -> Result<&'b Int32Array, io::Error> {
     let idx = batch
         .schema()
         .index_of(name)
@@ -4000,8 +4040,12 @@ fn utf8_column<'b>(batch: &'b RecordBatch, name: &str) -> Result<&'b StringArray
     batch
         .column(idx)
         .as_any()
-        .downcast_ref::<StringArray>()
-        .ok_or_else(|| io::Error::other(format!("{name} must be Utf8")))
+        .downcast_ref::<Int32Array>()
+        .ok_or_else(|| io::Error::other(format!("{name} must be Int32")))
+}
+
+fn p5_order_bytes(col: &dyn Array, row: usize) -> Result<&[u8], io::Error> {
+    mfd_cdc::p5_order_bytes(col, row).map_err(|err| io::Error::other(err.to_string()))
 }
 
 fn equality_column_names(schema: &Schema, equality_ids: &[i32]) -> Result<Vec<String>, io::Error> {
@@ -4656,7 +4700,7 @@ fn align_batch_to_iceberg_schema(
     for field in schema.fields() {
         validate_flat_column_name(field.name())?;
         if iceberg_schema.field_by_name(field.name()).is_none() {
-            if is_mfd_cdc_column(field.name()) {
+            if mfd_cdc::is_p5_column(field.name()) {
                 continue;
             }
             return Err(io::Error::other(format!(
@@ -4738,16 +4782,6 @@ fn business_key_for_row(
         .map(|(name, value)| (name.as_slice(), value.as_slice()))
         .collect();
     Ok(hex::encode(mfd_cdc::encode_business_key(&parts)))
-}
-
-fn validate_cdc_order_token(token: &str) -> Result<&str, io::Error> {
-    if token.is_empty() || token.len() % 2 != 0 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(io::Error::other(format!(
-            "CDC order token '{}' is not fixed-width hex",
-            token
-        )));
-    }
-    Ok(token)
 }
 
 fn is_s3_get_object_not_found_error(err: &SdkError<GetObjectError>) -> bool {
@@ -5164,24 +5198,11 @@ fn iceberg_schema_from_output_metadata(
         .map_err(|err| io::Error::other(err.to_string()))
 }
 
-const SKIPPR_CDC_COLUMN_NAMES: &[&str] = &[
-    "_mfd_mutation",
-    "_mfd_order_token",
-    "_mfd_tie_seq",
-    "_mfd_tie_ordinal",
-    "_mfd_tie_row",
-];
-
-fn is_mfd_cdc_column(name: &str) -> bool {
-    SKIPPR_CDC_COLUMN_NAMES.contains(&name)
-}
-
-fn mfd_cdc_column_type(name: &str) -> Type {
-    match name {
-        "_mfd_mutation" | "_mfd_order_token" => Type::Primitive(PrimitiveType::String),
-        "_mfd_tie_seq" | "_mfd_tie_row" => Type::Primitive(PrimitiveType::Long),
-        "_mfd_tie_ordinal" => Type::Primitive(PrimitiveType::Int),
-        other => unreachable!("mfd CDC column {other}"),
+fn mfd_cdc_iceberg_type(ty: mfd_cdc::P5PhysicalType) -> Type {
+    match ty {
+        mfd_cdc::P5PhysicalType::Int32 => Type::Primitive(PrimitiveType::Int),
+        mfd_cdc::P5PhysicalType::Int64 => Type::Primitive(PrimitiveType::Long),
+        mfd_cdc::P5PhysicalType::Binary => Type::Primitive(PrimitiveType::Binary),
     }
 }
 
@@ -5190,14 +5211,16 @@ fn append_cdc_encoded_fields(
     fields: &mut Vec<Arc<NestedField>>,
     seen_field_ids: &mut HashMap<i32, ()>,
 ) {
-    for name in SKIPPR_CDC_COLUMN_NAMES {
-        let ty = mfd_cdc_column_type(name);
+    for (name, ty) in mfd_cdc::P5_COLUMNS {
+        let iceberg_ty = mfd_cdc_iceberg_type(ty);
         if fields.iter().any(|field| field.name == *name) {
             continue;
         }
         let field_id = unique_iceberg_field_id(namespace, &[name.to_string()], seen_field_ids);
         seen_field_ids.insert(field_id, ());
-        fields.push(Arc::new(NestedField::new(field_id, *name, ty, false)));
+        fields.push(Arc::new(NestedField::new(
+            field_id, name, iceberg_ty, false,
+        )));
     }
 }
 
@@ -5253,7 +5276,8 @@ fn field_to_nested_field(
         ManifoldDataType::Array => {
             let mut element_path = path.clone();
             element_path.push("element".to_string());
-            let element_type = if metadata.determined_type_values() == Some(&ManifoldDataType::Record)
+            let element_type = if metadata.determined_type_values()
+                == Some(&ManifoldDataType::Record)
             {
                 let (_, child) = metadata
                     .child_fields()
@@ -5424,10 +5448,10 @@ mod tests {
     use iceberg::memory::{MemoryCatalogBuilder, MEMORY_CATALOG_WAREHOUSE};
     use iceberg::spec::{DataFileBuilder, DataFileFormat, Struct};
     use iceberg::CatalogBuilder;
-    use serde_json::json;
     use mfd_runtime_sdk::plugins::cdc::EffectiveGuarantee;
     use mfd_runtime_sdk::protocol::RuntimeOutputLayout;
     use mfd_runtime_sdk::wal_slice_ref::WalSliceRef;
+    use serde_json::json;
 
     fn output_metadata(value: serde_json::Value) -> OutputMetadata {
         serde_json::from_value(value).unwrap()
@@ -5720,7 +5744,7 @@ mod tests {
         }));
         let schema = iceberg_schema_from_output_metadata("orders", &metadata, true).unwrap();
         assert_eq!(schema.schema_id(), 0);
-        assert!(schema.field_by_name("_mfd_mutation").is_some());
+        assert!(schema.field_by_name("_mfd_cdc_mutation").is_some());
     }
 
     #[test]
@@ -5840,12 +5864,9 @@ mod tests {
                 }
             }
         }));
+        assert!(!mfd_runtime_sdk::plugins::cdc::sink_capabilities::DUCKDB.can_manage_mfd_columns);
         assert!(
-            !mfd_runtime_sdk::plugins::cdc::sink_capabilities::DUCKDB.can_manage_mfd_columns
-        );
-        assert!(
-            mfd_runtime_sdk::plugins::cdc::sink_capabilities::SKIPPRLAKE
-                .can_manage_mfd_columns
+            mfd_runtime_sdk::plugins::cdc::sink_capabilities::SKIPPRLAKE.can_manage_mfd_columns
         );
         let omit = iceberg_schema_from_output_metadata(
             "orders",
@@ -5854,16 +5875,15 @@ mod tests {
         )
         .unwrap();
         assert!(omit.field_by_name("id").is_some());
-        assert!(omit.field_by_name("_mfd_mutation").is_none());
-        assert!(omit.field_by_name("_mfd_order_token").is_none());
+        assert!(omit.field_by_name(mfd_cdc::CDC_MUTATION_COL).is_none());
+        assert!(omit.field_by_name(mfd_cdc::CDC_ORDER_COL).is_none());
         let keep = iceberg_schema_from_output_metadata(
             "orders",
             &metadata,
-            mfd_runtime_sdk::plugins::cdc::sink_capabilities::SKIPPRLAKE
-                .can_manage_mfd_columns,
+            mfd_runtime_sdk::plugins::cdc::sink_capabilities::SKIPPRLAKE.can_manage_mfd_columns,
         )
         .unwrap();
-        assert!(keep.field_by_name("_mfd_mutation").is_some());
+        assert!(keep.field_by_name(mfd_cdc::CDC_MUTATION_COL).is_some());
     }
 
     #[test]
@@ -6031,11 +6051,11 @@ mod tests {
                 Arc::new(arrow::array::Int32Array::from(vec![2])) as ArrayRef,
             ),
             (
-                "_mfd_mutation",
+                "_mfd_cdc_mutation",
                 Arc::new(StringArray::from(vec!["delete"])) as ArrayRef,
             ),
             (
-                "_mfd_order_token",
+                "_mfd_cdc_order",
                 Arc::new(StringArray::from(vec!["00000001"])) as ArrayRef,
             ),
         ])
@@ -6108,11 +6128,11 @@ mod tests {
                 Arc::new(StringArray::from(vec!["alpha"])) as ArrayRef,
             ),
             (
-                "_mfd_mutation",
+                "_mfd_cdc_mutation",
                 Arc::new(StringArray::from(vec!["insert"])) as ArrayRef,
             ),
             (
-                "_mfd_order_token",
+                "_mfd_cdc_order",
                 Arc::new(StringArray::from(vec!["ab"])) as ArrayRef,
             ),
         ])
@@ -6123,11 +6143,11 @@ mod tests {
         assert_eq!(aligned.schema().field(1).name(), "name");
         assert!(aligned
             .schema()
-            .column_with_name("_mfd_mutation")
+            .column_with_name("_mfd_cdc_mutation")
             .is_none());
         assert!(aligned
             .schema()
-            .column_with_name("_mfd_order_token")
+            .column_with_name("_mfd_cdc_order")
             .is_none());
     }
 
@@ -6176,7 +6196,7 @@ mod tests {
                 Arc::new(arrow::array::Int32Array::from(vec![2])) as ArrayRef,
             ),
             (
-                "_mfd_mutation",
+                "_mfd_cdc_mutation",
                 Arc::new(StringArray::from(vec!["delete"])) as ArrayRef,
             ),
         ])
@@ -6227,21 +6247,7 @@ mod tests {
     }
 
     #[test]
-    fn cdc_order_token_comparison_requires_fixed_width_hex() {
-        assert!(!mfd_cdc::incoming_replaces_fixed_width("0002", "0001").unwrap());
-        assert!(mfd_cdc::incoming_replaces_fixed_width("0001", "0002").unwrap());
-        assert!(mfd_cdc::incoming_replaces_fixed_width("02", "0001").is_err());
-        assert!(validate_cdc_order_token("not_hex").is_err());
-    }
-
-    #[test]
-    fn cdc_order_token_empty_is_not_fixed_width_hex() {
-        let err = validate_cdc_order_token("").unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("CDC order token '' is not fixed-width hex"),
-            "{err}"
-        );
+    fn cdc_order_token_empty_is_rejected() {
         let empty_state = final_state_cdc_batches(
             &exact_cdc_contract(),
             &[cdc_batch(vec![1], vec!["snapshot"], vec![""])],
@@ -6250,9 +6256,7 @@ mod tests {
         .err()
         .expect("empty CDC order token must fail-close");
         assert!(
-            empty_state
-                .to_string()
-                .contains("CDC order token '' is not fixed-width hex"),
+            empty_state.to_string().contains("non-empty"),
             "{empty_state}"
         );
     }
@@ -6261,11 +6265,6 @@ mod tests {
     fn cdc_order_token_width_mismatch_is_rejected() {
         let eight = "00000000";
         let thirty_two = "00000000000000000000000000000001";
-        let err = mfd_cdc::incoming_replaces_fixed_width(eight, thirty_two).unwrap_err();
-        assert!(
-            err.to_string().contains("CDC order token width changed"),
-            "{err}"
-        );
         let mixed = final_state_cdc_batches(
             &exact_cdc_contract(),
             &[cdc_batch(
@@ -6374,13 +6373,10 @@ mod tests {
         .unwrap();
         assert_eq!(ids(&state.upserts), vec![1]);
         assert_eq!(rows(&state.upserts), 1);
-        let token = state.upserts[0]
-            .column_by_name("_mfd_order_token")
-            .unwrap()
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap()
-            .value(0);
+        let token = order_token_hex(
+            state.upserts[0].column_by_name("_mfd_cdc_order").unwrap(),
+            0,
+        );
         assert_eq!(token, stream);
     }
 
@@ -6440,7 +6436,55 @@ mod tests {
         }
     }
 
+    fn with_large_binary_order(batch: RecordBatch) -> RecordBatch {
+        use arrow::datatypes::{DataType, Field, Schema};
+        let idx = batch.schema().index_of(mfd_cdc::CDC_ORDER_COL).unwrap();
+        let bin = batch
+            .column(idx)
+            .as_any()
+            .downcast_ref::<BinaryArray>()
+            .unwrap();
+        let large = LargeBinaryArray::from_iter_values((0..bin.len()).map(|i| bin.value(i)));
+        let mut cols = batch.columns().to_vec();
+        cols[idx] = Arc::new(large);
+        let fields: Vec<Field> = batch
+            .schema()
+            .fields()
+            .iter()
+            .enumerate()
+            .map(|(i, field)| {
+                if i == idx {
+                    Field::new(field.name(), DataType::LargeBinary, field.is_nullable())
+                } else {
+                    field.as_ref().clone()
+                }
+            })
+            .collect();
+        RecordBatch::try_new(Arc::new(Schema::new(fields)), cols).unwrap()
+    }
+
     fn cdc_batch(ids: Vec<i32>, mutations: Vec<&str>, tokens: Vec<&str>) -> RecordBatch {
+        let n = mutations.len();
+        let kinds: Vec<i32> = mutations
+            .iter()
+            .map(|kind| match *kind {
+                "snapshot" => mfd_cdc::MUTATION_SNAPSHOT,
+                "insert" => mfd_cdc::MUTATION_INSERT,
+                "update" => mfd_cdc::MUTATION_UPDATE,
+                "delete" => mfd_cdc::MUTATION_DELETE,
+                other => panic!("unsupported test mutation {other}"),
+            })
+            .collect();
+        let orders: Vec<Vec<u8>> = tokens
+            .iter()
+            .map(|token| {
+                if token.is_empty() {
+                    Vec::new()
+                } else {
+                    hex::decode(token).expect("test token is hex")
+                }
+            })
+            .collect();
         RecordBatch::try_from_iter(vec![
             (
                 "id",
@@ -6449,16 +6493,30 @@ mod tests {
             (
                 "value",
                 Arc::new(StringArray::from_iter_values(
-                    ["a", "b", "c"].into_iter().take(mutations.len()),
+                    ["a", "b", "c"].into_iter().take(n),
                 )) as ArrayRef,
             ),
             (
-                "_mfd_mutation",
-                Arc::new(StringArray::from(mutations)) as ArrayRef,
+                mfd_cdc::CDC_MUTATION_COL,
+                Arc::new(Int32Array::from(kinds)) as ArrayRef,
             ),
             (
-                "_mfd_order_token",
-                Arc::new(StringArray::from(tokens)) as ArrayRef,
+                mfd_cdc::CDC_ORDER_COL,
+                Arc::new(BinaryArray::from_iter_values(
+                    orders.iter().map(|token| token.as_slice()),
+                )) as ArrayRef,
+            ),
+            (
+                mfd_cdc::CDC_SEQ_COL,
+                Arc::new(Int64Array::from(vec![0i64; n])) as ArrayRef,
+            ),
+            (
+                mfd_cdc::CDC_ORD_COL,
+                Arc::new(Int32Array::from(vec![0i32; n])) as ArrayRef,
+            ),
+            (
+                mfd_cdc::CDC_ROW_COL,
+                Arc::new(Int64Array::from((0..n as i64).collect::<Vec<_>>())) as ArrayRef,
             ),
         ])
         .unwrap()
@@ -6466,6 +6524,19 @@ mod tests {
 
     fn rows(batches: &[RecordBatch]) -> usize {
         batches.iter().map(RecordBatch::num_rows).sum()
+    }
+
+    fn order_token_hex(column: &dyn Array, row: usize) -> String {
+        if let Some(arr) = column.as_any().downcast_ref::<BinaryArray>() {
+            return hex::encode(arr.value(row));
+        }
+        if let Some(arr) = column.as_any().downcast_ref::<LargeBinaryArray>() {
+            return hex::encode(arr.value(row));
+        }
+        panic!(
+            "P5 order column must be Binary or LargeBinary, got {:?}",
+            column.data_type()
+        );
     }
 
     fn ids(batches: &[RecordBatch]) -> Vec<i32> {
@@ -6484,6 +6555,32 @@ mod tests {
             .collect();
         ids.sort_unstable();
         ids
+    }
+
+    #[test]
+    fn final_state_cdc_batches_uses_collapse_and_p5_decode() {
+        let src = include_str!("lib.rs");
+        let prod = src.split("#[cfg(test)]\nmod tests").next().unwrap();
+        assert!(prod.contains("mfd_cdc::collapse("));
+        assert!(prod.contains("decode_p5_sidecar"));
+        assert!(prod.contains("mfd_cdc::p5_order_bytes"));
+        assert!(prod.contains("P5_COLUMNS"));
+        assert!(!prod.contains("MFD_CDC_COLUMN_NAMES"));
+    }
+
+    #[test]
+    fn cdc_final_state_decodes_iceberg_large_binary_order() {
+        let state = final_state_cdc_batches(
+            &exact_cdc_contract(),
+            &[with_large_binary_order(cdc_batch(
+                vec![1],
+                vec!["insert"],
+                vec!["00000002"],
+            ))],
+            |_| None,
+        )
+        .unwrap();
+        assert_eq!(ids(&state.upserts), vec![1]);
     }
 
     #[test]
@@ -6549,14 +6646,10 @@ mod tests {
         .unwrap();
 
         assert_eq!(rows(&state.upserts), 1);
-        let token = state.upserts[0]
-            .column_by_name("_mfd_order_token")
-            .unwrap()
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap()
-            .value(0)
-            .to_string();
+        let token = order_token_hex(
+            state.upserts[0].column_by_name("_mfd_cdc_order").unwrap(),
+            0,
+        );
         assert_eq!(token, "00000004");
         assert!(state.deletes.is_empty());
         assert_eq!(
@@ -7282,7 +7375,13 @@ mod tests {
             &writer,
             "orders",
             &metadata,
-            &committed_rename("region", "region_code", field_id, 0, ManifoldDataType::String),
+            &committed_rename(
+                "region",
+                "region_code",
+                field_id,
+                0,
+                ManifoldDataType::String,
+            ),
         )
         .await
         .unwrap();
@@ -7302,7 +7401,13 @@ mod tests {
             &writer,
             "orders",
             &metadata,
-            &committed_rename("region", "region_code", field_id, 0, ManifoldDataType::String),
+            &committed_rename(
+                "region",
+                "region_code",
+                field_id,
+                0,
+                ManifoldDataType::String,
+            ),
         )
         .await
         .unwrap();

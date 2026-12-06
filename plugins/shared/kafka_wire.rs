@@ -8,9 +8,9 @@ use std::sync::OnceLock;
 
 use arrow::array::RecordBatch;
 use arrow::datatypes::{DataType, SchemaRef};
-use serde_derive::{Deserialize as DeriveDeserialize, Serialize as DeriveSerialize};
 use mfd_runtime_sdk::plugins::cdc::{BeforeImage, MutationKind, WalRowMeta};
 use mfd_runtime_sdk::serdes::avro;
+use serde_derive::{Deserialize as DeriveDeserialize, Serialize as DeriveSerialize};
 
 /// Producer batching. Fixed in code; not an env knob.
 pub const LINGER_MS: i32 = 5;
@@ -95,7 +95,12 @@ pub struct DecodedEvent {
 
 impl DecodedEvent {
     pub fn into_wal_row(self, event_id: Vec<u8>) -> Result<(String, WalRowMeta), KafkaWireError> {
-        let mut meta = WalRowMeta::new(self.mutation, event_id.clone(), event_id);
+        let mut meta = WalRowMeta::new(
+            self.mutation,
+            event_id.clone(),
+            mfd_cdc::OrderToken::new(event_id)
+                .map_err(|err| KafkaWireError::new(err.to_string()))?,
+        );
         if let Some(tx) = self.source_transaction_id {
             meta = meta.with_source_transaction_id(tx);
         }

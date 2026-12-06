@@ -26,7 +26,9 @@ fn chaos_scripts() -> Vec<Vec<SimEvent>> {
             SimEvent::new(MutationKind::Insert, "B", 2, "i2", "b"),
         ],
         vec![
-            SimEvent::new(MutationKind::Update, "A", 40, "inv", "missing"),
+            SimEvent::new(MutationKind::Insert, "A", 40, "inv", "e0"),
+            SimEvent::new(MutationKind::Update, "A", 40, "inv", "e1")
+                .with_before_row(SimEvent::new(MutationKind::Insert, "A", 40, "inv", "e0").row()),
             SimEvent::new(MutationKind::Insert, "A", 5, "inv-2", "e2"),
         ],
     ]

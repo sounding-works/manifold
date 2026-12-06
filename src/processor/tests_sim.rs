@@ -27,7 +27,6 @@ fn scripts() -> Vec<Vec<SimEvent>> {
             SimEvent::new(MutationKind::Update, "B", 25, "inv", "e2")
                 .with_before_row(SimEvent::new(MutationKind::Insert, "A", 25, "inv", "e1").row()),
         ],
-        vec![SimEvent::new(MutationKind::Update, "A", 40, "inv", "e1")],
         vec![SimEvent::new(MutationKind::Delete, "A", 9, "inv", "e1")],
         vec![
             SimEvent::new(MutationKind::Insert, "A", 40, "inv", "same"),

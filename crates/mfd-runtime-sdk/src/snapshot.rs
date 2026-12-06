@@ -338,7 +338,11 @@ mod tests {
     #[test]
     fn sidecar_length_must_match_rows() {
         let cfg = Config::new();
-        let meta = WalRowMeta::new(MutationKind::Snapshot, vec![1], vec![1]);
+        let meta = WalRowMeta::new(
+            MutationKind::Snapshot,
+            vec![1],
+            mfd_cdc::OrderToken::new(vec![1]).unwrap(),
+        );
         let err = snapshot_arrow_batch(
             &cfg,
             "postgres.orders".into(),

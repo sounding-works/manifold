@@ -18,14 +18,14 @@ use mfd_runtime_sdk::plugins::cdc::{MutationKind, WalPartKind, WalPartMeta, WalR
 use mfd_runtime_sdk::sink_compat::segment_file::{PartitionKey, SegmentFile, WalPayload};
 
 fn incoming_hex(hex: &str) -> mfd_cdc::StoredWinner {
-    mfd_cdc::StoredWinner {
-        order: hex::decode(hex).expect("hex"),
-        tie: mfd_cdc::Tie {
+    mfd_cdc::StoredWinner::new(
+        mfd_cdc::OrderToken::new(hex::decode(hex).expect("hex")).unwrap(),
+        mfd_cdc::Tie {
             seq: 1,
             ordinal: 0,
             row: 0,
         },
-    }
+    )
 }
 
 const SOURCE_CONN: &str =
@@ -54,8 +54,8 @@ fn bulk_row(
     CdcApplyRow {
         metadata: CdcApplyRowMetadata {
             mutation,
-            event_id: format!("event-{ordinal}").into_bytes(),
-            order_token: vec![token],
+            event_id: mfd_cdc::EventId::from(format!("event-{ordinal}").into_bytes()),
+            order_token: mfd_cdc::OrderToken::new(vec![token]).unwrap(),
             tie: mfd_cdc::Tie {
                 seq: 1,
                 ordinal: 0,
@@ -107,17 +107,17 @@ fn cdc_wal_roundtrip_with_postgres_metadata() {
             WalRowMeta::new(
                 MutationKind::Insert,
                 b"pg:lsn:0/1000000".to_vec(),
-                0x1000000u64.to_be_bytes().to_vec(),
+                mfd_cdc::OrderToken::new(0x1000000u64.to_be_bytes().to_vec()).unwrap(),
             ),
             WalRowMeta::new(
                 MutationKind::Insert,
                 b"pg:lsn:0/1000001".to_vec(),
-                0x1000001u64.to_be_bytes().to_vec(),
+                mfd_cdc::OrderToken::new(0x1000001u64.to_be_bytes().to_vec()).unwrap(),
             ),
             WalRowMeta::new(
                 MutationKind::Update,
                 b"pg:lsn:0/1000002".to_vec(),
-                0x1000002u64.to_be_bytes().to_vec(),
+                mfd_cdc::OrderToken::new(0x1000002u64.to_be_bytes().to_vec()).unwrap(),
             ),
         ],
     };
@@ -200,7 +200,7 @@ async fn cdc_upsert_rejects_stale_write() {
         .batch_execute(
             "DROP TABLE IF EXISTS \"_mfd_tombstones_cdc_stale\"; \
              DROP TABLE IF EXISTS cdc_stale; \
-             CREATE TABLE cdc_stale (id BIGINT PRIMARY KEY, name TEXT, \"_mfd_order_token\" BYTEA);",
+             CREATE TABLE cdc_stale (id BIGINT PRIMARY KEY, name TEXT, \"_mfd_cdc_order\" BYTEA);",
         )
         .await
         .unwrap();
@@ -218,7 +218,7 @@ async fn cdc_upsert_rejects_stale_write() {
         &[
             "\"id\"".to_string(),
             "\"name\"".to_string(),
-            "\"_mfd_order_token\"".to_string(),
+            "\"_mfd_cdc_order\"".to_string(),
         ],
         &[
             "1".to_string(),
@@ -236,7 +236,7 @@ async fn cdc_upsert_rejects_stale_write() {
         &[
             "\"id\"".to_string(),
             "\"name\"".to_string(),
-            "\"_mfd_order_token\"".to_string(),
+            "\"_mfd_cdc_order\"".to_string(),
         ],
         &[
             "1".to_string(),
@@ -264,7 +264,7 @@ async fn cdc_delete_then_stale_insert_blocked_by_tombstone() {
         .batch_execute(
             "DROP TABLE IF EXISTS \"_mfd_tombstones_cdc_del\"; \
              DROP TABLE IF EXISTS cdc_del; \
-             CREATE TABLE cdc_del (id BIGINT PRIMARY KEY, name TEXT, \"_mfd_order_token\" BYTEA);",
+             CREATE TABLE cdc_del (id BIGINT PRIMARY KEY, name TEXT, \"_mfd_cdc_order\" BYTEA);",
         )
         .await
         .unwrap();
@@ -282,7 +282,7 @@ async fn cdc_delete_then_stale_insert_blocked_by_tombstone() {
         &[
             "\"id\"".to_string(),
             "\"name\"".to_string(),
-            "\"_mfd_order_token\"".to_string(),
+            "\"_mfd_cdc_order\"".to_string(),
         ],
         &[
             "1".to_string(),
@@ -310,7 +310,7 @@ async fn cdc_delete_then_stale_insert_blocked_by_tombstone() {
         &[
             "\"id\"".to_string(),
             "\"name\"".to_string(),
-            "\"_mfd_order_token\"".to_string(),
+            "\"_mfd_cdc_order\"".to_string(),
         ],
         &[
             "1".to_string(),
@@ -342,7 +342,7 @@ async fn cdc_bulk_stage_preserves_exact_final_state_contract() {
                tenant_id BIGINT NOT NULL, \
                id BIGINT NOT NULL, \
                name TEXT, \
-               \"_mfd_order_token\" BYTEA, \
+               \"_mfd_cdc_order\" BYTEA, \
                PRIMARY KEY (tenant_id, id)\
              );",
         )
@@ -452,7 +452,7 @@ async fn cdc_bulk_stage_preserves_exact_final_state_contract() {
 
     let live_rows = client
         .query(
-            "SELECT tenant_id, id, name, encode(\"_mfd_order_token\", 'hex') \
+            "SELECT tenant_id, id, name, encode(\"_mfd_cdc_order\", 'hex') \
              FROM cdc_bulk_contract ORDER BY tenant_id, id",
             &[],
         )
@@ -469,7 +469,7 @@ async fn cdc_bulk_stage_preserves_exact_final_state_contract() {
 
     let tombstone_token: String = client
         .query_one(
-            "SELECT encode(\"_mfd_order_token\", 'hex') \
+            "SELECT encode(\"_mfd_cdc_order\", 'hex') \
              FROM \"_mfd_tombstones_cdc_bulk_contract\" \
              WHERE tenant_id = 10 AND id = 1",
             &[],
@@ -530,7 +530,7 @@ async fn cdc_bulk_stage_preserves_exact_final_state_contract() {
     assert_eq!(newer_live_name, "second");
     let stale_delete_tombstone: String = client
         .query_one(
-            "SELECT encode(\"_mfd_order_token\", 'hex') \
+            "SELECT encode(\"_mfd_cdc_order\", 'hex') \
              FROM \"_mfd_tombstones_cdc_bulk_contract\" \
              WHERE tenant_id = 20 AND id = 1",
             &[],
@@ -590,7 +590,7 @@ async fn cdc_bulk_stage_rolls_back_bad_row_and_cleans_staging() {
              CREATE TABLE cdc_bulk_rollback (\
                id BIGINT PRIMARY KEY, \
                name TEXT, \
-               \"_mfd_order_token\" BYTEA\
+               \"_mfd_cdc_order\" BYTEA\
              );",
         )
         .await

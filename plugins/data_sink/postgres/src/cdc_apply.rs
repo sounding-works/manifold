@@ -9,15 +9,6 @@ use tokio_postgres::{Client, Transaction};
 
 const STAGE_TABLE_NAME: &str = "_mfd_cdc_stage";
 const WINNERS_TABLE_NAME: &str = "_mfd_cdc_winners";
-const STAGE_MUTATION_COLUMN: &str = "_mfd_cdc_mutation";
-const STAGE_ORDER_TOKEN_COLUMN: &str = "_mfd_cdc_order_token";
-const STAGE_TIE_SEQ_COLUMN: &str = "_mfd_cdc_tie_seq";
-const STAGE_TIE_ORD_COLUMN: &str = "_mfd_cdc_tie_ordinal";
-const STAGE_TIE_ROW_COLUMN: &str = "_mfd_cdc_tie_row";
-const TARGET_ORDER_TOKEN_COLUMN: &str = "_mfd_order_token";
-const TARGET_TIE_SEQ_COLUMN: &str = "_mfd_tie_seq";
-const TARGET_TIE_ORD_COLUMN: &str = "_mfd_tie_ordinal";
-const TARGET_TIE_ROW_COLUMN: &str = "_mfd_tie_row";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PostgresBulkCdcSql {
@@ -53,20 +44,20 @@ pub fn postgres_bulk_cdc_sql(
 
     let mut stage_columns = vec![
         format!(
-            "{} SMALLINT NOT NULL CHECK ({} IN (0, 1))",
-            quote_identifier(STAGE_MUTATION_COLUMN),
-            quote_identifier(STAGE_MUTATION_COLUMN)
+            "{} SMALLINT NOT NULL CHECK ({} IN (2, 4))",
+            quote_identifier(mfd_cdc::CDC_MUTATION_COL),
+            quote_identifier(mfd_cdc::CDC_MUTATION_COL)
         ),
         format!(
             "{} BYTEA NOT NULL",
-            quote_identifier(STAGE_ORDER_TOKEN_COLUMN)
+            quote_identifier(mfd_cdc::CDC_ORDER_COL)
         ),
-        format!("{} BIGINT NOT NULL", quote_identifier(STAGE_TIE_SEQ_COLUMN)),
+        format!("{} BIGINT NOT NULL", quote_identifier(mfd_cdc::CDC_SEQ_COL)),
         format!(
             "{} INTEGER NOT NULL",
-            quote_identifier(STAGE_TIE_ORD_COLUMN)
+            quote_identifier(mfd_cdc::CDC_ORD_COL)
         ),
-        format!("{} BIGINT NOT NULL", quote_identifier(STAGE_TIE_ROW_COLUMN)),
+        format!("{} BIGINT NOT NULL", quote_identifier(mfd_cdc::CDC_ROW_COL)),
     ];
     stage_columns.extend(
         batch
@@ -82,11 +73,11 @@ pub fn postgres_bulk_cdc_sql(
     );
 
     let copy_columns = [
-        quote_identifier(STAGE_MUTATION_COLUMN),
-        quote_identifier(STAGE_ORDER_TOKEN_COLUMN),
-        quote_identifier(STAGE_TIE_SEQ_COLUMN),
-        quote_identifier(STAGE_TIE_ORD_COLUMN),
-        quote_identifier(STAGE_TIE_ROW_COLUMN),
+        quote_identifier(mfd_cdc::CDC_MUTATION_COL),
+        quote_identifier(mfd_cdc::CDC_ORDER_COL),
+        quote_identifier(mfd_cdc::CDC_SEQ_COL),
+        quote_identifier(mfd_cdc::CDC_ORD_COL),
+        quote_identifier(mfd_cdc::CDC_ROW_COL),
     ]
     .into_iter()
     .chain(target_columns.iter().cloned())
@@ -107,20 +98,20 @@ pub fn postgres_bulk_cdc_sql(
         .iter()
         .cloned()
         .chain([
-            quote_identifier(TARGET_ORDER_TOKEN_COLUMN),
-            quote_identifier(TARGET_TIE_SEQ_COLUMN),
-            quote_identifier(TARGET_TIE_ORD_COLUMN),
-            quote_identifier(TARGET_TIE_ROW_COLUMN),
+            quote_identifier(mfd_cdc::CDC_ORDER_COL),
+            quote_identifier(mfd_cdc::CDC_SEQ_COL),
+            quote_identifier(mfd_cdc::CDC_ORD_COL),
+            quote_identifier(mfd_cdc::CDC_ROW_COL),
         ])
         .collect::<Vec<_>>();
     let winner_insert_values = target_columns
         .iter()
         .map(|column| format!("winner.{column}"))
         .chain([
-            format!("winner.{}", quote_identifier(STAGE_ORDER_TOKEN_COLUMN)),
-            format!("winner.{}", quote_identifier(STAGE_TIE_SEQ_COLUMN)),
-            format!("winner.{}", quote_identifier(STAGE_TIE_ORD_COLUMN)),
-            format!("winner.{}", quote_identifier(STAGE_TIE_ROW_COLUMN)),
+            format!("winner.{}", quote_identifier(mfd_cdc::CDC_ORDER_COL)),
+            format!("winner.{}", quote_identifier(mfd_cdc::CDC_SEQ_COL)),
+            format!("winner.{}", quote_identifier(mfd_cdc::CDC_ORD_COL)),
+            format!("winner.{}", quote_identifier(mfd_cdc::CDC_ROW_COL)),
         ])
         .collect::<Vec<_>>();
     let conflict_columns = business_keys.join(", ");
@@ -133,31 +124,31 @@ pub fn postgres_bulk_cdc_sql(
     update_assignments.extend([
         format!(
             "{} = EXCLUDED.{}",
-            quote_identifier(TARGET_ORDER_TOKEN_COLUMN),
-            quote_identifier(TARGET_ORDER_TOKEN_COLUMN)
+            quote_identifier(mfd_cdc::CDC_ORDER_COL),
+            quote_identifier(mfd_cdc::CDC_ORDER_COL)
         ),
         format!(
             "{} = EXCLUDED.{}",
-            quote_identifier(TARGET_TIE_SEQ_COLUMN),
-            quote_identifier(TARGET_TIE_SEQ_COLUMN)
+            quote_identifier(mfd_cdc::CDC_SEQ_COL),
+            quote_identifier(mfd_cdc::CDC_SEQ_COL)
         ),
         format!(
             "{} = EXCLUDED.{}",
-            quote_identifier(TARGET_TIE_ORD_COLUMN),
-            quote_identifier(TARGET_TIE_ORD_COLUMN)
+            quote_identifier(mfd_cdc::CDC_ORD_COL),
+            quote_identifier(mfd_cdc::CDC_ORD_COL)
         ),
         format!(
             "{} = EXCLUDED.{}",
-            quote_identifier(TARGET_TIE_ROW_COLUMN),
-            quote_identifier(TARGET_TIE_ROW_COLUMN)
+            quote_identifier(mfd_cdc::CDC_ROW_COL),
+            quote_identifier(mfd_cdc::CDC_ROW_COL)
         ),
     ]);
 
     let winner_to_tombstone = key_match("tombstone", "winner", &business_keys);
     let excluded_to_tombstone = key_match("tombstone", "EXCLUDED", &business_keys);
     let winner_to_target = key_match("target", "winner", &business_keys);
-    let target_token = quote_identifier(TARGET_ORDER_TOKEN_COLUMN);
-    let mutation = quote_identifier(STAGE_MUTATION_COLUMN);
+    let target_token = quote_identifier(mfd_cdc::CDC_ORDER_COL);
+    let mutation = quote_identifier(mfd_cdc::CDC_MUTATION_COL);
     let winners_table = format!("pg_temp.{}", quote_identifier(WINNERS_TABLE_NAME));
 
     let stage_beats_tomb = sql_stage_beats_stored("winner", "tombstone");
@@ -166,19 +157,19 @@ pub fn postgres_bulk_cdc_sql(
     let target_beats_stage = sql_stored_beats_stage("target", "winner");
     let winner_set = format!(
         "{target_token} = EXCLUDED.{target_token}, {} = EXCLUDED.{}, {} = EXCLUDED.{}, {} = EXCLUDED.{}",
-        quote_identifier(TARGET_TIE_SEQ_COLUMN),
-        quote_identifier(TARGET_TIE_SEQ_COLUMN),
-        quote_identifier(TARGET_TIE_ORD_COLUMN),
-        quote_identifier(TARGET_TIE_ORD_COLUMN),
-        quote_identifier(TARGET_TIE_ROW_COLUMN),
-        quote_identifier(TARGET_TIE_ROW_COLUMN),
+        quote_identifier(mfd_cdc::CDC_SEQ_COL),
+        quote_identifier(mfd_cdc::CDC_SEQ_COL),
+        quote_identifier(mfd_cdc::CDC_ORD_COL),
+        quote_identifier(mfd_cdc::CDC_ORD_COL),
+        quote_identifier(mfd_cdc::CDC_ROW_COL),
+        quote_identifier(mfd_cdc::CDC_ROW_COL),
     );
 
     let apply_upserts = format!(
         "INSERT INTO {fq_table} AS target ({})\n\
          SELECT {}\n\
          FROM {winners_table} AS winner\n\
-         WHERE winner.{mutation} = 0\n\
+         WHERE winner.{mutation} = 2\n\
          AND NOT EXISTS (\n\
            SELECT 1 FROM {fq_tombstone_table} AS tombstone\n\
            WHERE {winner_to_tombstone}\n\
@@ -199,7 +190,7 @@ pub fn postgres_bulk_cdc_sql(
     let apply_deletes = format!(
         "DELETE FROM {fq_table} AS target\n\
          USING {winners_table} AS winner\n\
-         WHERE winner.{mutation} = 1\n\
+         WHERE winner.{mutation} = 4\n\
          AND {winner_to_target}\n\
          AND ({target_loses_to_stage});"
     );
@@ -208,10 +199,10 @@ pub fn postgres_bulk_cdc_sql(
         .iter()
         .map(|column| format!("winner.{column}"))
         .chain([
-            format!("winner.{}", quote_identifier(STAGE_ORDER_TOKEN_COLUMN)),
-            format!("winner.{}", quote_identifier(STAGE_TIE_SEQ_COLUMN)),
-            format!("winner.{}", quote_identifier(STAGE_TIE_ORD_COLUMN)),
-            format!("winner.{}", quote_identifier(STAGE_TIE_ROW_COLUMN)),
+            format!("winner.{}", quote_identifier(mfd_cdc::CDC_ORDER_COL)),
+            format!("winner.{}", quote_identifier(mfd_cdc::CDC_SEQ_COL)),
+            format!("winner.{}", quote_identifier(mfd_cdc::CDC_ORD_COL)),
+            format!("winner.{}", quote_identifier(mfd_cdc::CDC_ROW_COL)),
         ])
         .collect::<Vec<_>>();
     let tombstone_columns = business_keys
@@ -219,16 +210,16 @@ pub fn postgres_bulk_cdc_sql(
         .cloned()
         .chain([
             target_token.clone(),
-            quote_identifier(TARGET_TIE_SEQ_COLUMN),
-            quote_identifier(TARGET_TIE_ORD_COLUMN),
-            quote_identifier(TARGET_TIE_ROW_COLUMN),
+            quote_identifier(mfd_cdc::CDC_SEQ_COL),
+            quote_identifier(mfd_cdc::CDC_ORD_COL),
+            quote_identifier(mfd_cdc::CDC_ROW_COL),
         ])
         .collect::<Vec<_>>();
     let apply_tombstones = format!(
         "INSERT INTO {fq_tombstone_table} AS tombstone ({})\n\
          SELECT {}\n\
          FROM {winners_table} AS winner\n\
-         WHERE winner.{mutation} = 1\n\
+         WHERE winner.{mutation} = 4\n\
          AND NOT EXISTS (\n\
            SELECT 1 FROM {fq_table} AS target\n\
            WHERE {winner_to_target}\n\
@@ -249,7 +240,7 @@ pub fn postgres_bulk_cdc_sql(
     let clear_stale_tombstones = format!(
         "DELETE FROM {fq_tombstone_table} AS tombstone\n\
          USING {winners_table} AS winner\n\
-         WHERE winner.{mutation} = 0\n\
+         WHERE winner.{mutation} = 2\n\
          AND {winner_to_tombstone}\n\
          AND ({stage_beats_tomb});"
     );
@@ -265,10 +256,10 @@ pub fn postgres_bulk_cdc_sql(
             .iter()
             .map(|column| format!("source.{column}"))
             .chain([
-                format!("source.{}", quote_identifier(TARGET_ORDER_TOKEN_COLUMN)),
-                format!("source.{}", quote_identifier(TARGET_TIE_SEQ_COLUMN)),
-                format!("source.{}", quote_identifier(TARGET_TIE_ORD_COLUMN)),
-                format!("source.{}", quote_identifier(TARGET_TIE_ROW_COLUMN)),
+                format!("source.{}", quote_identifier(mfd_cdc::CDC_ORDER_COL)),
+                format!("source.{}", quote_identifier(mfd_cdc::CDC_SEQ_COL)),
+                format!("source.{}", quote_identifier(mfd_cdc::CDC_ORD_COL)),
+                format!("source.{}", quote_identifier(mfd_cdc::CDC_ROW_COL)),
             ])
             .collect::<Vec<_>>()
             .join(", "),
@@ -339,14 +330,14 @@ fn postgres_copy_text_payload(batch: &CdcApplyBatch) -> Result<String, CdcApplyB
 
     let mut payload = String::new();
     for row in &batch.rows {
-        payload.push(match row.metadata.mutation {
-            CdcApplyMutation::Upsert => '0',
-            CdcApplyMutation::Delete => '1',
+        payload.push_str(match row.metadata.mutation {
+            CdcApplyMutation::Upsert => "2",
+            CdcApplyMutation::Delete => "4",
         });
         payload.push('\t');
         payload.push_str(&copy_text_escape(&format!(
             "\\x{}",
-            encode_hex(&row.metadata.order_token)
+            encode_hex(row.metadata.order_token.as_bytes())
         )));
         payload.push('\t');
         payload.push_str(&row.metadata.tie.seq.to_string());
@@ -484,8 +475,8 @@ mod tests {
             rows: vec![CdcApplyRow {
                 metadata: CdcApplyRowMetadata {
                     mutation: CdcApplyMutation::Delete,
-                    event_id: b"e".to_vec(),
-                    order_token: vec![7],
+                    event_id: mfd_cdc::EventId::from(b"e".to_vec()),
+                    order_token: mfd_cdc::OrderToken::new(vec![7]).unwrap(),
                     tie: mfd_cdc::Tie {
                         seq: 1,
                         ordinal: 0,
@@ -498,7 +489,7 @@ mod tests {
         let sql = postgres_bulk_cdc_sql("target", "tombstones", &batch).unwrap();
         let apply = sql.apply_winners;
         let row = mfd_cdc::StoredWinner {
-            order: vec![10],
+            order: mfd_cdc::OrderToken::new(vec![10]).unwrap(),
             tie: mfd_cdc::Tie {
                 seq: 1,
                 ordinal: 0,
@@ -506,7 +497,7 @@ mod tests {
             },
         };
         let tomb = mfd_cdc::StoredWinner {
-            order: vec![4],
+            order: mfd_cdc::OrderToken::new(vec![4]).unwrap(),
             tie: mfd_cdc::Tie {
                 seq: 1,
                 ordinal: 0,
@@ -514,7 +505,7 @@ mod tests {
             },
         };
         let delete = mfd_cdc::StoredWinner {
-            order: vec![7],
+            order: mfd_cdc::OrderToken::new(vec![7]).unwrap(),
             tie: mfd_cdc::Tie {
                 seq: 1,
                 ordinal: 0,
@@ -526,7 +517,7 @@ mod tests {
             row
         );
         assert!(
-            apply.contains("_mfd_tie_seq"),
+            apply.contains("_mfd_cdc_seq"),
             "Postgres stores the tie on both slots"
         );
         assert!(
