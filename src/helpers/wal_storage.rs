@@ -682,22 +682,16 @@ mod tests {
                 && !apply_prod.contains("FjallReadStore::open"),
             "compute extra readers share store_open, not a hard-coded fjall path"
         );
-        let ingest_prod = include_str!("../../src/ingest_work.rs")
-            .split("#[cfg(test)]")
-            .next()
-            .unwrap();
+        let ingest = include_str!("../../src/ingest_work.rs");
         assert!(
-            ingest_prod.contains("live_kv_for_config")
-                && !ingest_prod.contains("live_kv_for(&config.mfd_store_dir())"),
+            ingest.contains("live_kv_for_config")
+                && !ingest.contains("live_kv_for(&config.mfd_store_dir())"),
             "ingest live writer lookup is store_cache_key, not DATA_DIR"
         );
-        let telemetry_prod = include_str!("../../src/telemetry/mod.rs")
-            .split("#[cfg(test)]")
-            .next()
-            .unwrap();
+        let telemetry = include_str!("../../src/telemetry/mod.rs");
         assert!(
-            telemetry_prod.contains("live_kv_for_config")
-                && !telemetry_prod.contains("live_kv_for(&config.mfd_store_dir())"),
+            telemetry.contains("live_kv_for_config")
+                && !telemetry.contains("live_kv_for(&config.mfd_store_dir())"),
             "telemetry live writer lookup is store_cache_key, not DATA_DIR"
         );
         assert!(
