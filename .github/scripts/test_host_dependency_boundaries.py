@@ -27,6 +27,12 @@ class HostDependencyBoundaryTests(unittest.TestCase):
     def test_plugin_crates_do_not_call_mfd_cdc_without_the_crate(self) -> None:
         self.assertEqual(check_host.collect_unlinked_mfd_cdc_violations(), [])
 
+    def test_file_sink_path_include_pulls_shared_cdc_encode(self) -> None:
+        crate = check_host.REPO_ROOT / "plugins" / "data_sink" / "file"
+        sources = {path.resolve() for path in check_host.collect_plugin_compile_sources(crate)}
+        encode = (check_host.REPO_ROOT / "plugins" / "shared" / "cdc_encode.rs").resolve()
+        self.assertIn(encode, sources)
+
 
 if __name__ == "__main__":
     unittest.main()

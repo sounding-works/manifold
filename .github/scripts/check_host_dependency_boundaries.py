@@ -139,13 +139,29 @@ def collect_plugin_source_violations() -> list[str]:
     return violations
 
 
+PATH_INCLUDE = re.compile(r"#\[path\s*=\s*\"([^\"]+)\"\]")
+
+
+def collect_plugin_compile_sources(crate_dir: Path) -> list[Path]:
+    sources = list(crate_dir.rglob("*.rs"))
+    seen = {path.resolve() for path in sources}
+    for source_path in list(sources):
+        text = source_path.read_text(encoding="utf-8", errors="ignore")
+        for rel in PATH_INCLUDE.findall(text):
+            included = (source_path.parent / rel).resolve()
+            if included.is_file() and included not in seen:
+                seen.add(included)
+                sources.append(included)
+    return sources
+
+
 def collect_unlinked_mfd_cdc_violations() -> list[str]:
     """Plugin crates that mention `mfd_cdc::` must declare `mfd-cdc` in Cargo.toml.
 
     CDC sources take `OrderToken` from `mfd_runtime_sdk::plugins::cdc`. A
     `mfd_cdc::` path without the crate is an unlinked compile (CI regression
-    plugin subset). `plugins/shared` is included by crates that already depend
-    on `mfd-cdc`.
+    plugin subset). Shared `#[path]` includes (`plugins/shared`) count as
+    that crate's sources.
     """
     violations = []
     for manifest_path in PLUGIN_MANIFESTS:
@@ -154,10 +170,12 @@ def collect_unlinked_mfd_cdc_violations() -> list[str]:
             continue
         if re.search(r"(?m)^\s*mfd-cdc(?:\.workspace|\s*=)", text):
             continue
-        for source_path in manifest_path.parent.rglob("*.rs"):
+        for source_path in collect_plugin_compile_sources(manifest_path.parent):
             src = source_path.read_text(encoding="utf-8", errors="ignore")
             if "mfd_cdc::" in src:
-                violations.append(str(source_path.relative_to(REPO_ROOT)))
+                violations.append(
+                    f"{manifest_path.relative_to(REPO_ROOT)} -> {source_path.relative_to(REPO_ROOT)}"
+                )
     return violations
 
 
