@@ -75,6 +75,91 @@ pub fn encode_record_batches(batches: &[RecordBatch]) -> Result<Vec<u8>, io::Err
     Ok(bytes)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EncodedSinkChunk {
+    pub bytes: Vec<u8>,
+    pub rows: u64,
+}
+
+/// Encode `batches` into one or more Arrow IPC streams, each ≤ `max_bytes`.
+///
+/// Grouped sink frames are independent IPC streams. A single RecordBatch that
+/// encodes larger than `max_bytes` is sliced by row. One row over the bound is
+/// fail-closed.
+pub fn encode_record_batches_within_bound(
+    batches: &[RecordBatch],
+    max_bytes: usize,
+) -> Result<Vec<EncodedSinkChunk>, io::Error> {
+    if max_bytes == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "grouped sink chunk bound must be greater than 0",
+        ));
+    }
+    let batches: Vec<RecordBatch> = batches
+        .iter()
+        .filter(|batch| batch.num_rows() > 0)
+        .cloned()
+        .collect();
+    if batches.is_empty() {
+        return Ok(Vec::new());
+    }
+    encode_owned_batches_within_bound(batches, max_bytes)
+}
+
+fn encode_owned_batches_within_bound(
+    batches: Vec<RecordBatch>,
+    max_bytes: usize,
+) -> Result<Vec<EncodedSinkChunk>, io::Error> {
+    let rows = batches
+        .iter()
+        .map(|batch| batch.num_rows() as u64)
+        .sum::<u64>();
+    let bytes = encode_record_batches(&batches)?;
+    if bytes.len() <= max_bytes {
+        return Ok(vec![EncodedSinkChunk { bytes, rows }]);
+    }
+    if rows <= 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "encoded grouped sink chunk is {} bytes for {rows} row; maximum is {max_bytes}",
+                bytes.len()
+            ),
+        ));
+    }
+    let take_rows = (rows as usize) / 2;
+    let (head, tail) = split_batches_at_row(batches, take_rows);
+    let mut out = encode_owned_batches_within_bound(head, max_bytes)?;
+    out.extend(encode_owned_batches_within_bound(tail, max_bytes)?);
+    Ok(out)
+}
+
+fn split_batches_at_row(
+    batches: Vec<RecordBatch>,
+    take_rows: usize,
+) -> (Vec<RecordBatch>, Vec<RecordBatch>) {
+    let mut remaining = take_rows;
+    let mut head = Vec::new();
+    let mut tail = Vec::new();
+    for batch in batches {
+        if remaining == 0 {
+            tail.push(batch);
+            continue;
+        }
+        let n = batch.num_rows();
+        if n <= remaining {
+            remaining -= n;
+            head.push(batch);
+            continue;
+        }
+        head.push(batch.slice(0, remaining));
+        tail.push(batch.slice(remaining, n - remaining));
+        remaining = 0;
+    }
+    (head, tail)
+}
+
 pub fn decode_record_batches(bytes: Vec<u8>) -> Result<Vec<RecordBatch>, io::Error> {
     let reader = StreamReader::try_new(Cursor::new(bytes), None)
         .map_err(|err| io::Error::other(err.to_string()))?;
@@ -217,5 +302,68 @@ mod tests {
         let decoded = decode_record_batch_stream_with_stats(bytes).unwrap();
 
         assert_eq!(decoded.rows, 3);
+    }
+
+    #[test]
+    fn encode_within_bound_keeps_a_fitting_batch() {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let batch =
+            RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from(vec![1, 2, 3, 4]))])
+                .unwrap();
+        let full = encode_record_batches(&[batch.clone()]).unwrap();
+        let pieces = encode_record_batches_within_bound(&[batch], full.len()).unwrap();
+        assert_eq!(pieces.len(), 1);
+        assert_eq!(pieces[0].rows, 4);
+        assert_eq!(pieces[0].bytes, full);
+    }
+
+    #[test]
+    fn encode_within_bound_slices_an_oversized_batch() {
+        let schema = Arc::new(Schema::new(vec![Field::new("blob", DataType::Utf8, false)]));
+        let payload = "x".repeat(4096);
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![Arc::new(StringArray::from(
+                (0..8).map(|_| payload.clone()).collect::<Vec<_>>(),
+            ))],
+        )
+        .unwrap();
+        let full = encode_record_batches(&[batch.clone()]).unwrap();
+        let one = encode_record_batches(&[batch.slice(0, 1)]).unwrap();
+        let bound = one.len() + (full.len().saturating_sub(one.len()) / 2);
+        assert!(
+            bound >= one.len() && bound < full.len(),
+            "bound {bound} one {} full {}",
+            one.len(),
+            full.len()
+        );
+        let pieces = encode_record_batches_within_bound(&[batch], bound).unwrap();
+        assert!(pieces.len() >= 2, "expected split, got {}", pieces.len());
+        let mut rows = 0u64;
+        for piece in &pieces {
+            assert!(
+                piece.bytes.len() <= bound,
+                "piece {} bytes exceeds bound {bound}",
+                piece.bytes.len()
+            );
+            let decoded = decode_record_batches(piece.bytes.clone()).unwrap();
+            let decoded_rows = decoded
+                .iter()
+                .map(|batch| batch.num_rows() as u64)
+                .sum::<u64>();
+            assert_eq!(decoded_rows, piece.rows);
+            rows = rows.saturating_add(piece.rows);
+        }
+        assert_eq!(rows, 8);
+    }
+
+    #[test]
+    fn encode_within_bound_rejects_a_single_row_over_the_cap() {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let batch =
+            RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from(vec![1]))]).unwrap();
+        let err = encode_record_batches_within_bound(&[batch], 1).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("maximum is 1"));
     }
 }

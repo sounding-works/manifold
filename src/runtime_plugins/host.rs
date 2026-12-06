@@ -53,7 +53,9 @@ use crate::runtime_plugins::schema_state::{
     apply_runtime_source_schema_state, bump_pipeline_schema_version, current_runtime_schema_state,
     runtime_schema_namespace_version,
 };
-use crate::runtime_plugins::sdk::{decode_record_batch_stream_with_stats, encode_record_batches};
+use crate::runtime_plugins::sdk::{
+    decode_record_batch_stream_with_stats, encode_record_batches_within_bound,
+};
 use crate::runtime_plugins::wire::{
     decode_payload, read_frame, write_frame, MAX_RUNTIME_FRAME_BYTES,
 };
@@ -3563,24 +3565,31 @@ impl RuntimeDataSinkPlugin {
                     if chunk.rows == 0 {
                         continue;
                     }
-                    let arrow_stream_bytes = encode_record_batches(&chunk.batches)?;
-                    let sink_chunk = SinkChunk {
-                        request_id,
-                        chunk_index: sent_chunks,
-                        row_offset: chunk.row_offset,
-                        rows: chunk.rows,
-                        arrow_stream_bytes,
-                    };
-                    sink_chunk.validate_bound().map_err(io::Error::other)?;
-                    total_rows = total_rows.saturating_add(sink_chunk.rows);
-                    total_bytes =
-                        total_bytes.saturating_add(sink_chunk.arrow_stream_bytes.len() as u64);
-                    payload_started = true;
-                    connection
-                        .send_data(&HostDataFrame::SinkChunk(sink_chunk))
-                        .await?;
-                    sent_chunks = sent_chunks.saturating_add(1);
-                    tokio::task::yield_now().await;
+                    let pieces = encode_record_batches_within_bound(
+                        &chunk.batches,
+                        MAX_RUNTIME_SINK_CHUNK_BYTES,
+                    )?;
+                    let mut rows_before = 0u64;
+                    for piece in pieces {
+                        let sink_chunk = SinkChunk {
+                            request_id,
+                            chunk_index: sent_chunks,
+                            row_offset: chunk.row_offset.saturating_add(rows_before),
+                            rows: piece.rows,
+                            arrow_stream_bytes: piece.bytes,
+                        };
+                        sink_chunk.validate_bound().map_err(io::Error::other)?;
+                        total_rows = total_rows.saturating_add(sink_chunk.rows);
+                        total_bytes = total_bytes
+                            .saturating_add(sink_chunk.arrow_stream_bytes.len() as u64);
+                        rows_before = rows_before.saturating_add(piece.rows);
+                        payload_started = true;
+                        connection
+                            .send_data(&HostDataFrame::SinkChunk(sink_chunk))
+                            .await?;
+                        sent_chunks = sent_chunks.saturating_add(1);
+                        tokio::task::yield_now().await;
+                    }
                 }
                 if sent_chunks == 0 {
                     return Err(io::Error::new(
