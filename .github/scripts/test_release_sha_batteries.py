@@ -162,6 +162,8 @@ class ReleaseShaBatteriesTests(unittest.TestCase):
             {"name": "DST World (linux x86)", "conclusion": "success"},
             {"name": "File to File copy (linux x86)", "conclusion": "success"},
             {"name": "File to Duckdb (linux x86)", "conclusion": "success"},
+            {"name": "File to Duckdb SlateDB file (linux x86)", "conclusion": "success"},
+            {"name": "File to Duckdb SlateDB R2 (linux x86)", "conclusion": "success"},
         ]
         rust = next(b for b in mod.BATTERIES if b.workflow == "rust.yml")
         self.assertEqual(
@@ -266,6 +268,7 @@ class ReleaseShaBatteriesTests(unittest.TestCase):
         self.assertIn('run: "cargo test -p mfd --lib -- sqlrt::dst::"', dst)
         self.assertIn("e2e_file_copy", dst)
         self.assertIn("e2e_file_duckdb", dst)
+        self.assertIn("e2e_slatedb_file", dst)
         self.assertIn("e2e_manifoldlake_local", dst)
         plugins = text.split("\n  publish_runtime_plugins:", 1)[1].split("\n    steps:", 1)[0]
         self.assertIn("linux_dst", plugins)

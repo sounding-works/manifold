@@ -13,6 +13,10 @@ use crate::helpers::wal_storage::{
     reject_engine_mix, reject_store_prefix_clash, ManifoldStoreKind,
 };
 
+fn slatedb_uninitialized(err: &str) -> bool {
+    err.contains("failed to find latest transactional object")
+}
+
 fn configured_kind(config: &Config) -> Result<ManifoldStoreKind, String> {
     config
         .resolved_manifold_store_kind()
@@ -118,9 +122,11 @@ pub fn open_configured_reader(
             let uri = store.uri.as_deref().ok_or_else(|| {
                 crate::helpers::wal_storage::ConfigError::SlateDbUriRequired.to_string()
             })?;
-            SlateDbReadStore::open_uri(uri, &store.object_opts())
-                .map(|store| Some(Arc::new(store) as Arc<dyn ManifoldStoreRead>))
-                .map_err(|err| err.to_string())
+            match SlateDbReadStore::open_uri(uri, &store.object_opts()) {
+                Ok(store) => Ok(Some(Arc::new(store) as Arc<dyn ManifoldStoreRead>)),
+                Err(err) if slatedb_uninitialized(&err.to_string()) => Ok(None),
+                Err(err) => Err(err.to_string()),
+            }
         }
     }
 }

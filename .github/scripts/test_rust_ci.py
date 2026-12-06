@@ -175,6 +175,8 @@ class RustCiTests(unittest.TestCase):
             "workflow_dispatch cannot parse secrets in if; map the secret to env first",
         )
         self.assertIn("e2e_file_duckdb:", text)
+        self.assertIn("e2e_slatedb_file:", text)
+        self.assertIn("e2e_slatedb_r2:", text)
         self.assertIn("e2e_manifoldlake_local:", text)
         self.assertIn("e2e_manifoldlake:", text)
         self.assertIn("e2e_postgres_cdc:", text)
@@ -206,7 +208,7 @@ class RustCiTests(unittest.TestCase):
         self.assertIn("SKIP_CARGO_BUILD", manifoldlake_local)
         self.assertIn("runtime-plugin-binaries-linux_x86", manifoldlake_local)
         self.assertNotIn("USE_PUBLISHED_PLUGINS", manifoldlake_local)
-        file_duckdb = text.split("\n  e2e_file_duckdb:", 1)[1].split("\n  e2e_file_copy:", 1)[0]
+        file_duckdb = text.split("\n  e2e_file_duckdb:", 1)[1].split("\n  e2e_slatedb_file:", 1)[0]
         self.assertIn("chmod +x target/release/mfd-plugin-*", file_duckdb)
         self.assertIn("unsafe_enable_version_guessing", file_duckdb)
         self.assertIn("DATA_DIR_HIGH_WATERMARK_PCT=0", file_duckdb)
@@ -237,6 +239,31 @@ class RustCiTests(unittest.TestCase):
         self.assertIn("people_overlap.csv", file_duckdb_action)
         self.assertIn("${work}/data/test_file_duckdb_append/failpoint", file_duckdb_action)
         self.assertNotIn('> "${work}/data/failpoint"', file_duckdb_action)
+        slatedb_script = (ROOT / ".github" / "scripts" / "e2e_file_duckdb_store.sh").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("STORE_KIND", slatedb_script)
+        self.assertIn("slatedb-file", slatedb_script)
+        self.assertIn("slatedb-r2", slatedb_script)
+        self.assertIn("type: slatedb", slatedb_script)
+        self.assertIn("inject_mfd_store.py", slatedb_script)
+        self.assertNotIn("python3 - ", slatedb_script)
+        self.assertIn("manifold-e2e-sample-data-output/mfd-store/", slatedb_script)
+        self.assertIn("hold_before_compaction_sink", slatedb_script)
+        self.assertIn("unsafe_enable_version_guessing", slatedb_script)
+        self.assertNotIn("AWS_ENDPOINT_URL=", slatedb_script)
+        parsed = subprocess.run(
+            ["bash", "-n", str(ROOT / ".github" / "scripts" / "e2e_file_duckdb_store.sh")],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(parsed.returncode, 0, parsed.stderr)
+        slatedb_file = text.split("\n  e2e_slatedb_file:", 1)[1].split("\n  e2e_slatedb_r2:", 1)[0]
+        self.assertIn("e2e_file_duckdb_store.sh", slatedb_file)
+        self.assertIn("STORE_KIND: slatedb-file", slatedb_file)
+        slatedb_r2 = text.split("\n  e2e_slatedb_r2:", 1)[1].split("\n  e2e_file_copy:", 1)[0]
+        self.assertIn("STORE_KIND: slatedb-r2", slatedb_r2)
+        self.assertIn("secrets.R2_ACCOUNT_ID", slatedb_r2)
         manifoldlake = text.split("\n  e2e_manifoldlake:", 1)[1].split("\n  e2e_postgres_cdc:", 1)[0]
         self.assertIn("USE_PUBLISHED_PLUGINS", manifoldlake)
         self.assertNotIn("runtime-plugin-binaries-linux_x86", manifoldlake)
@@ -447,6 +474,8 @@ class RustCiTests(unittest.TestCase):
         self.assertIn("e2e_prev_plugins", publish)
         self.assertIn("e2e_prev_host", publish)
         self.assertIn("e2e_file_duckdb", publish)
+        self.assertIn("e2e_slatedb_file", publish)
+        self.assertIn("e2e_slatedb_r2", publish)
         self.assertIn("e2e_manifoldlake", publish)
         self.assertIn("e2e_postgres_cdc", publish)
         self.assertIn("e2e_mysql_cdc", publish)
@@ -801,6 +830,30 @@ class RustCiTests(unittest.TestCase):
         self.assertIn("query time", skill_text.lower())
         self.assertIn("ingest-a-duckdb", skill_text)
         self.assertNotIn("q-wal-count-file", skill_text)
+
+    def test_slatedb_store_inject_keeps_pipelines_when_block_has_no_trailing_newline(
+        self,
+    ) -> None:
+        import sys
+
+        sys.path.insert(0, str(ROOT / ".github" / "scripts"))
+        from inject_mfd_store import inject_store_block
+        from local_runtime_plugins import parse_pipeline_refs
+
+        template = (
+            ROOT / ".github" / "actions" / "e2e" / "file_duckdb_append" / "mfd.yml"
+        ).read_text(encoding="utf-8")
+        glued = template.replace(
+            "  mfd_el_storage_mode: local\n",
+            "  mfd_el_storage_mode: local\n  store:\n    type: slatedb\n    uri: file:///tmp/slatedb",
+            1,
+        )
+        self.assertEqual(parse_pipeline_refs(glued.splitlines()), {})
+        fixed = inject_store_block(
+            template, "  store:\n    type: slatedb\n    uri: file:///tmp/slatedb"
+        )
+        self.assertIn("file_duckdb_append", parse_pipeline_refs(fixed.splitlines()))
+        self.assertIn("\npipelines:\n", fixed)
 
 
 def _github_yaml_files() -> list[Path]:

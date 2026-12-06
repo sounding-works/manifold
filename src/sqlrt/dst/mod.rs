@@ -41,9 +41,9 @@ mod s3_list;
 #[cfg(test)]
 mod scripts;
 #[cfg(test)]
-mod slatedb;
-#[cfg(test)]
 mod store;
+#[cfg(test)]
+mod store_backends;
 #[cfg(test)]
 mod telemetry;
 

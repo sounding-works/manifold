@@ -237,6 +237,72 @@ jobs:
           wait "${sync_pid}" || true
           test "$(query_count)" = "3"
 
+  e2e_slatedb_file:
+    if: github.event.pull_request.head.repo.full_name == github.repository || github.event_name != 'pull_request'
+    name: File to Duckdb SlateDB file (linux x86)
+    needs:
+      - linux_x86
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Download mfd
+        uses: actions/download-artifact@v4
+        with:
+          name: mfd-linux_x86
+          path: mfd-linux_x86
+      - name: Download runtime plugins
+        uses: actions/download-artifact@v4
+        with:
+          name: runtime-plugin-binaries-linux_x86
+          path: runtime-plugin-binaries-linux_x86
+      - name: File append into Duckdb Iceberg (SlateDB file://)
+        env:
+          MFD_BIN: ./mfd-linux_x86/mfd
+          PLUGIN_BINARIES_DIR: ./runtime-plugin-binaries-linux_x86
+          STORE_KIND: slatedb-file
+        run: bash .github/scripts/e2e_file_duckdb_store.sh
+
+  e2e_slatedb_r2:
+    if: github.event.pull_request.head.repo.full_name == github.repository || github.event_name != 'pull_request'
+    name: File to Duckdb SlateDB R2 (linux x86)
+    needs:
+      - linux_x86
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+      R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Download mfd
+        uses: actions/download-artifact@v4
+        with:
+          name: mfd-linux_x86
+          path: mfd-linux_x86
+      - name: Download runtime plugins
+        uses: actions/download-artifact@v4
+        with:
+          name: runtime-plugin-binaries-linux_x86
+          path: runtime-plugin-binaries-linux_x86
+      - name: File append into Duckdb Iceberg (SlateDB R2)
+        env:
+          MFD_BIN: ./mfd-linux_x86/mfd
+          PLUGIN_BINARIES_DIR: ./runtime-plugin-binaries-linux_x86
+          STORE_KIND: slatedb-r2
+        run: bash .github/scripts/e2e_file_duckdb_store.sh
+
   e2e_file_copy:
     if: github.event.pull_request.head.repo.full_name == github.repository || github.event_name != 'pull_request'
     name: File to File copy (linux x86)
@@ -317,6 +383,7 @@ jobs:
       - e2e_file_duckdb
       - e2e_file_copy
       - e2e_manifoldlake_local
+      - e2e_slatedb_file
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
@@ -877,6 +944,8 @@ jobs:
     needs:
       - chaos_mode_published
       - e2e_file_duckdb
+      - e2e_slatedb_file
+      - e2e_slatedb_r2
       - e2e_manifoldlake
       - e2e_postgres_cdc
       - e2e_mysql_cdc

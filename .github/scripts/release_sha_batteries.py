@@ -79,6 +79,8 @@ BATTERIES: tuple[Battery, ...] = (
             "DST World (linux x86)",
             "File to File copy (linux x86)",
             "File to Duckdb (linux x86)",
+            "File to Duckdb SlateDB file (linux x86)",
+            "File to Duckdb SlateDB R2 (linux x86)",
         ),
     ),
     Battery("mfd-fuzz.yml", "manifold-fuzz"),

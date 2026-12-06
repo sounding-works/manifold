@@ -16,6 +16,7 @@ pub fn assert_wal_catalog_conformance(store: &dyn WalCatalogStore, fence: Catalo
     stale_fence_rejected(store, fence);
     pagination_and_delete_prefix(store, fence);
     legacy_slice_put_is_rejected(store, fence);
+    condition_failed_does_not_write_siblings(store, fence);
 }
 
 fn not_exists_same_sha_version(store: &dyn WalCatalogStore, fence: CatalogFence) {
@@ -243,6 +244,59 @@ fn pagination_and_delete_prefix(store: &dyn WalCatalogStore, fence: CatalogFence
         .is_empty());
 }
 
+fn condition_failed_does_not_write_siblings(store: &dyn WalCatalogStore, fence: CatalogFence) {
+    let existing = CatalogKey::Segment(SegmentId::new("seg-atomic-exist").unwrap());
+    let sibling = CatalogKey::Segment(SegmentId::new("seg-atomic-sib").unwrap());
+    let mut create = CatalogTxn::new();
+    create
+        .put(
+            existing.clone(),
+            CatalogRow::Segment(segment_named("seg-atomic-exist", 1, 0)),
+            PutCond::NotExists,
+        )
+        .unwrap();
+    store.commit(&create, fence).unwrap();
+
+    let mut mixed = CatalogTxn::new();
+    mixed
+        .put(
+            sibling.clone(),
+            CatalogRow::Segment(segment_named("seg-atomic-sib", 2, 0)),
+            PutCond::NotExists,
+        )
+        .unwrap();
+    mixed
+        .put(
+            existing,
+            CatalogRow::Segment(segment_named("seg-atomic-exist", 3, 0)),
+            PutCond::NotExists,
+        )
+        .unwrap();
+    assert_eq!(
+        store.commit(&mixed, fence).unwrap_err(),
+        CatalogError::ConditionFailed
+    );
+    assert!(store.get(&sibling).unwrap().is_none());
+}
+
+fn segment_named(id: &str, seq: u64, version: u64) -> SegmentRow {
+    SegmentRow {
+        segment_id: SegmentId::new(id).unwrap(),
+        seq: CatalogSeq::new(seq),
+        location: PayloadLocation::Disk {
+            path: format!("/tmp/{id}.seg"),
+        },
+        payload_len: 1,
+        payload_sha256: [1; 32],
+        slice_count: 1,
+        done: SliceBitmap::new(1),
+        offsets: vec![],
+        checkpoints: vec![],
+        epoch: LeaseEpoch::new(1),
+        version,
+    }
+}
+
 fn legacy_slice_put_is_rejected(store: &dyn WalCatalogStore, fence: CatalogFence) {
     let key = CatalogKey::LegacySlice {
         segment_id: SegmentId::new("legacy-seg").unwrap(),
@@ -273,19 +327,5 @@ fn legacy_slice_put_is_rejected(store: &dyn WalCatalogStore, fence: CatalogFence
 }
 
 fn segment(seq: u64, version: u64) -> SegmentRow {
-    SegmentRow {
-        segment_id: SegmentId::new("seg-conf").unwrap(),
-        seq: CatalogSeq::new(seq),
-        location: PayloadLocation::Disk {
-            path: "/tmp/seg-conf.seg".into(),
-        },
-        payload_len: 1,
-        payload_sha256: [1; 32],
-        slice_count: 1,
-        done: SliceBitmap::new(1),
-        offsets: vec![],
-        checkpoints: vec![],
-        epoch: LeaseEpoch::new(1),
-        version,
-    }
+    segment_named("seg-conf", seq, version)
 }

@@ -96,10 +96,21 @@ Replace “copy `fjall/` to temp and open” for this engine. Extra query proces
 
 `pipeline_backend::open_wal_catalog_reader_for_config` already must not take `writer.lock`. Keep that; swap the impl behind the trait. Query/schema/compute extra readers share that factory (`store_open::open_configured_reader`); they MUST NOT hard-code `FjallReadStore::open` after this RFC.
 
-### 6.3 Tests / DST
+### 6.3 Tests / DST / E2E
 
-- Conformance: `InMemory` object store + unique prefix per test (like fjall tempfile).
-- DST: existing fjall crash/reopen cells stay. Add SlateDB cells: write, drop handle, reopen same prefix, read; second writer open fail-closed; `pin()` isolation; `flush_durable` visible to a new reader.
+One suite (`assert_mfd_store_full` + `assert_mfd_store_durable`) is the SoT for every family use and failure (roundtrip, empty commit, mixed put+delete, atomic multi-family commit, stream_state cursor+measures, schema prefix pagination, pin + pin prefix, flush, stale fence, ConditionFailed leaves siblings unwritten, second writer, drop+reopen, extra reader, no `leases/`). It MUST run on:
+
+- **memory** (in-process; skip durable reopen)
+- **fjall** (local `DATA_DIR`)
+- **slatedb** `InMemory` object store and **slatedb** `file://`
+
+DST (`sqlrt::dst::store_backends`) calls that suite plus schema shred and config fail-closed (missing uri, dynamodb, S5 mix, S6 prefix clash).
+
+Product E2E:
+
+- **fjall** — existing File/Duckdb/copy/lake jobs (default store). No extra fjall store job.
+- **memory** — none (not a product engine).
+- **slatedb** — File→Duckdb with `file://` Store (PR smoke) and File→Duckdb with Store on R2 (`s3://manifold-e2e-sample-data-output/mfd-store/…`, prefix ≠ WAL `…/segments/`).
 
 Memory Store remains the in-process DST default. SlateDB is not a substitute for `MemoryManifoldStore`.
 
