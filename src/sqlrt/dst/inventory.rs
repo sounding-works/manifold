@@ -180,7 +180,10 @@ fn e_exact_arrow_flatten_fallback() {
         "id".into(),
         crate::discover::Metadata::new_with_type(crate::discover::ManifoldDataType::Integer, "id"),
     );
-    assert!(!is_exact_arrow_eligible(&fields, true));
+    assert!(
+        is_exact_arrow_eligible(&fields, true),
+        "flatten_events is a source transform; a flat dest schema must still Exact Arrow"
+    );
 }
 
 #[test]

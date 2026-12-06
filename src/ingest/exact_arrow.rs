@@ -750,7 +750,7 @@ mod tests {
 
     #[test]
     fn eligible_flat_schema_is_detected() {
-        let mut fields = flat_metadata();
+        let fields = flat_metadata();
         assert!(is_exact_arrow_eligible(&fields, false));
         assert!(
             is_exact_arrow_eligible(&fields, true),
