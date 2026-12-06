@@ -105,9 +105,6 @@ pub fn is_exact_arrow_eligible(fields: &HashMap<String, Metadata>, _flatten: boo
         if !scalar_type_supported(&meta.determined_type) {
             return false;
         }
-        if !meta.evolution.is_empty() {
-            return false;
-        }
     }
     true
 }
@@ -200,13 +197,39 @@ pub fn prepare_exact_arrow_source<'a>(
         .map_err(|_| ExactArrowFallbackReason::TypeMismatch)
 }
 
+fn dest_fields_for_exact_plan(
+    output: &Metadata,
+    flatten: bool,
+) -> Option<HashMap<String, Metadata>> {
+    if !flatten || is_exact_arrow_eligible(output.fields.as_ref(), flatten) {
+        return Some((*output.fields).clone());
+    }
+    let mut flat = crate::discover::OutputMetadata::new();
+    Metadata::flatten_metadata(output, &mut flat).ok()?;
+    let mut fields = HashMap::with_capacity(flat.fields.len());
+    for (name, child) in flat.fields.iter() {
+        let mut meta = Metadata::new_with_type(child.determined_type.clone(), name);
+        if !child.out_field_name.is_empty() {
+            meta.out_field_name = child.out_field_name.clone();
+        }
+        if !child.source_field_name.is_empty() {
+            meta.source_field_name = child.source_field_name.clone();
+        }
+        meta.field_id = child.field_id;
+        meta.schema_id = child.schema_id;
+        meta.nullable = child.nullable;
+        meta.default_value = child.default_value.clone();
+        fields.insert(name.clone(), meta);
+    }
+    Some(fields)
+}
+
 /// Per-batch cache keyed by `(namespace, schema_version)`. Schema version is the
 /// monotonic `ARROW_SCHEMA_VERSION` string so evolution mid-batch routes rows to
 /// a new partition without reusing a stale plan.
 ///
-/// Cache miss folds `pipeline.output(namespace)` (source + committed alters)
-/// and plans from those `out_field_name`s. Source `pipeline.metadata` is not
-/// the dest schema.
+/// Cache miss folds `pipeline.output(namespace)` (source + committed alters).
+/// `flatten_events` plans from published dest leaves, not nested source structs.
 pub fn resolve_cached_exact_plan(
     cache: &mut HashMap<(String, String), Arc<ExactArrowPlan>>,
     namespace: &str,
@@ -220,8 +243,9 @@ pub fn resolve_cached_exact_plan(
         return Some(Arc::clone(plan));
     }
     let dest = pipeline.output(namespace).ok()?;
+    let fields = dest_fields_for_exact_plan(&dest, flatten)?;
     let started = std::time::Instant::now();
-    let plan = plan_for_namespace(dest.fields.as_ref(), flatten, schema)?;
+    let plan = plan_for_namespace(&fields, flatten, schema)?;
     ingest_profile::add_exact_plan_ns(started.elapsed().as_nanos() as u64);
     let plan = Arc::new(plan);
     cache.insert(key, Arc::clone(&plan));
@@ -968,6 +992,77 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["id"]
         );
+    }
+
+    #[test]
+    fn committed_evolution_history_is_still_exact_arrow() {
+        use crate::discover::evolution::Evolution;
+        let mut amount = int_field("amount");
+        amount.evolution.insert(
+            "amount_string".to_string(),
+            Evolution {
+                type_string: ManifoldDataType::String,
+                new_field: "amount_string".to_string(),
+                sovled: true,
+            },
+        );
+        let mut fields = HashMap::new();
+        fields.insert("id".to_string(), int_field("id"));
+        fields.insert("amount".to_string(), amount);
+        assert!(
+            is_exact_arrow_eligible(&fields, false),
+            "committed dest fold keeps Exact Arrow; evolution history is not a second encoder"
+        );
+        let schema = schema_for_fields("merge_hist", &fields);
+        let plan = plan_for_namespace(&fields, false, schema).expect("plan");
+        assert!(!plan.allowed_source_fields.contains("amount_string"));
+        let row = json!({"id": 1, "amount": 10, "amount_string": "10"});
+        let mut builders = ExactArrowBuilders::new(&plan, 1).expect("builders");
+        try_append_row(&plan, &row, UnknownJsonKeys::Ignore, &mut builders)
+            .expect("MERGE leftover sibling ignored after dest fold is current");
+        assert_eq!(builders.len(), 1);
+    }
+
+    #[test]
+    fn flatten_nested_dest_plans_from_published_leaves() {
+        let namespace = "slow_flatten";
+        let mut user = Metadata::new_with_type(ManifoldDataType::Record, "user");
+        user.fields.insert("name".to_string(), string_field("name"));
+        let mut dest = Metadata::new().unwrap();
+        dest.fields.insert("id".to_string(), int_field("id"));
+        dest.fields
+            .insert("amount".to_string(), int_field("amount"));
+        dest.fields.insert("user".to_string(), user);
+
+        let mut pipeline = crate::discover::PipelineMetadata::new(&Config::new());
+        pipeline.flattened = true;
+        pipeline.metadata.insert(namespace.to_string(), dest);
+        let published = pipeline
+            .output_metadata(namespace)
+            .expect("published flatten dest");
+        assert!(
+            published.fields.contains_key("user_name"),
+            "flatten dest leaves are user_name, not nested user"
+        );
+        let schema =
+            Ingest::prepare_arrow_schema_with_metadata(&Config::new(), namespace, &pipeline)
+                .expect("schema");
+        let plan =
+            resolve_cached_exact_plan(&mut HashMap::new(), namespace, "1", &pipeline, true, schema)
+                .expect("flatten_events plans from published dest leaves");
+        assert!(plan.allowed_source_fields.contains("user_name"));
+        assert!(!plan.allowed_source_fields.contains("user"));
+
+        let nested = json!({"id": 1, "amount": 10, "user": {"name": "user_1"}});
+        let dest = pipeline.output(namespace).expect("dest");
+        let flat = prepare_exact_arrow_source(&nested, dest.fields.as_ref(), true)
+            .expect("flatten")
+            .into_owned();
+        assert_eq!(flat["user_name"], "user_1");
+        let mut builders = ExactArrowBuilders::new(&plan, 1).expect("builders");
+        try_append_row(&plan, &flat, UnknownJsonKeys::Miss, &mut builders)
+            .expect("flattened nested JSON must Exact Arrow");
+        assert_eq!(builders.len(), 1);
     }
 
     #[test]

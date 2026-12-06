@@ -489,6 +489,29 @@ mod tests {
     }
 
     #[test]
+    fn project_batch_drops_unpublished_source_column() {
+        use datafusion::arrow::array::{Int32Array, StringArray};
+
+        let src = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, true),
+            Field::new("name", DataType::Utf8, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            src,
+            vec![
+                Arc::new(Int32Array::from(vec![1])),
+                Arc::new(StringArray::from(vec!["user_1"])),
+            ],
+        )
+        .unwrap();
+        let dest = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, true)]));
+        let projected = project_batch(batch, &dest).unwrap();
+        assert_eq!(projected.num_columns(), 1);
+        assert_eq!(projected.schema().field(0).name(), "id");
+        assert_eq!(projected.num_rows(), 1);
+    }
+
+    #[test]
     fn project_batch_empty_schema_keeps_row_count() {
         use datafusion::arrow::array::Int64Array;
         use datafusion::arrow::datatypes::{DataType, Field, Schema};

@@ -4196,13 +4196,8 @@ impl Ingest {
                             );
 
                             if flatten {
-                                if let Some(ns_metadata) =
-                                    metadata_snapshot.metadata.get(skpr_namespace)
-                                {
-                                    apply_exact_arrow_flatten(
-                                        &mut record,
-                                        ns_metadata.fields.as_ref(),
-                                    );
+                                if let Ok(dest) = metadata_snapshot.output(skpr_namespace) {
+                                    apply_exact_arrow_flatten(&mut record, dest.fields.as_ref());
                                 }
                             }
 
@@ -4335,13 +4330,8 @@ impl Ingest {
                                 &mut metadata_versions,
                             );
                             if flatten {
-                                if let Some(ns_metadata) =
-                                    metadata_snapshot.metadata.get(skpr_namespace)
-                                {
-                                    apply_exact_arrow_flatten(
-                                        &mut record,
-                                        ns_metadata.fields.as_ref(),
-                                    );
+                                if let Ok(dest) = metadata_snapshot.output(skpr_namespace) {
+                                    apply_exact_arrow_flatten(&mut record, dest.fields.as_ref());
                                 }
                             }
                             let mut retried_exact = false;

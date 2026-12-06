@@ -254,6 +254,24 @@ struct CompactionWork {
     entries: Vec<CompactionEntry>,
 }
 
+fn dest_schema_for_compaction(work: &CompactionWork) -> Option<SchemaRef> {
+    let namespace = work.entries.first()?.idx.key.namespace.as_str();
+    crate::ARROW_SCHEMA
+        .get(namespace)
+        .map(|swap| SchemaRef::clone(&swap.load()))
+}
+
+fn align_compaction_batch(batch: RecordBatch, dest: Option<&SchemaRef>) -> io::Result<RecordBatch> {
+    let Some(dest) = dest else {
+        return Ok(batch);
+    };
+    if batch.schema().as_ref() == dest.as_ref() {
+        return Ok(batch);
+    }
+    crate::sqlrt::wal_table::project_batch(batch, dest)
+        .map_err(|err| io::Error::other(err.to_string()))
+}
+
 fn derive_compaction_sync_phase(
     pipeline: &mfd_identity::PipelineKey,
     cdc_ctx: Option<&crate::plugins::cdc::SyncContext>,
@@ -3018,13 +3036,16 @@ impl Buffers {
             work.entries.clone(),
             Self::read_entry_batches,
         ));
+        let dest = dest_schema_for_compaction(work);
         while let Some(part) = parts.next().await {
             let (entry, entry_batches) = part?;
             Self::check_cdc_entry_rows(&entry, &entry_batches)?;
-            batches.extend(entry_batches);
+            for batch in entry_batches {
+                batches.push(align_compaction_batch(batch, dest.as_ref())?);
+            }
         }
 
-        let mut schema: Option<SchemaRef> = None;
+        let mut schema: Option<SchemaRef> = dest.clone();
         let mut seen_rows = 0u64;
         for batch in batches.iter() {
             if let Some(existing) = &schema {
@@ -3351,6 +3372,7 @@ impl Buffers {
 
         struct GroupedWalBatchStream {
             schema: Option<SchemaRef>,
+            dest: Option<SchemaRef>,
             rx: mpsc::Receiver<Result<GroupedStreamMsg, DataFusionError>>,
             producer_handle: tokio::task::JoinHandle<()>,
             next_entry_index: usize,
@@ -3397,6 +3419,13 @@ impl Buffers {
                         .remove(&(self.next_entry_index, self.next_batch_index))
                     {
                         Some(batch) => {
+                            let batch = match align_compaction_batch(batch, self.dest.as_ref()) {
+                                Ok(batch) => batch,
+                                Err(err) => {
+                                    self.finished = true;
+                                    return Some(Err(DataFusionError::External(Box::new(err))));
+                                }
+                            };
                             if let Some(existing) = &self.schema {
                                 if existing.as_ref() != batch.schema().as_ref() {
                                     self.finished = true;
@@ -3466,6 +3495,15 @@ impl Buffers {
                         if entry_index == self.next_entry_index
                             && batch_index == self.next_batch_index
                         {
+                            let batch = match align_compaction_batch(batch, self.dest.as_ref()) {
+                                Ok(batch) => batch,
+                                Err(err) => {
+                                    self.finished = true;
+                                    return TaskPoll::Ready(Some(Err(DataFusionError::External(
+                                        Box::new(err),
+                                    ))));
+                                }
+                            };
                             if let Some(existing) = &self.schema {
                                 if existing.as_ref() != batch.schema().as_ref() {
                                     self.finished = true;
@@ -3540,8 +3578,10 @@ impl Buffers {
             }
         }
 
+        let dest = dest_schema_for_compaction(work);
         let stream = Box::pin(GroupedWalBatchStream {
-            schema: None,
+            schema: dest.clone(),
+            dest,
             rx,
             producer_handle,
             next_entry_index: 0,
