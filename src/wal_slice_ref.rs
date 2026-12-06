@@ -1,14 +1,15 @@
-//! Iceberg snapshot exclude-set identity: `(segment_id, start)`.
+//! Iceberg snapshot exclude-set identity: `(segment_id, ordinal)`.
 //!
-//! `mfd.wal-slices` is the only property. Encode is comma-joined `seg@start`.
-//! `SegmentId` already rejects `,` and `@`, so a typed [`WalSliceRef`] cannot
-//! produce an ambiguous encoding.
+//! `mfd.wal-slices` is the only property. Encode is comma-joined `seg@ordinal`.
+//! Payload `start`/`len`/`path` are catalog layout; `replace_payload` keeps
+//! ordinals stable across ALTER rewrite. `SegmentId` already rejects `,` and
+//! `@`, so a typed [`WalSliceRef`] cannot produce an ambiguous encoding.
 
 use std::collections::{BTreeSet, HashSet};
 use std::fmt;
 
+use mfd_identity::SegmentId;
 use serde_derive::{Deserialize, Serialize};
-use mfd_lease::SegmentId;
 
 pub const SNAPSHOT_WAL_SLICES: &str = "mfd.wal-slices";
 pub const ANCESTRY_WALK_CEILING: usize = 10_000;
@@ -16,7 +17,7 @@ pub const ANCESTRY_WALK_CEILING: usize = 10_000;
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct WalSliceRef {
     pub segment_id: SegmentId,
-    pub start: u64,
+    pub ordinal: u64,
 }
 
 #[derive(Debug, thiserror::Error, Clone, PartialEq, Eq)]
@@ -30,20 +31,26 @@ pub enum WalSliceRefError {
 }
 
 impl WalSliceRef {
-    pub fn new(segment_id: SegmentId, start: u64) -> Self {
-        Self { segment_id, start }
+    pub fn new(segment_id: SegmentId, ordinal: u64) -> Self {
+        Self {
+            segment_id,
+            ordinal,
+        }
     }
 
-    pub fn try_from_parts(segment_id: &str, start: u64) -> Result<Self, WalSliceRefError> {
+    pub fn try_from_parts(segment_id: &str, ordinal: u64) -> Result<Self, WalSliceRefError> {
         let segment_id = SegmentId::new(segment_id)
             .map_err(|_| WalSliceRefError::InvalidSegment(segment_id.to_string()))?;
-        Ok(Self { segment_id, start })
+        Ok(Self {
+            segment_id,
+            ordinal,
+        })
     }
 }
 
 impl fmt::Display for WalSliceRef {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}@{}", self.segment_id.as_str(), self.start)
+        write!(f, "{}@{}", self.segment_id.as_str(), self.ordinal)
     }
 }
 
@@ -64,16 +71,16 @@ pub fn decode_wal_slices(value: &str) -> Result<BTreeSet<WalSliceRef>, WalSliceR
         .split(',')
         .filter(|part| !part.is_empty())
         .map(|part| {
-            let (seg, start) = part
+            let (seg, ordinal) = part
                 .rsplit_once('@')
                 .ok_or_else(|| WalSliceRefError::Malformed(part.to_string()))?;
             if seg.is_empty() {
                 return Err(WalSliceRefError::Malformed(part.to_string()));
             }
-            let start = start
+            let ordinal = ordinal
                 .parse::<u64>()
                 .map_err(|_| WalSliceRefError::Malformed(part.to_string()))?;
-            WalSliceRef::try_from_parts(seg, start)
+            WalSliceRef::try_from_parts(seg, ordinal)
         })
         .collect()
 }
@@ -107,8 +114,8 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
 
-    fn r(seg: &str, start: u64) -> WalSliceRef {
-        WalSliceRef::try_from_parts(seg, start).unwrap()
+    fn r(seg: &str, ordinal: u64) -> WalSliceRef {
+        WalSliceRef::try_from_parts(seg, ordinal).unwrap()
     }
 
     #[test]
@@ -190,10 +197,10 @@ mod tests {
 
     proptest! {
         #[test]
-        fn encode_decode_identity(starts in proptest::collection::btree_set(0u64..10_000, 0..8)) {
-            let refs: BTreeSet<WalSliceRef> = starts
+        fn encode_decode_identity(ordinals in proptest::collection::btree_set(0u64..10_000, 0..8)) {
+            let refs: BTreeSet<WalSliceRef> = ordinals
                 .into_iter()
-                .map(|start| r("seg-x", start))
+                .map(|ordinal| r("seg-x", ordinal))
                 .collect();
             let encoded = encode_wal_slices(&refs);
             prop_assert_eq!(decode_wal_slices(&encoded).unwrap(), refs);

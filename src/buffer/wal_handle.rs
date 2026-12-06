@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Instant, SystemTime};
 
-use mfd_lease::{DurableError, PipelineKey, PipelinePaths, SegmentId};
+use mfd_identity::{DurableError, PipelineKey, PipelinePaths, SegmentId};
 use mfd_wal_catalog::{
     query_all, CatalogFence, CatalogKey, CatalogPrefix, CatalogRow, CatalogSeq, CatalogTxn,
     CheckpointKey, CommittedCheckpoint, CommittedOffset, ControlBody, ControlRow, FormatPhase,
@@ -18,8 +18,10 @@ use tokio::sync::Mutex;
 
 use crate::buffer::segment_file::{encode_snapshot, PartitionKey, SegmentFile, WalPayload};
 use crate::buffer::wal_store::{SegmentWriteLocation, SegmentWriteResult};
-use crate::helpers::offset_store::{filesize_from_offset_bytes, publish_committed, OffsetStore};
 use crate::helpers::offsets::OffsetKey;
+use crate::helpers::resume_overlay::{
+    filesize_from_offset_bytes, publish_committed, ResumeOverlay,
+};
 use crate::plugins::cdc::CheckpointEnvelope;
 
 /// Shared progress cadence for import, hydrate, redo, and republish. Not an env knob.
@@ -34,7 +36,7 @@ pub struct PipelineWalHandle {
     paths: PipelinePaths,
     fence: CatalogFence,
     catalog: Arc<dyn WalCatalogStore>,
-    offsets: Arc<dyn OffsetStore>,
+    offsets: Arc<dyn ResumeOverlay>,
     catalog_mutex: Mutex<()>,
     in_memory_done: std::sync::Mutex<HashMap<String, SliceBitmap>>,
 }
@@ -83,7 +85,7 @@ impl PipelineWalHandle {
         key: PipelineKey,
         paths: PipelinePaths,
         catalog: Arc<dyn WalCatalogStore>,
-        offsets: Arc<dyn OffsetStore>,
+        offsets: Arc<dyn ResumeOverlay>,
         fence: CatalogFence,
     ) -> Arc<Self> {
         Arc::new(Self {
@@ -267,7 +269,7 @@ impl PipelineWalHandle {
         Ok(out)
     }
 
-    fn reclaim_epoch(&self) -> mfd_lease::LeaseEpoch {
+    fn reclaim_epoch(&self) -> mfd_identity::CatalogEpoch {
         self.fence.epoch
     }
 
@@ -667,7 +669,7 @@ impl PipelineWalHandle {
         committed_offsets: Vec<CommittedOffset>,
         checkpoints: Vec<CommittedCheckpoint>,
         fence: CatalogFence,
-        epoch: mfd_lease::LeaseEpoch,
+        epoch: mfd_identity::CatalogEpoch,
     ) -> Result<CatalogSeq, DurableError> {
         let _catalog = self.catalog_mutex.lock().await;
         crate::failpoint::hit(
@@ -883,7 +885,7 @@ impl PipelineWalHandle {
         body: ControlBody,
         existing_version: Option<u64>,
         fence: CatalogFence,
-        epoch: mfd_lease::LeaseEpoch,
+        epoch: mfd_identity::CatalogEpoch,
     ) -> Result<CatalogSeq, DurableError> {
         let _catalog = self.catalog_mutex.lock().await;
         let max_seq = match self
@@ -1075,7 +1077,7 @@ impl PipelineWalHandle {
                     &keep_checkpoints,
                     epoch.get(),
                     keep_seq,
-                    mfd_lease::PublishMode::Republish,
+                    mfd_identity::PublishMode::Republish,
                 )
                 .map_err(|err| DurableError::Io(err.to_string()))?;
                 self.offsets.flush().map_err(DurableError::Io)?;
@@ -1138,7 +1140,7 @@ impl PipelineWalHandle {
         &self,
         location: &PayloadLocation,
         segment_id: &str,
-        epoch: mfd_lease::LeaseEpoch,
+        epoch: mfd_identity::CatalogEpoch,
     ) -> Result<(), DurableError> {
         delete_payload(location)?;
         let _ = epoch;
@@ -1204,7 +1206,7 @@ impl PipelineWalHandle {
                 &row.checkpoints,
                 epoch.get(),
                 row.seq.get(),
-                mfd_lease::PublishMode::Republish,
+                mfd_identity::PublishMode::Republish,
             )
             .map_err(|err| DurableError::Io(err.to_string()))?;
             segments += 1;
@@ -1239,7 +1241,7 @@ impl PipelineWalHandle {
                         }],
                         epoch.get(),
                         row.seq.get(),
-                        mfd_lease::PublishMode::Republish,
+                        mfd_identity::PublishMode::Republish,
                     )
                     .map_err(|err| DurableError::Io(err.to_string()))?;
                 }
@@ -1265,7 +1267,7 @@ impl PipelineWalHandle {
                         &[],
                         epoch.get(),
                         row.seq.get(),
-                        mfd_lease::PublishMode::Republish,
+                        mfd_identity::PublishMode::Republish,
                     )
                     .map_err(|err| DurableError::Io(err.to_string()))?;
                 }
@@ -1520,7 +1522,7 @@ pub(crate) fn admit_payload(
 
 fn committed_offsets_from(
     offsets: &HashMap<OffsetKey, u64>,
-    store: &dyn OffsetStore,
+    store: &dyn ResumeOverlay,
 ) -> Result<Vec<CommittedOffset>, DurableError> {
     let mut out = Vec::with_capacity(offsets.len());
     for (key, position) in offsets {
@@ -1597,14 +1599,14 @@ pub fn memory_catalog_for_test(fence: CatalogFence) -> Arc<MemoryWalCatalog> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::helpers::offset_store::{memory_offset_store, StoreOffsetStore};
+    use crate::helpers::resume_overlay::{memory_resume_overlay, StoreResumeOverlay};
 
     fn leased_handle(dir: &std::path::Path) -> Arc<PipelineWalHandle> {
         let key = PipelineKey::new("t", "w", "p").unwrap();
         let paths = PipelinePaths::disk(dir);
         let fence = CatalogFence::local();
         let catalog = memory_catalog_for_test(fence);
-        let offsets: Arc<dyn OffsetStore> = memory_offset_store();
+        let offsets: Arc<dyn ResumeOverlay> = memory_resume_overlay();
         PipelineWalHandle::new(key, paths, catalog, offsets, fence)
     }
 
@@ -1612,7 +1614,7 @@ mod tests {
         dir: &std::path::Path,
     ) -> (
         Arc<PipelineWalHandle>,
-        Arc<StoreOffsetStore>,
+        Arc<StoreResumeOverlay>,
         Arc<dyn mfd_wal_catalog::ManifoldStore>,
     ) {
         let key = PipelineKey::new("t", "w", "p").unwrap();
@@ -1621,7 +1623,7 @@ mod tests {
         let catalog = memory_catalog_for_test(fence);
         let kv: Arc<dyn mfd_wal_catalog::ManifoldStore> =
             Arc::new(mfd_wal_catalog::MemoryManifoldStore::open(fence));
-        let offsets = Arc::new(StoreOffsetStore::new(Arc::clone(&kv), fence));
+        let offsets = Arc::new(StoreResumeOverlay::new(Arc::clone(&kv), fence));
         let handle = PipelineWalHandle::new(key, paths, catalog, offsets.clone(), fence);
         (handle, offsets, kv)
     }
@@ -1750,7 +1752,7 @@ mod tests {
             "compacted File WAL row is deleted"
         );
         let fence = mfd_wal_catalog::CatalogFence::local();
-        let restarted = StoreOffsetStore::new(Arc::clone(&kv), fence);
+        let restarted = StoreResumeOverlay::new(Arc::clone(&kv), fence);
         let closed = restarted
             .get_offset(
                 "source",
@@ -1990,14 +1992,6 @@ mod tests {
         assert_eq!(row.entries[0].partition, "p0");
         assert!(row.entries[0].len > 0);
         assert_eq!(row.entries[0].part_meta_len, 0);
-        assert!(handle
-            .catalog
-            .get(&CatalogKey::LegacySlice {
-                segment_id: SegmentId::new("seg-part").unwrap(),
-                ordinal: 0,
-            })
-            .unwrap()
-            .is_none());
         assert_eq!(
             handle.reader().live_namespaces().unwrap(),
             vec!["ns".to_string()]
@@ -2579,6 +2573,12 @@ mod tests {
         ) -> Result<Vec<(CatalogKey, CatalogRow)>, mfd_wal_catalog::CatalogError> {
             self.inner.query_prefix(prefix, after, limit)
         }
+        fn catalog_sk_prefix_occupied(
+            &self,
+            sk_prefix: &str,
+        ) -> Result<bool, mfd_wal_catalog::CatalogError> {
+            self.inner.catalog_sk_prefix_occupied(sk_prefix)
+        }
     }
 
     impl WalCatalogStore for ConditionFailingCatalog {
@@ -2656,7 +2656,8 @@ mod tests {
             inner,
             remaining: std::sync::atomic::AtomicUsize::new(0),
         });
-        let offsets: Arc<dyn OffsetStore> = crate::helpers::offset_store::memory_offset_store();
+        let offsets: Arc<dyn ResumeOverlay> =
+            crate::helpers::resume_overlay::memory_resume_overlay();
         let handle = PipelineWalHandle::new(key, paths, failing.clone(), offsets, fence);
         let batches = two_arrow_parts();
         handle

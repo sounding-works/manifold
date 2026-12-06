@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use once_cell::sync::Lazy;
@@ -12,7 +11,6 @@ pub static INGEST_WAL_ENQUEUE_NS_TOTAL: Lazy<AtomicU64> = Lazy::new(|| AtomicU64
 
 pub static INGEST_EXACT_ARROW_ROWS: Lazy<AtomicU64> = Lazy::new(|| AtomicU64::new(0));
 pub static INGEST_EXACT_ARROW_FALLBACK_ROWS: Lazy<AtomicU64> = Lazy::new(|| AtomicU64::new(0));
-pub static INGEST_LEGACY_NORMALIZED_ROWS: Lazy<AtomicU64> = Lazy::new(|| AtomicU64::new(0));
 pub static INGEST_EXACT_PLAN_NS_TOTAL: Lazy<AtomicU64> = Lazy::new(|| AtomicU64::new(0));
 pub static INGEST_EXACT_APPEND_NS_TOTAL: Lazy<AtomicU64> = Lazy::new(|| AtomicU64::new(0));
 pub static INGEST_EXACT_FINISH_NS_TOTAL: Lazy<AtomicU64> = Lazy::new(|| AtomicU64::new(0));
@@ -91,22 +89,6 @@ pub fn add_exact_arrow_fallback_rows(n: u64) {
     INGEST_EXACT_ARROW_FALLBACK_ROWS.fetch_add(n, Ordering::Relaxed);
 }
 
-#[inline]
-pub fn add_legacy_normalized_rows(n: u64) {
-    INGEST_LEGACY_NORMALIZED_ROWS.fetch_add(n, Ordering::Relaxed);
-}
-
-/// Reset profile counters (benchmark harness only).
-/// When true, ingest skips the exact-Arrow path (benchmark baseline only).
-#[cfg(test)]
-pub static FORCE_LEGACY_INGEST_FOR_BENCHMARK: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-#[cfg(test)]
-pub fn set_force_legacy_ingest_for_benchmark(force: bool) {
-    FORCE_LEGACY_INGEST_FOR_BENCHMARK.store(force, Ordering::Relaxed);
-}
-
 pub fn reset_profile_counters() {
     INGEST_DECODE_NS_TOTAL.store(0, Ordering::Relaxed);
     INGEST_FAST_PATH_NS_TOTAL.store(0, Ordering::Relaxed);
@@ -115,7 +97,6 @@ pub fn reset_profile_counters() {
     INGEST_WAL_ENQUEUE_NS_TOTAL.store(0, Ordering::Relaxed);
     INGEST_EXACT_ARROW_ROWS.store(0, Ordering::Relaxed);
     INGEST_EXACT_ARROW_FALLBACK_ROWS.store(0, Ordering::Relaxed);
-    INGEST_LEGACY_NORMALIZED_ROWS.store(0, Ordering::Relaxed);
     INGEST_EXACT_PLAN_NS_TOTAL.store(0, Ordering::Relaxed);
     INGEST_EXACT_APPEND_NS_TOTAL.store(0, Ordering::Relaxed);
     INGEST_EXACT_FINISH_NS_TOTAL.store(0, Ordering::Relaxed);
@@ -134,7 +115,6 @@ pub struct IngestProfileSnapshot {
     pub wal_enqueue_ns: u64,
     pub exact_arrow_rows: u64,
     pub exact_arrow_fallback_rows: u64,
-    pub legacy_normalized_rows: u64,
     pub exact_plan_ns: u64,
     pub exact_append_ns: u64,
     pub exact_finish_ns: u64,
@@ -153,7 +133,6 @@ pub fn snapshot() -> IngestProfileSnapshot {
         wal_enqueue_ns: INGEST_WAL_ENQUEUE_NS_TOTAL.load(Ordering::Relaxed),
         exact_arrow_rows: INGEST_EXACT_ARROW_ROWS.load(Ordering::Relaxed),
         exact_arrow_fallback_rows: INGEST_EXACT_ARROW_FALLBACK_ROWS.load(Ordering::Relaxed),
-        legacy_normalized_rows: INGEST_LEGACY_NORMALIZED_ROWS.load(Ordering::Relaxed),
         exact_plan_ns: INGEST_EXACT_PLAN_NS_TOTAL.load(Ordering::Relaxed),
         exact_append_ns: INGEST_EXACT_APPEND_NS_TOTAL.load(Ordering::Relaxed),
         exact_finish_ns: INGEST_EXACT_FINISH_NS_TOTAL.load(Ordering::Relaxed),
@@ -161,5 +140,26 @@ pub fn snapshot() -> IngestProfileSnapshot {
         metadata_load_ns: INGEST_METADATA_LOAD_NS_TOTAL.load(Ordering::Relaxed),
         unwrap_ns: INGEST_UNWRAP_NS_TOTAL.load(Ordering::Relaxed),
         buffer_offset_ns: INGEST_BUFFER_OFFSET_NS_TOTAL.load(Ordering::Relaxed),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn rfc0003_legacy_ingest_symbols_are_gone() {
+        let ingest = include_str!("../ingest_work.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap();
+        assert!(!ingest.contains("enqueue_legacy_record"));
+        assert!(!ingest.contains("FORCE_LEGACY_INGEST"));
+        let profile = include_str!("ingest_profile.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap();
+        assert!(!profile.contains("FORCE_LEGACY_INGEST"));
+        assert!(!profile.contains("set_force_legacy_ingest_for_benchmark"));
+        assert!(!profile.contains("INGEST_LEGACY_NORMALIZED_ROWS"));
+        assert!(!profile.contains("legacy_normalized_rows"));
     }
 }

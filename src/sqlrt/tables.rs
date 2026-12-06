@@ -91,7 +91,7 @@ pub(crate) async fn wal_table_for_namespace(
     )
     .map_err(|err| DataFusionError::Plan(err.to_string()))?;
     let key =
-        mfd_lease::PipelineKey::new(config.get_tenant(), config.get_workspace_name(), pipeline)
+        mfd_identity::PipelineKey::new(config.get_tenant(), config.get_workspace_name(), pipeline)
             .map_err(|err| DataFusionError::Plan(err.to_string()))?;
     if schema.fields().is_empty() && crate::buffer::wal_reader::wal_reader_for(&key).is_none() {
         return Ok(None);
@@ -623,7 +623,7 @@ struct LoadedIcebergScan {
 }
 
 struct UnionPin {
-    pipeline: mfd_lease::PipelineKey,
+    pipeline: mfd_identity::PipelineKey,
     namespace: String,
     catalog_json: String,
     catalog_ns: String,

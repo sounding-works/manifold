@@ -172,17 +172,17 @@ proptest! {
 
     #[test]
     fn catalog_txn_seq_advance_and_stale_fence(seq in 1u64..32) {
-        use mfd_lease::{LeaseEpoch, NodeId};
+        use mfd_identity::{CatalogEpoch, NodeId};
         use mfd_wal_catalog::{
             CatalogError, CatalogFence, CatalogKey, CatalogRow, CatalogSeq, CatalogTxn,
             MemoryWalCatalog, PutCond, SeqRow, WalCatalogStore,
         };
         let store = MemoryWalCatalog::new();
         let owner = NodeId::generate();
-        store.set_writer_fence(owner, LeaseEpoch::new(1));
+        store.set_writer_fence(owner, CatalogEpoch::new(1));
         let fence = CatalogFence {
             owner,
-            epoch: LeaseEpoch::new(1),
+            epoch: CatalogEpoch::new(1),
         };
         let mut txn = CatalogTxn::new();
         txn.put(
@@ -210,7 +210,7 @@ proptest! {
         );
         let stale = CatalogFence {
             owner,
-            epoch: LeaseEpoch::new(9),
+            epoch: CatalogEpoch::new(9),
         };
         let mut third = CatalogTxn::new();
         third

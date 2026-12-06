@@ -6,9 +6,9 @@ use uuid::Uuid;
 #[derive(
     Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, serde::Deserialize, serde::Serialize,
 )]
-pub struct LeaseEpoch(u64);
+pub struct CatalogEpoch(u64);
 
-impl LeaseEpoch {
+impl CatalogEpoch {
     pub const SINGLE_NODE: Self = Self(0);
 
     pub const fn new(value: u64) -> Self {
@@ -23,7 +23,7 @@ impl LeaseEpoch {
         self.0
             .checked_add(1)
             .map(Self)
-            .ok_or_else(|| PathError::Overflow("lease epoch overflow".into()))
+            .ok_or_else(|| PathError::Overflow("catalog epoch overflow".into()))
     }
 }
 

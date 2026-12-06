@@ -1,6 +1,6 @@
 use crate::discover::date_formats::DateFormats;
 pub(crate) use crate::discover::SchemaUpdate;
-use crate::discover::{AnalyseSchema, Metadata, ManifoldDataType};
+use crate::discover::{AnalyseSchema, ManifoldDataType, Metadata};
 use crate::helpers::configuration::Config;
 use crate::helpers::Helpers;
 use chrono::{DateTime, Utc};
@@ -31,7 +31,7 @@ static SEEN_FIELDS_BY_NAMESPACE: Lazy<Mutex<HashMap<String, HashSet<String>>>> =
 use crate::discover::evolution::Evolution;
 use crate::ingest::fast_ingest::{validate_required_fields, DEFAULT_NESTED_MESSAGE};
 use crate::ingest::scalar::{
-    coerce_scalar, scalar_mismatch, mfd_data_type_is_scalar_or_structural,
+    coerce_scalar, mfd_data_type_is_scalar_or_structural, scalar_mismatch,
 };
 
 #[derive(Debug)]
@@ -46,12 +46,6 @@ impl ResolvedFieldValue {
     }
 }
 
-// pub fn ingest_buf<R: Read>(reader: &mut BufReader<R>) -> ValueIter<R> {
-//     ValueIter::new(reader, None)
-// }
-
-// pub fn fast_path_ingest(unwrapped_message: &mut IngestRecord, metadata: &mut HashMap<String, Metadata>) -> HashMap<String, Message<Value>> {
-// pub fn fast_path_ingest(unwrapped_message: &mut IngestRecord, metadata: &mut HashMap<String, Metadata>) {
 pub fn ingest(
     config: &Config,
     unwrapped_message: &Value,
@@ -1525,7 +1519,10 @@ mod tests_nested_ingest_evolution {
     #[test]
     fn record_ingest_evolves_l2_decimal_leaf_to_string_sibling() {
         let mut inner = HashMap::new();
-        inner.insert("leaf".to_string(), scalar("leaf", ManifoldDataType::Decimal));
+        inner.insert(
+            "leaf".to_string(),
+            scalar("leaf", ManifoldDataType::Decimal),
+        );
         let mut nested = Metadata::new().unwrap();
         nested.determined_type = ManifoldDataType::Record;
         nested.out_field_name = "nested".to_string();
@@ -2654,8 +2651,14 @@ mod tests_source_dest_fold {
         let mut docket = pin("docket", ManifoldDataType::Record);
         docket.set_field("plant_code", pin("plant_code", ManifoldDataType::String));
         let mut detail = pin("detail", ManifoldDataType::Record);
-        detail.set_field("jobsite_code", pin("jobsite_code", ManifoldDataType::String));
-        detail.set_field("registration", pin("registration", ManifoldDataType::String));
+        detail.set_field(
+            "jobsite_code",
+            pin("jobsite_code", ManifoldDataType::String),
+        );
+        detail.set_field(
+            "registration",
+            pin("registration", ManifoldDataType::String),
+        );
         detail.set_field("start_time", pin("start_time", ManifoldDataType::Timestamp));
         detail.set_field(
             "system_datetime_posix_utc_seconds",

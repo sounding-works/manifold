@@ -26,6 +26,7 @@ use serde::{Deserialize, Serialize};
 // separate from the mfd/React adapter's CLI subprocess JSON summaries.
 // Schema freshness is negotiated through required_schema_version plus
 // SchemaStateRefreshRequired, not by sending discover stdout metadata payloads.
+// Protocol 31: RuntimeWalPartRef.ordinal is Iceberg/WAL slice identity.
 // Protocol 28: dest schema is the data plugin. SchemaSink kind and
 // HostFrame::InstallSchema / RunSchema are deleted.
 // Protocol 27: SyncContext.ties is 1:1 with CDC rows (WAL address).
@@ -38,7 +39,7 @@ use serde::{Deserialize, Serialize};
 // payload cannot steal the next length prefix (EU Staging COPY desync).
 // Bump every plugin crate patch when this constant changes so catalog paths
 // stay immutable.
-pub const RUNTIME_PROTOCOL_VERSION: u32 = 30;
+pub const RUNTIME_PROTOCOL_VERSION: u32 = 31;
 pub const COMMIT_RECEIPT_VERSION: u32 = 1;
 pub const CATALOG_INTENT_VERSION: u32 = 2;
 pub const GLUE_PARTITION_CATALOG_INTENT_VERSION: u32 = 1;
@@ -542,6 +543,8 @@ pub struct RuntimeWalPartRef {
     pub time: Option<i64>,
     pub schema_fingerprint: String,
     pub cdc_meta_hash: Option<[u8; 32]>,
+    /// Slice identity with `segment_id`. Payload `start`/`len`/`source` are layout.
+    pub ordinal: u32,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -1491,8 +1494,8 @@ mod tests {
     }
 
     #[test]
-    fn protocol_version_is_hard_cut_to_v30() {
-        assert_eq!(RUNTIME_PROTOCOL_VERSION, 30);
+    fn protocol_version_is_hard_cut_to_v31() {
+        assert_eq!(RUNTIME_PROTOCOL_VERSION, 31);
     }
 
     #[test]

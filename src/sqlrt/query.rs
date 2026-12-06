@@ -408,7 +408,7 @@ async fn query_collect_warm_body(
     let mut _schema_admissions = Vec::new();
     for name in config.get_pipelines() {
         let bound = config.bind_pipeline(&name);
-        if let Ok(key) = mfd_lease::PipelineKey::new(
+        if let Ok(key) = mfd_identity::PipelineKey::new(
             bound.get_tenant(),
             bound.get_workspace_name(),
             bound.get_pipeline_name(),

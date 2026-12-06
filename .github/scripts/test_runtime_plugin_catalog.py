@@ -732,11 +732,11 @@ mfd = { path = "../.." }
         self.assertIn('"runner_baseline": "mfd-darwin-arm64"', targets)
         self.assertNotIn("mfd-darwin-arm64-8", targets)
 
-    def test_workspace_runtime_protocol_version_is_30(self) -> None:
+    def test_workspace_runtime_protocol_version_is_31(self) -> None:
         repo = Path(__file__).resolve().parents[2]
         self.assertEqual(
             runtime_plugin_catalog.workspace_runtime_protocol_version(repo),
-            30,
+            31,
         )
 
     def test_e2e_yaml_has_no_schema_sinks(self) -> None:

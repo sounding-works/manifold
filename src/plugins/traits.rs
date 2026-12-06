@@ -1070,6 +1070,7 @@ mod tests {
             time: Some(10),
             schema_fingerprint: "schema".to_string(),
             cdc_meta_hash: None,
+            ordinal: 0,
         }
     }
 

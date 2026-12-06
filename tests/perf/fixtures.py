@@ -51,15 +51,6 @@ def site_lookup_record(index: int) -> dict[str, Any]:
     return record
 
 
-def is_exact_arrow_eligible_record(record: dict[str, Any], flatten: bool) -> bool:
-    if flatten:
-        return False
-    for value in record.values():
-        if isinstance(value, (dict, list)):
-            return False
-    return True
-
-
 def expected_amount_sum(rows: int) -> int:
     return 10 * rows * (rows + 1) // 2
 

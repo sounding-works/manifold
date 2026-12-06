@@ -10,7 +10,7 @@ use tracing::info;
 use mfd_runtime_sdk::plugins::{
     DataSource, SourceExecutionContract, SourceNamespaceContract, SourceOnceContract,
 };
-use mfd_runtime_sdk::source_compat::{submit_payload_batches, SourceSyncContext};
+use mfd_runtime_sdk::{submit_payload_batches, SourceSyncContext};
 use mfd_runtime_sdk::RUNNING;
 
 use crate::arrow_batch::{batches_from_signal, deadletter_batch, ipc_batch, NS_SPANS};

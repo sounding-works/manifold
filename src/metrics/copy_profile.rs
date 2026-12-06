@@ -3,7 +3,6 @@
 //! Off unless `mfd.perf_profile`, `SKIPPR_PERF_PROFILE`, or `--log perf`.
 //! Mirrors `ingest_profile` so PERF_EVENT can split ingest encode vs compact
 //! decode/re-encode/put without a debugger. Reset at sync start.
-#![allow(dead_code)]
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use once_cell::sync::Lazy;

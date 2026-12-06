@@ -11,11 +11,13 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
+- RFC 0003: leftover `{DATA_DIR}/db`, WAL file-catalog (`mutation.log`, `.seg.commit`, `wal#slice#`), and empty-schema `metadata.json` fail closed. Ingest is Exact Arrow only. SEGF reads v4 / copy codec 2 only. `mfd.store.type` is `fjall`; `type: sled` and `store.name` are load errors. `mfd-lease` is `mfd-identity`.
 - CDC is one plugin-to-sink construction: `OrderToken` / `EventId` / `IngestBatchId` newtypes, `WalRowMeta::new` write and `CdcEvent::from_wal` read, and one P5 Arrow spelling (`_mfd_cdc_mutation` Int32, `_mfd_cdc_order` Binary, `_mfd_cdc_seq`/`_mfd_cdc_row` Int64, `_mfd_cdc_ord` Int32). Query, Iceberg, and warehouse stage share that spelling.
 - The Iceberg warehouse plugin is **`ManifoldLake`** (was SkipprLake).
 
 ### Fixed
 
+- Iceberg∪WAL slice identity is `(segment_id, ordinal)`. ALTER rewrite keeps that key; payload `start`/`len`/`path` are catalog layout. Runtime protocol 31.
 - Grouped Iceberg compact splits Arrow IPC under the 128 MiB mux cap and slices an oversized first RecordBatch. Snapshot WAL groups target 64 MiB (min 32 MiB).
 - Runtime sink retries mint a new multiplex `request_id` and recycle the child. A leftover plugin route is transport collision, not Iceberg `AlreadyApplied`; WAL identity stays `compaction_id`.
 - CI checks out `sounding-works/cloud` (private copy of skipprd/cloud). `mfd/cloud` does not exist.
@@ -220,7 +222,7 @@ All notable changes to this project will be documented in this file.
 
 - Runtime protocol 24. `IngestBatch.data` is bytes; prepared IPC ingest frames are gone. Hosts must run skipprd with the matching plugin bundle.
 - Clustered WAL, replica fencing, gossip membership, writer leases, and the DynamoDB pipeline lease store are removed. `WAL_STORAGE` is `disk` or `s3` only. `WAL_STORAGE=clustered` fails closed. Catalog OCC is a local `CatalogFence`, not a writer lease. HLA cluster work lives on the untested `poc/clustered-ha` branch.
-- Skippr Store live impls are memory (tests) and fjall on `DATA_DIR`. Leftover `type: sled` maps to fjall; leftover `{DATA_DIR}/db` migrates without a sled write path. `skippr.store.type=dynamodb`, Python `DynamoDbStore` / `SledStore`, and `--features offset-store-dynamodb` as a store are gone. Lake Iceberg Dynamo catalog is `--features iceberg-catalog-dynamodb`. Schema is the shredded `schema` family; `metadata.json` is import-only. Kinesis resume is host Skippr Store checkpoints, not `{DATA_DIR}/kinesis_checkpoints/*.seq`. Deleting `DATA_DIR` deletes Skippr Store.
+- Skippr Store live impls are memory (tests) and fjall on `DATA_DIR`. Leftover `type: sled` is a load error; leftover `{DATA_DIR}/db` is rejected. `skippr.store.type=dynamodb`, Python `DynamoDbStore` / `SledStore`, and `--features offset-store-dynamodb` as a store are gone. Lake Iceberg Dynamo catalog is `--features iceberg-catalog-dynamodb`. Schema is the shredded `schema` family; leftover `metadata.json` with an empty schema family is rejected. Kinesis resume is host Skippr Store checkpoints, not `{DATA_DIR}/kinesis_checkpoints/*.seq`. Deleting `DATA_DIR` deletes Skippr Store.
 - WAL metadata lives in Skippr Store. `mutation.log`, completion bitmaps, and `.seg.commit` are gone. First start imports existing installs once and archives leftover files.
 - Experimental `skippr.store.type=cloud-tables`, Python `CloudTablesStore`, and `--features offset-store-cloud-tables` are removed.
 - Runtime plugin discovery uses `{skipprd-semver}/manifest-index.json`, not `/latest/`. Unstamped `0.1.0` workspace builds fail closed (`USE_LOCAL_PLUGIN_CODE=1`). YAML `version:` still pins a crate.
@@ -302,7 +304,7 @@ All notable changes to this project will be documented in this file.
 - SDE skipprd-binary env is **`SKIPPRD_BIN`** only.
 - Plugin identity in `by_name` is generated `DataSource`/`DataSink`/`SchemaSink::parse` (case-insensitive). `Azure` is not `AzureBlob`.
 - `skipprd query` / `SHOW DOCS` / `sql-help` statement copy comes from `sqlrt::docs::get_sql_docs()`. Checked-in `sql-docs.md` must match `get_sql_docs_formatted()`. Glue/Athena are not the engine query catalog.
-- SkipprStore (`skippr.store.type` + `skippr.store.name`) replaced `offset_store` / `offset_dynamodb_table`. Current Skippr Store lock: [skippr-store-kv.md](docs/docs/maintainers/skippr-store-kv.md) (lake catalog is not Skippr Store).
+- SkipprStore (`skippr.store.type` + `skippr.store.name`) replaced `offset_store` / `offset_dynamodb_table`. Current Manifold Store lock: [manifold-store-kv.md](docs/docs/maintainers/manifold-store-kv.md) (lake catalog is not Manifold Store).
 
 ## [5.7.2] - 2024-03-23
 

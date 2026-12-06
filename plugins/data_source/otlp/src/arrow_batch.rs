@@ -7,7 +7,7 @@ use arrow::array::{
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use mfd_runtime_sdk::helpers::offsets::OffsetKey;
 use mfd_runtime_sdk::sdk::encode_record_batches;
-use mfd_runtime_sdk::source_compat::IngestBatch;
+use mfd_runtime_sdk::IngestBatch;
 
 use crate::bronze::{
     ExponentialHistogramRecord, GaugeRecord, HistogramRecord, LogRecord, SpanEventRecord,

@@ -12,7 +12,7 @@ use mfd_runtime_sdk::plugins::alter_ddl::{
     PublishedBatchColumns, WarehouseDialect,
 };
 use mfd_runtime_sdk::plugins::DataSink;
-use mfd_runtime_sdk::sink_compat::BufferChunker;
+use mfd_runtime_sdk::BufferChunker;
 
 static ENSURED_DATASETS: Lazy<DashSet<String>> = Lazy::new(DashSet::new);
 static CDC_DDL_ENSURED: Lazy<DashSet<String>> = Lazy::new(DashSet::new);

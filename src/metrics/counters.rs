@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 use dashmap::mapref::entry::Entry;
 use dashmap::DashMap;
 use once_cell::sync::Lazy;

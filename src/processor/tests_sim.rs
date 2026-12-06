@@ -1,4 +1,4 @@
-//! Disk sled agg vs production `apply_mutation`. CDC merge SoT is
+//! Disk store agg vs production `apply_mutation`. CDC merge SoT is
 //! `sqlrt::dst::current_table` (`g_processor_*` World scripts).
 
 use super::test_support::*;
@@ -60,7 +60,7 @@ fn disk_store_scripts_match_golden_model() {
         let fixture = DiskFixture::new();
         assert!(
             fixture.db_path.is_dir() || fixture.db_path.exists(),
-            "script {i} must use a local sled path"
+            "script {i} must use a local store path"
         );
         let mut model = Model::default();
         for event in &script {

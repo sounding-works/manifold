@@ -1864,6 +1864,7 @@ mod tests {
                 time: None,
                 schema_fingerprint: "schema".into(),
                 cdc_meta_hash: None,
+                ordinal: 0,
             }],
             write_semantics:
                 mfd_core::buffer::compaction_transaction::SinkWriteSemantics::IdempotentAtLeastOnce,
@@ -2086,6 +2087,7 @@ mod tests {
             time: None,
             schema_fingerprint: "schema".into(),
             cdc_meta_hash: None,
+            ordinal: 0,
         }];
         let request = SinkRunRequest {
             request_id: 9,

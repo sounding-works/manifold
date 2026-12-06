@@ -1,5 +1,5 @@
 use crate::serdes::output_format::OutputFormat;
-use mfd_lease::PipelineKey;
+use mfd_identity::PipelineKey;
 use serde_derive::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;

@@ -9,7 +9,7 @@ pub mod s3_wal_body_cache;
 pub mod s3_wal_memory_budget;
 pub mod segment_file;
 pub mod sink_conflict;
-pub mod wal_catalog_import;
+pub mod wal_gc;
 pub mod wal_handle;
 pub mod wal_object_store;
 pub mod wal_persist;

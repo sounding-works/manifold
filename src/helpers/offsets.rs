@@ -3,7 +3,7 @@ use std::sync::Arc;
 use Result;
 
 use crate::helpers::configuration::Config;
-use crate::helpers::offset_store::{OffsetStore, StoreOffsetStore};
+use crate::helpers::resume_overlay::{ResumeOverlay, StoreResumeOverlay};
 use crate::plugins::cdc::CheckpointEnvelope;
 use mfd_wal_catalog::ManifoldStoreRead;
 use serde_derive::{Deserialize, Serialize};
@@ -13,16 +13,12 @@ use {
     zerocopy::{byteorder::U64, AsBytes, FromBytes, LayoutVerified, Unaligned},
 };
 
-pub const SLED_NAME: &str = "db";
-
 // We use `BigEndian` for key types because
 // they preserve lexicographic ordering,
 // which is nice if we ever want to iterate
 // over our items in order. We use the
 // `U64` type from zerocopy because it
 // does not have alignment requirements.
-// sled does not guarantee any particular
-// value alignment as of now.
 #[derive(Debug, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 #[repr(C)]
 pub struct OffsetKey {
@@ -114,7 +110,7 @@ pub trait CheckpointTransport: Send + Sync {
 pub struct Offsets {
     kv: Option<Arc<dyn mfd_wal_catalog::ManifoldStore>>,
     fence: Option<mfd_wal_catalog::CatalogFence>,
-    store: Option<Arc<dyn OffsetStore>>,
+    store: Option<Arc<dyn ResumeOverlay>>,
     transport: Option<Arc<dyn OffsetTransport>>,
 }
 
@@ -136,21 +132,12 @@ impl From<OffsetsError> for std::io::Error {
     }
 }
 
-fn reject_leftover_sled_db(
-    data_dir: &str,
-    kind: crate::helpers::wal_storage::ManifoldStoreKind,
-) -> Result<(), OffsetsError> {
-    let sled_path = std::path::PathBuf::from(format!("{data_dir}/{SLED_NAME}"));
-    if sled_path.exists() {
-        let detail = match kind {
-            crate::helpers::wal_storage::ManifoldStoreKind::SlateDb => {
-                " is not migrated; migrate on fjall first"
-            }
-            crate::helpers::wal_storage::ManifoldStoreKind::Fjall => " is not migrated",
-        };
+fn reject_leftover_sled_db(data_dir: &str) -> Result<(), OffsetsError> {
+    let leftover = std::path::PathBuf::from(format!("{data_dir}/db"));
+    if leftover.exists() {
         return Err(OffsetsError::Store(format!(
-            "leftover {SLED_NAME} at {}{detail}",
-            sled_path.display()
+            "{} is not supported; delete or re-discover",
+            leftover.display()
         )));
     }
     Ok(())
@@ -257,11 +244,11 @@ impl Offsets {
         }
     }
 
-    fn offset_backend(&self) -> Option<&Arc<dyn OffsetStore>> {
+    fn offset_backend(&self) -> Option<&Arc<dyn ResumeOverlay>> {
         self.store.as_ref()
     }
 
-    pub fn bytes_store(&self) -> Option<&Arc<dyn OffsetStore>> {
+    pub fn bytes_store(&self) -> Option<&Arc<dyn ResumeOverlay>> {
         self.store.as_ref()
     }
 
@@ -292,13 +279,11 @@ impl Offsets {
     }
 
     pub fn init(config: &Config) -> Result<Offsets, OffsetsError> {
-        let kind = crate::pipeline_backend::configured_kind(config)
-            .map_err(OffsetsError::AlreadyOpenError)?;
         let data_dir = config.get_data_dir();
-        reject_leftover_sled_db(&data_dir, kind)?;
+        reject_leftover_sled_db(&data_dir)?;
         let (kv, fence) = store_for_config(config).map_err(OffsetsError::AlreadyOpenError)?;
-        let offsets_backend = StoreOffsetStore::new(Arc::clone(&kv), fence);
-        let backend: Arc<dyn OffsetStore> = Arc::new(offsets_backend);
+        let offsets_backend = StoreResumeOverlay::new(Arc::clone(&kv), fence);
+        let backend: Arc<dyn ResumeOverlay> = Arc::new(offsets_backend);
         Ok(Offsets {
             kv: Some(kv),
             fence: Some(fence),
@@ -389,7 +374,8 @@ impl Offsets {
         let fence = mfd_wal_catalog::CatalogFence::local();
         let kv: Arc<dyn mfd_wal_catalog::ManifoldStore> =
             Arc::new(mfd_wal_catalog::MemoryManifoldStore::open(fence));
-        let backend: Arc<dyn OffsetStore> = Arc::new(StoreOffsetStore::new(Arc::clone(&kv), fence));
+        let backend: Arc<dyn ResumeOverlay> =
+            Arc::new(StoreResumeOverlay::new(Arc::clone(&kv), fence));
         Self {
             kv: Some(kv),
             fence: Some(fence),
@@ -399,7 +385,7 @@ impl Offsets {
     }
 
     #[cfg(test)]
-    pub(crate) fn from_store_for_test(store: Arc<dyn OffsetStore>) -> Self {
+    pub(crate) fn from_store_for_test(store: Arc<dyn ResumeOverlay>) -> Self {
         Self {
             kv: None,
             fence: None,
@@ -418,7 +404,7 @@ impl Offsets {
         seq: u64,
     ) -> Result<(), String> {
         let store = self.offset_backend().ok_or("offset store missing")?;
-        let bytes = crate::helpers::offset_store::committed_offset_bytes(
+        let bytes = crate::helpers::resume_overlay::committed_offset_bytes(
             &mfd_wal_catalog::CommittedOffset {
                 namespace: key.namespace.clone(),
                 partition: key.partition.clone(),
@@ -433,7 +419,7 @@ impl Offsets {
         };
         let sk = store.offset_publish_sk(&key.namespace, &key.partition);
         store
-            .publish_wal_commit(&sk, &bytes, 1, seq, &sha, mfd_lease::PublishMode::Fresh)
+            .publish_wal_commit(&sk, &bytes, 1, seq, &sha, mfd_identity::PublishMode::Fresh)
             .map_err(|err| err.to_string())
     }
 
@@ -452,7 +438,7 @@ impl Offsets {
         };
         let sk = store.checkpoint_publish_sk(key);
         store
-            .publish_wal_commit(&sk, &bytes, 1, seq, &sha, mfd_lease::PublishMode::Fresh)
+            .publish_wal_commit(&sk, &bytes, 1, seq, &sha, mfd_identity::PublishMode::Fresh)
             .map_err(|err| err.to_string())
     }
 
@@ -714,19 +700,13 @@ mod tests {
     #[test]
     fn leftover_sled_db_fails_closed() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(dir.path().join(crate::helpers::offsets::SLED_NAME)).unwrap();
-        let err = super::reject_leftover_sled_db(
-            dir.path().to_str().unwrap(),
-            crate::helpers::wal_storage::ManifoldStoreKind::Fjall,
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("leftover db"), "{err}");
+        std::fs::create_dir_all(dir.path().join("db")).unwrap();
+        let err = super::reject_leftover_sled_db(dir.path().to_str().unwrap()).unwrap_err();
+        assert!(err.to_string().contains("is not supported"), "{err}");
+        assert!(err.to_string().contains("delete or re-discover"), "{err}");
+        assert!(!err.to_string().to_lowercase().contains("migrat"), "{err}");
         let empty = tempfile::tempdir().unwrap();
-        super::reject_leftover_sled_db(
-            empty.path().to_str().unwrap(),
-            crate::helpers::wal_storage::ManifoldStoreKind::Fjall,
-        )
-        .unwrap();
+        super::reject_leftover_sled_db(empty.path().to_str().unwrap()).unwrap();
     }
 
     #[test]
@@ -800,7 +780,7 @@ mod tests {
 
     struct FailingCheckpointStore;
 
-    impl crate::helpers::offset_store::OffsetStore for FailingCheckpointStore {
+    impl crate::helpers::resume_overlay::ResumeOverlay for FailingCheckpointStore {
         fn get_bytes(&self, _sk: &str) -> Result<Option<Vec<u8>>, String> {
             Err("checkpoint store down".into())
         }
@@ -824,9 +804,9 @@ mod tests {
             _epoch: u64,
             _seq: u64,
             _payload_sha256: &str,
-            _mode: mfd_lease::PublishMode,
-        ) -> Result<(), mfd_lease::OffsetPublishError> {
-            Err(mfd_lease::OffsetPublishError::Transient(
+            _mode: mfd_identity::PublishMode,
+        ) -> Result<(), mfd_identity::OffsetPublishError> {
+            Err(mfd_identity::OffsetPublishError::Transient(
                 "checkpoint store down".into(),
             ))
         }
@@ -1099,7 +1079,6 @@ mod tests {
             root.path(),
             crate::helpers::wal_storage::ManifoldStore {
                 kind: crate::helpers::wal_storage::ManifoldStoreKind::SlateDb,
-                name: None,
                 uri: None,
                 endpoint: None,
                 region: None,

@@ -225,13 +225,20 @@ def test_unknown_plugin_kind_is_rejected_on_save(tmp_path):
         "pipelines:\n  p:\n    stats:\n      enabeld: true\n",
         "pipelines:\n  p:\n    semantic_layer:\n      llm_enabeld: true\n",
         "dbt:\n  target_schmea: x\n",
-        "mfd:\n  store:\n    type: sled\n    nmae: t\n",
+        "mfd:\n  store:\n    type: fjall\n    nmae: t\n",
     ],
 )
 def test_unknown_nested_keys_are_rejected(tmp_path, body):
     path = tmp_path / "mfd.yml"
     path.write_text(body)
     with pytest.raises(ValueError, match="unknown field"):
+        Config.load(path)
+
+
+def test_leftover_store_type_sled_is_rejected(tmp_path):
+    path = tmp_path / "mfd.yml"
+    path.write_text("mfd:\n  store:\n    type: sled\n")
+    with pytest.raises(ValueError):
         Config.load(path)
 
 

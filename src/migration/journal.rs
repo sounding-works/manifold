@@ -209,7 +209,7 @@ mod tests {
         assert!(prod.contains("ManifoldStore"));
         assert!(prod.contains("ManifoldStoreRead"));
         assert!(prod.contains("StoreFamily::Journal"));
-        assert!(!prod.contains("OffsetStore"));
+        assert!(!prod.contains("ResumeOverlay"));
         assert!(!prod.contains("get_journal"));
         assert!(!prod.contains("fetch_and_update_journal"));
     }

@@ -206,10 +206,10 @@ mod tests {
     async fn disk_handle(dir: &Path) -> Arc<PipelineWalHandle> {
         let fence = mfd_wal_catalog::CatalogFence::local();
         let handle = PipelineWalHandle::new(
-            mfd_lease::PipelineKey::new("t", "w", "p").unwrap(),
-            mfd_lease::PipelinePaths::disk(dir),
+            mfd_identity::PipelineKey::new("t", "w", "p").unwrap(),
+            mfd_identity::PipelinePaths::disk(dir),
             crate::buffer::wal_handle::memory_catalog_for_test(fence),
-            crate::helpers::offset_store::memory_offset_store(),
+            crate::helpers::resume_overlay::memory_resume_overlay(),
             fence,
         );
         let batch = RecordBatch::try_new(
@@ -291,6 +291,103 @@ mod tests {
 
         rewrite_live_wal(&config, &handle, "trips", &rename_price(), 0).unwrap();
         assert_eq!(handle.live_disk_payload_paths().unwrap()[0], after);
+    }
+
+    fn drop_extra() -> CanonicalAlter {
+        CanonicalAlter::Drop {
+            column: AlterColumn {
+                name: OutputName::parse_sql(FlattenMode::Nested, "extra").unwrap(),
+                id: 8,
+                ty: ManifoldDataType::Long,
+            },
+        }
+    }
+
+    async fn disk_handle_two_fields(dir: &Path) -> Arc<PipelineWalHandle> {
+        let fence = mfd_wal_catalog::CatalogFence::local();
+        let handle = PipelineWalHandle::new(
+            mfd_identity::PipelineKey::new("t", "w", "p").unwrap(),
+            mfd_identity::PipelinePaths::disk(dir),
+            crate::buffer::wal_handle::memory_catalog_for_test(fence),
+            crate::helpers::resume_overlay::memory_resume_overlay(),
+            fence,
+        );
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("price", DataType::Int64, true),
+                Field::new("extra", DataType::Int64, true),
+            ])),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2])),
+                Arc::new(Int64Array::from(vec![3, 4])),
+            ],
+        )
+        .unwrap();
+        let key = PartitionKey {
+            sink_ref: "data_outputs.test".into(),
+            namespace: "trips".into(),
+            partition: String::new(),
+            time: Some(0),
+            schema_fingerprint: "schema".into(),
+        };
+        handle
+            .persist_segment(
+                "t1",
+                &HashMap::new(),
+                &HashMap::from([(key, WalPayload::Arrow(vec![batch]))]),
+                &HashMap::new(),
+                &HashMap::new(),
+                &HashMap::new(),
+                SystemTime::UNIX_EPOCH,
+            )
+            .await
+            .unwrap();
+        handle
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn rewrite_keeps_slice_identity_when_payload_layout_changes() {
+        use crate::wal_slice_ref::WalSliceRef;
+        let dir = tempfile::tempdir().unwrap();
+        let handle = disk_handle_two_fields(dir.path()).await;
+        let row = handle.live_segment_rows().unwrap().remove(0);
+        let before = handle.load_or_build_index_meta(&row).unwrap();
+        let identity = WalSliceRef::try_from_parts(
+            row.segment_id.as_str(),
+            before.index[0].slice_ordinal as u64,
+        )
+        .unwrap();
+        let before_start = before.index[0].start;
+        let before_len = before.index[0].len;
+        let before_path = handle.live_disk_payload_paths().unwrap()[0].clone();
+
+        rewrite_live_wal(
+            &Config::new().bind_pipeline("p"),
+            &handle,
+            "trips",
+            &drop_extra(),
+            0,
+        )
+        .unwrap();
+
+        let after_row = handle.live_segment_rows().unwrap().remove(0);
+        let after = handle.load_or_build_index_meta(&after_row).unwrap();
+        let after_path = handle.live_disk_payload_paths().unwrap()[0].clone();
+        assert_eq!(after_row.segment_id, row.segment_id);
+        assert_ne!(after_path, before_path);
+        assert_ne!(
+            (after.index[0].start, after.index[0].len),
+            (before_start, before_len)
+        );
+        assert_eq!(
+            WalSliceRef::try_from_parts(
+                after_row.segment_id.as_str(),
+                after.index[0].slice_ordinal as u64,
+            )
+            .unwrap(),
+            identity
+        );
     }
 
     #[tokio::test]

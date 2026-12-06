@@ -1,6 +1,6 @@
 //! Logical tenant for Flight SQL sessions.
 
-use mfd_lease::PathError;
+use mfd_identity::PathError;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TenantScope {
@@ -12,12 +12,12 @@ impl TenantScope {
     pub fn new(tenant: impl Into<String>, workspace: impl Into<String>) -> Result<Self, PathError> {
         let tenant = tenant.into();
         let workspace = workspace.into();
-        mfd_lease::validate_path_component(&tenant)?;
-        mfd_lease::validate_path_component(&workspace)?;
+        mfd_identity::validate_path_component(&tenant)?;
+        mfd_identity::validate_path_component(&workspace)?;
         Ok(Self { tenant, workspace })
     }
 
-    pub fn matches_pipeline(&self, key: &mfd_lease::PipelineKey) -> bool {
+    pub fn matches_pipeline(&self, key: &mfd_identity::PipelineKey) -> bool {
         key.tenant() == self.tenant && key.workspace() == self.workspace
     }
 

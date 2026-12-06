@@ -1,5 +1,5 @@
 [package]
-name = "mfd-lease"
+name = "mfd-identity"
 version = "0.1.0"
 edition = "2021"
 publish = false

@@ -13,6 +13,7 @@ pub trait WalCatalogRead: Send + Sync {
         after: Option<&CatalogKey>,
         limit: usize,
     ) -> Result<Vec<(CatalogKey, CatalogRow)>, CatalogError>;
+    fn catalog_sk_prefix_occupied(&self, sk_prefix: &str) -> Result<bool, CatalogError>;
 }
 
 pub trait WalCatalogStore: WalCatalogRead {
@@ -38,6 +39,10 @@ impl<T: WalCatalogRead + ?Sized> WalCatalogRead for Arc<T> {
         limit: usize,
     ) -> Result<Vec<(CatalogKey, CatalogRow)>, CatalogError> {
         (**self).query_prefix(prefix, after, limit)
+    }
+
+    fn catalog_sk_prefix_occupied(&self, sk_prefix: &str) -> Result<bool, CatalogError> {
+        (**self).catalog_sk_prefix_occupied(sk_prefix)
     }
 }
 

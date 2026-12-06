@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
-use mfd_lease::PipelineKey;
+use mfd_identity::PipelineKey;
 
 /// Upper bound an ALTER waits for in-flight work to drain.
 const DRAIN_CEILING: Duration = Duration::from_secs(600);

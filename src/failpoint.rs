@@ -9,7 +9,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use mfd_lease::DurableError;
+use mfd_identity::DurableError;
 
 pub const BEFORE_CATALOG_COMMIT: &str = "before_catalog_commit";
 pub const AFTER_CATALOG_COMMIT: &str = "after_catalog_commit";

@@ -10,7 +10,7 @@ use crate::buffer::segment_file::{
 };
 use crate::buffer::wal_handle::memory_catalog_for_test;
 use crate::plugins::source_contract::WritePolicy;
-use mfd_lease::{PipelineKey, PipelinePaths};
+use mfd_identity::{PipelineKey, PipelinePaths};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
@@ -214,7 +214,7 @@ fn a_per_sink_namespace_hard_cap_holds() {
 
 #[test]
 fn a_slice_bitmap_partial_done_blocks_reclaim() {
-    use mfd_lease::{LeaseEpoch, SegmentId};
+    use mfd_identity::{CatalogEpoch, SegmentId};
     use mfd_wal_catalog::{
         CatalogKey, CatalogRow, CatalogSeq, CatalogTxn, PayloadLocation, PutCond, SegmentRow,
         SliceBitmap,
@@ -228,15 +228,15 @@ fn a_slice_bitmap_partial_done_blocks_reclaim() {
         "reclaim_fully_done_before skips unless all_done"
     );
 
-    use crate::helpers::offset_store::{memory_offset_store, StoreOffsetStore};
+    use crate::helpers::resume_overlay::{memory_resume_overlay, StoreResumeOverlay};
     use std::sync::Arc;
     let dir = tempfile::tempdir().unwrap();
     let key = PipelineKey::new("t", "w", "partial-reclaim").unwrap();
     let paths = PipelinePaths::disk(dir.path());
     let fence = mfd_wal_catalog::CatalogFence::local();
     let catalog = memory_catalog_for_test(fence);
-    let offsets: Arc<dyn crate::helpers::offset_store::OffsetStore> =
-        crate::helpers::offset_store::memory_offset_store();
+    let offsets: Arc<dyn crate::helpers::resume_overlay::ResumeOverlay> =
+        crate::helpers::resume_overlay::memory_resume_overlay();
     let handle =
         crate::buffer::wal_handle::PipelineWalHandle::new(key, paths, catalog, offsets, fence);
     let mut bits = SliceBitmap::new(2);
@@ -257,7 +257,7 @@ fn a_slice_bitmap_partial_done_blocks_reclaim() {
             done: bits,
             offsets: vec![],
             checkpoints: vec![],
-            epoch: LeaseEpoch::new(1),
+            epoch: CatalogEpoch::new(1),
             version: 0,
         }),
         PutCond::NotExists,
@@ -300,5 +300,36 @@ fn a_compaction_sent_fence() {
         plan_group(&mut index, 1_000, 10_000),
         0,
         "Sent compaction must fence overlapping slices"
+    );
+}
+
+#[test]
+fn a_compaction_sent_fence_survives_payload_rewrite() {
+    let original = tiny_slice("seg-a", 0, 500);
+    let mut txn = CompactionTransaction::new(
+        "sink.a".into(),
+        "ns".into(),
+        "v1".into(),
+        WritePolicy::Append,
+        SinkWriteSemantics::AtLeastOnce,
+        vec![original.wal_ref.clone()],
+        "out.parquet".into(),
+    );
+    txn.state = CompactionTransactionState::Sent;
+    let mut index = CompactionIndex::default();
+    index.install_manifests(vec![txn]);
+    let mut rewritten = tiny_slice("seg-a", 0, 200);
+    rewritten.wal_ref.source = SegmentSourceDescriptor::Disk {
+        path: PathBuf::from("/tmp/alter-0/seg-a.seg"),
+    };
+    rewritten.wal_ref.len = 200;
+    rewritten.wal_ref.key.schema_fingerprint = "v2".into();
+    rewritten.group_key.schema_fingerprint = "v2".into();
+    rewritten.id = CompactionSliceId::from_wal_ref(&rewritten.wal_ref);
+    index.register_segment("seg-a", vec![rewritten], 100, 10_000, 1_000);
+    assert_eq!(
+        plan_group(&mut index, 1_000, 10_000),
+        0,
+        "Sent fence is (segment_id, ordinal); payload path/len/schema are not identity"
     );
 }

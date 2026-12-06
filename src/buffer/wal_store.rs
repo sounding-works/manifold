@@ -48,7 +48,7 @@ fn ingest_primary_handle(config: &Config) -> Option<std::sync::Arc<PipelineWalHa
         return None;
     }
     let key =
-        mfd_lease::PipelineKey::new(config.get_tenant(), config.get_workspace_name(), pipeline)
+        mfd_identity::PipelineKey::new(config.get_tenant(), config.get_workspace_name(), pipeline)
             .ok()?;
     wal_handle::wal_handle_for(&key)
 }
@@ -112,7 +112,7 @@ pub async fn persist_snapshot(
                 part_meta_blobs,
                 created_at,
             )?;
-            let id = mfd_lease::SegmentId::new(snapshot_id)
+            let id = mfd_identity::SegmentId::new(snapshot_id)
                 .map_err(|err| io::Error::other(err.to_string()))?;
             let existing = handle
                 .catalog()
@@ -217,9 +217,9 @@ pub fn ensure_disk_wal_handle(
         ));
     }
     let key =
-        mfd_lease::PipelineKey::new(config.get_tenant(), config.get_workspace_name(), pipeline)
+        mfd_identity::PipelineKey::new(config.get_tenant(), config.get_workspace_name(), pipeline)
             .map_err(|err| io::Error::other(err.to_string()))?;
-    let paths = mfd_lease::PipelinePaths::disk(std::path::Path::new(&config.get_data_dir()));
+    let paths = mfd_identity::PipelinePaths::disk(std::path::Path::new(&config.get_data_dir()));
     let fence = mfd_wal_catalog::CatalogFence::local();
     let catalog =
         crate::pipeline_backend::open_wal_catalog_for_config(config, Some(offsets.as_ref()), fence)
@@ -241,7 +241,7 @@ pub fn open_query_wal_reader(config: &Config) -> io::Result<WalCatalogReader> {
             "query WAL catalog requires a pipeline name",
         ));
     }
-    let key = mfd_lease::PipelineKey::new(
+    let key = mfd_identity::PipelineKey::new(
         config.get_tenant(),
         config.get_workspace_name(),
         pipeline.as_str(),
@@ -327,8 +327,8 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn open_query_wal_reader_pins_while_writer_holds_lock() {
-        use serde_json::json;
         use mfd_wal_catalog::{KvOp, ManifoldStore, StoreFamily};
+        use serde_json::json;
 
         crate::helpers::offsets::reset_live_kv();
         crate::buffer::wal_reader::clear_query_readers();
@@ -408,9 +408,9 @@ mod tests {
             PipelineWalHandle,
         };
         use crate::buffer::wal_reader::{clear_query_readers, wal_reader_for};
-        use crate::helpers::offset_store::{memory_offset_store, OffsetStore};
+        use crate::helpers::resume_overlay::{memory_resume_overlay, ResumeOverlay};
+        use mfd_identity::{PipelineKey, PipelinePaths};
         use serde_json::json;
-        use mfd_lease::{PipelineKey, PipelinePaths};
 
         let dir = tempfile::tempdir().unwrap();
         let key = PipelineKey::new("ten-reuse", "ws-reuse", "orders").unwrap();
@@ -419,8 +419,8 @@ mod tests {
         let paths = PipelinePaths::disk(dir.path());
         let fence = mfd_wal_catalog::CatalogFence::local();
         let catalog = memory_catalog_for_test(fence);
-        let offsets: Arc<dyn OffsetStore> =
-            Arc::new(crate::helpers::offset_store::memory_offset_store());
+        let offsets: Arc<dyn ResumeOverlay> =
+            Arc::new(crate::helpers::resume_overlay::memory_resume_overlay());
         let handle = PipelineWalHandle::new(key.clone(), paths, catalog, offsets, fence);
         install_wal_handle(handle);
         let config: Config = serde_json::from_value(json!({

@@ -10,7 +10,7 @@ use mfd_runtime_sdk::plugins::alter_ddl::{
     PublishedBatchColumns,
 };
 use mfd_runtime_sdk::plugins::DataSink;
-use mfd_runtime_sdk::sink_compat::BufferChunker;
+use mfd_runtime_sdk::BufferChunker;
 use mfd_runtime_sdk::ManifoldConfig;
 use once_cell::sync::Lazy;
 use serde_derive::Deserialize;

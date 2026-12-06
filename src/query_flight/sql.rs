@@ -1,4 +1,4 @@
-use mfd_lease::DurableError;
+use mfd_identity::DurableError;
 
 const DDL_VERBS: &[&str] = &[
     "INSERT", "UPDATE", "DELETE", "CREATE", "DROP", "ALTER", "MERGE",

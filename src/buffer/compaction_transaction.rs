@@ -138,6 +138,7 @@ impl WalPartRef {
             time: self.key.time,
             schema_fingerprint: self.key.schema_fingerprint.clone(),
             cdc_meta_hash: self.cdc_meta_hash,
+            ordinal: self.ordinal,
         }
     }
 }

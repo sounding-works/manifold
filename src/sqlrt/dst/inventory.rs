@@ -1,17 +1,18 @@
 use crate::buffer::compaction_progress::GroupedCompactionPhase;
-use crate::buffer::wal_catalog_import::gc_orphan_payloads;
+use crate::buffer::wal_gc::gc_orphan_payloads;
 use crate::buffer::wal_handle::memory_catalog_for_test;
-use crate::helpers::offset_store::{memory_offset_store, StoreOffsetStore};
 use crate::helpers::offsets::{
     OffsetKey, OffsetTypes, RuntimeOffsetOperation, RuntimeOffsetRpcRequest,
 };
-use crate::ingest::exact_arrow::is_exact_arrow_eligible;
+use crate::helpers::resume_overlay::{memory_resume_overlay, StoreResumeOverlay};
+use crate::ingest::exact_arrow::plan_for_namespace;
 use crate::runtime_plugins::protocol::{
     HostFrame, PluginFrame, RuntimeExecutionContext, RuntimeExecutionMode,
     RuntimeSchemaRefreshRequest, RuntimeSourceConfig, SchemaDelta, SourceStartRequest,
 };
 use crate::runtime_plugins::wire::decode_payload;
-use mfd_lease::{PipelineKey, PipelinePaths};
+use arrow::datatypes::{DataType, Field, Schema};
+use mfd_identity::{PipelineKey, PipelinePaths};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -22,8 +23,8 @@ fn a_orphan_gc() {
     let paths = PipelinePaths::disk(dir.path());
     let fence = mfd_wal_catalog::CatalogFence::local();
     let catalog = memory_catalog_for_test(fence);
-    let offsets: Arc<dyn crate::helpers::offset_store::OffsetStore> =
-        crate::helpers::offset_store::memory_offset_store();
+    let offsets: Arc<dyn crate::helpers::resume_overlay::ResumeOverlay> =
+        crate::helpers::resume_overlay::memory_resume_overlay();
     let handle =
         crate::buffer::wal_handle::PipelineWalHandle::new(key, paths, catalog, offsets, fence);
     std::fs::create_dir_all(handle.paths().segs.as_path()).unwrap();
@@ -40,8 +41,8 @@ fn a_quarantine_dir_without_handle() {
     let paths = PipelinePaths::disk(dir.path());
     let fence = mfd_wal_catalog::CatalogFence::local();
     let catalog = memory_catalog_for_test(fence);
-    let offsets: Arc<dyn crate::helpers::offset_store::OffsetStore> =
-        crate::helpers::offset_store::memory_offset_store();
+    let offsets: Arc<dyn crate::helpers::resume_overlay::ResumeOverlay> =
+        crate::helpers::resume_overlay::memory_resume_overlay();
     let handle =
         crate::buffer::wal_handle::PipelineWalHandle::new(key, paths, catalog, offsets, fence);
     let qdir = handle.paths().root.join("segment_buffer/quarantine");
@@ -170,7 +171,8 @@ fn e_exact_arrow_eligible() {
         "id".into(),
         crate::discover::Metadata::new_with_type(crate::discover::ManifoldDataType::Integer, "id"),
     );
-    assert!(is_exact_arrow_eligible(&fields, false));
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, true)]));
+    assert!(plan_for_namespace(&fields, false, schema).is_some());
 }
 
 #[test]
@@ -180,7 +182,11 @@ fn e_exact_arrow_flatten_fallback() {
         "id".into(),
         crate::discover::Metadata::new_with_type(crate::discover::ManifoldDataType::Integer, "id"),
     );
-    assert!(!is_exact_arrow_eligible(&fields, true));
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, true)]));
+    assert!(
+        plan_for_namespace(&fields, true, schema).is_some(),
+        "flatten_events is a source transform; a flat dest schema must still Exact Arrow"
+    );
 }
 
 #[test]
@@ -195,7 +201,34 @@ fn e_exact_arrow_nested_ineligible() {
     );
     let mut fields = HashMap::new();
     fields.insert("address".into(), nested);
-    assert!(!is_exact_arrow_eligible(&fields, false));
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "address",
+        DataType::Utf8,
+        true,
+    )]));
+    assert!(plan_for_namespace(&fields, false, schema).is_none());
+}
+
+#[test]
+fn e_exact_arrow_plans_from_published_dest() {
+    let src = include_str!("../../ingest/exact_arrow.rs");
+    let prod = src
+        .split("#[cfg(test)]")
+        .next()
+        .expect("production exact_arrow");
+    assert!(
+        prod.contains("published_output_metadata"),
+        "Exact Arrow cache miss must use the same published dest as ARROW_SCHEMA"
+    );
+    assert!(prod.contains("fn plan_from_published"));
+    assert!(
+        !prod.contains("dest_fields_for_exact_plan"),
+        "MUST NOT flatten output() a second time into a parallel dest map"
+    );
+    assert!(
+        !prod.contains("fn is_exact_arrow_eligible"),
+        "eligibility is plan_from_published, not a second source-tree walker"
+    );
 }
 
 #[test]
@@ -205,7 +238,9 @@ fn e_exact_arrow_cdc_batches_use_exact_path() {
         .split("#[cfg(test)]\nmod cdc_sidecar_tests")
         .next()
         .expect("production ingest_work");
-    let start = prod.find("if use_exact_arrow {").expect("exact Arrow gate");
+    let start = prod
+        .find("let mut used_exact_arrow = false;")
+        .expect("exact Arrow gate");
     let arm = prod[start..]
         .split("if used_exact_arrow {")
         .next()
@@ -224,6 +259,77 @@ fn e_exact_arrow_cdc_batches_use_exact_path() {
     );
 }
 
+#[test]
+fn e_exact_arrow_miss_fast_ingest_then_slow() {
+    let src = include_str!("../../ingest_work.rs");
+    let prod = src
+        .split("#[cfg(test)]\nmod cdc_sidecar_tests")
+        .next()
+        .expect("production ingest_work");
+    let start = prod
+        .find("if used_exact_arrow {")
+        .expect("exact Arrow miss arm");
+    let miss = &prod[start..];
+    let miss = miss
+        .split("if Config::debug_enabled()")
+        .next()
+        .expect("miss arm end");
+    let fast = miss.find("fast_path_ingest").expect("fast ingest coerce");
+    let slow = miss
+        .find("slow_ingest_blocking")
+        .expect("slow ingest evolution");
+    assert!(
+        fast < slow,
+        "Exact Arrow miss must fast-ingest coerce before slow evolution"
+    );
+    assert!(
+        !miss.contains("if let Err(e) = slow_result"),
+        "slow ingest Ok JSON is the Exact Arrow retry payload, not discarded"
+    );
+    assert!(
+        !miss.contains("enqueue_legacy_record"),
+        "fast ingest is coerce; Exact Arrow remains the only WAL encoder"
+    );
+}
+
+#[test]
+fn e_wal_slice_ref_is_segment_ordinal() {
+    let wal_slice = include_str!("../../wal_slice_ref.rs");
+    assert!(
+        wal_slice.contains("pub ordinal: u64"),
+        "Iceberg E identity is (segment_id, ordinal)"
+    );
+    assert!(
+        !wal_slice.contains("pub start: u64"),
+        "payload start is catalog layout, not WalSliceRef identity"
+    );
+    let compact = include_str!("../../buffer/compaction_index.rs");
+    let id = compact
+        .split("pub(crate) struct CompactionSliceId")
+        .nth(1)
+        .and_then(|rest| rest.split("impl CompactionSliceId").next())
+        .expect("CompactionSliceId");
+    assert!(
+        id.contains("pub ordinal: u32"),
+        "compact slice id is (segment_id, ordinal)"
+    );
+    assert!(
+        !id.contains("source_id") && !id.contains("pub start:") && !id.contains("pub len:"),
+        "payload path/start/len are not compact identity"
+    );
+    let resume = include_str!("../../buffer/ingest_buffer.rs");
+    assert!(
+        resume.contains("idx.slice_ordinal == wal_ref.ordinal"),
+        "manifest resume finds the slice by ordinal after rewrite"
+    );
+    assert!(
+        !resume.contains(
+            "idx.start == wal_ref.start && idx.len == wal_ref.len && idx.key == wal_ref.key"
+        ),
+        "start/len/key change on ALTER rewrite; they are not resume identity"
+    );
+}
+
 fn wal_handle(
     dir: &std::path::Path,
     pipeline: &str,
@@ -235,8 +341,8 @@ fn wal_handle(
     let paths = PipelinePaths::disk(dir);
     let fence = mfd_wal_catalog::CatalogFence::local();
     let catalog = memory_catalog_for_test(fence);
-    let offsets: Arc<dyn crate::helpers::offset_store::OffsetStore> =
-        crate::helpers::offset_store::memory_offset_store();
+    let offsets: Arc<dyn crate::helpers::resume_overlay::ResumeOverlay> =
+        crate::helpers::resume_overlay::memory_resume_overlay();
     let handle =
         crate::buffer::wal_handle::PipelineWalHandle::new(key, paths, catalog, offsets, fence);
     (handle, fence)
@@ -251,7 +357,7 @@ fn a_payload_unreadable() {
     let path = handle.paths().segs.join("gone.seg");
     std::fs::write(&path, b"not-segf").unwrap();
     let row = mfd_wal_catalog::SegmentRow {
-        segment_id: mfd_lease::SegmentId::new("gone").unwrap(),
+        segment_id: mfd_identity::SegmentId::new("gone").unwrap(),
         seq: mfd_wal_catalog::CatalogSeq::new(1),
         location: mfd_wal_catalog::PayloadLocation::Disk {
             path: path.to_string_lossy().into_owned(),
@@ -280,7 +386,7 @@ fn c_complete_slices_and_reclaim() {
     crate::processor::reset_reclaim_hold();
     let dir = tempfile::tempdir().unwrap();
     let (handle, fence) = wal_handle(dir.path(), "complete-reclaim");
-    let id = mfd_lease::SegmentId::new("done-seg").unwrap();
+    let id = mfd_identity::SegmentId::new("done-seg").unwrap();
     let row = mfd_wal_catalog::SegmentRow {
         segment_id: id.clone(),
         seq: mfd_wal_catalog::CatalogSeq::new(1),

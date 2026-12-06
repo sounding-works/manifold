@@ -6,7 +6,7 @@ use crate::serdes::copy::CopyWalRecord;
 use arrow::array::RecordBatch;
 use arrow::ipc::writer::{IpcWriteOptions, StreamWriter};
 use bincode;
-use flate2::read::{GzDecoder, MultiGzDecoder};
+use flate2::read::MultiGzDecoder;
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use serde_derive::{Deserialize, Serialize};
@@ -21,11 +21,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::SystemTime;
 use std::{fs, io};
 
-/// Arrow IPC PART (SEGF v3 payload and v4 codec 0).
+/// Arrow IPC PART (SEGF v4 codec 0).
 pub const PART_CODEC_ARROW: u8 = 0;
 /// Concatenated gzip members, each bincode `Vec<CopyFrame>` (v4 codec 2).
 pub const PART_CODEC_COPY_CHUNKED: u8 = 2;
-const SEGF_VERSION_V3: u32 = 3;
 
 pub fn is_copy_codec(codec: u8) -> bool {
     codec == PART_CODEC_COPY_CHUNKED
@@ -136,7 +135,7 @@ impl WalPayload {
 }
 
 fn accepted_segf_version(version: u32) -> bool {
-    version == SEGF_VERSION_V3 || version == VERSION
+    version == VERSION
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq, Ord, PartialOrd, Hash)]
@@ -152,7 +151,7 @@ const MAGIC: &[u8; 4] = b"SEGF";
 const PART: &[u8; 4] = b"PART";
 const FOOT: &[u8; 4] = b"FOOT";
 /// Segment format version. v4 writes a PART `codec` u8 before `data_len`.
-/// v3 (Arrow IPC, no codec byte) remains readable.
+/// v3 bytes fail closed.
 const VERSION: u32 = 4;
 const FOOTER_LEN: usize = 4 + 4 + 32;
 
@@ -197,7 +196,7 @@ pub struct SegmentPartitionIndexEntry {
     pub part_meta_start: u64,
     pub part_meta_len: u64,
     pub part_meta_summary: SegmentPartMetaSummary,
-    /// `PART_CODEC_ARROW` or `PART_CODEC_COPY_CHUNKED`. v3 segments are Arrow.
+    /// `PART_CODEC_ARROW` or `PART_CODEC_COPY_CHUNKED`.
     pub codec: u8,
     pub start: u64,
     pub len: u64,
@@ -214,7 +213,7 @@ pub struct SegmentFileMetadata {
     pub body_sha256: [u8; 32],
 }
 
-/// Encoded SEGF body plus FOOT. Offsets live in the body; SEGC is a sibling object.
+/// Encoded SEGF body plus FOOT. Offsets live in the catalog index.
 pub struct EncodedSnapshot {
     pub bytes: Vec<u8>,
     pub meta: SegmentFileMetadata,
@@ -316,7 +315,7 @@ fn read_part_codec_and_len<R: Read>(reader: &mut R, version: u32) -> io::Result<
         PART_CODEC_ARROW
     };
     if codec != PART_CODEC_ARROW && !is_copy_codec(codec) {
-        return Err(invalid_data(format!("unknown WAL PART codec {codec}")));
+        return Err(invalid_data(format!("unsupported copy WAL codec {codec}")));
     }
     let mut len_buf = [0u8; 8];
     reader.read_exact(&mut len_buf)?;
@@ -427,7 +426,6 @@ pub fn decode_copy_part(codec: u8, bytes: &[u8]) -> io::Result<Vec<CopyWalRecord
 pub fn decode_copy_part_payload(codec: u8, bytes: &[u8]) -> io::Result<CopyPartDecode> {
     let mut raw = Vec::new();
     match codec {
-        1 => Err(invalid_data("copy WAL codec 1 is not replayed")),
         PART_CODEC_COPY_CHUNKED => {
             MultiGzDecoder::new(bytes).read_to_end(&mut raw)?;
             let mut cursor = Cursor::new(raw.as_slice());
@@ -473,7 +471,7 @@ pub fn decode_copy_part_payload(codec: u8, bytes: &[u8]) -> io::Result<CopyPartD
                 Ok(CopyPartDecode::Records(records))
             }
         }
-        other => Err(invalid_data(format!("not a copy WAL PART codec {other}"))),
+        other => Err(invalid_data(format!("unsupported copy WAL codec {other}"))),
     }
 }
 
@@ -582,9 +580,7 @@ impl SegmentFile {
         reader.read_exact(&mut ver)?;
         let version = u32::from_le_bytes(ver);
         if !accepted_segf_version(version) {
-            return Err(invalid_data(format!(
-                "Compactor: read refused version={version}"
-            )));
+            return Err(invalid_data(format!("unsupported SEGF version {version}")));
         }
         let mut created = [0u8; 8];
         reader.read_exact(&mut created)?;
@@ -981,7 +977,7 @@ impl SegmentFile {
         if !accepted_segf_version(version) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("read_part_meta_blobs: refused version={}", version),
+                format!("unsupported SEGF version {version}"),
             ));
         }
 
@@ -1480,11 +1476,16 @@ mod tests_wal_writer {
     }
 
     #[test]
-    fn copy_codec_1_is_not_replayed() {
-        let err = decode_copy_part(1, b"leftover").unwrap_err();
+    fn copy_codec_1_is_unsupported() {
+        let err1 = decode_copy_part(1, b"leftover").unwrap_err();
+        let err3 = decode_copy_part(3, b"leftover").unwrap_err();
         assert!(
-            err.to_string().contains("copy WAL codec 1 is not replayed"),
-            "{err}"
+            err1.to_string().contains("unsupported copy WAL codec"),
+            "{err1}"
+        );
+        assert!(
+            err3.to_string().contains("unsupported copy WAL codec"),
+            "{err3}"
         );
         assert!(decode_copy_part(PART_CODEC_ARROW, b"leftover").is_err());
     }
@@ -1558,7 +1559,7 @@ mod tests_wal_writer {
     }
 
     #[test]
-    fn v3_arrow_segment_still_reads() {
+    fn v3_arrow_segment_fails_closed() {
         let dir = temp_dir();
         let path = dir.join("legacy.seg");
         let key = PartitionKey {
@@ -1570,7 +1571,7 @@ mod tests_wal_writer {
         };
         let mut file = Cursor::new(Vec::new());
         file.write_all(MAGIC).unwrap();
-        file.write_all(&SEGF_VERSION_V3.to_le_bytes()).unwrap();
+        file.write_all(&3u32.to_le_bytes()).unwrap();
         file.write_all(&0u64.to_le_bytes()).unwrap();
         let offsets =
             bincode::serialize(&HashMap::<crate::helpers::offsets::OffsetKey, u64>::new()).unwrap();
@@ -1606,9 +1607,11 @@ mod tests_wal_writer {
         file.write_all(&1u32.to_le_bytes()).unwrap();
         file.write_all(&digest).unwrap();
         fs::write(&path, file.into_inner()).unwrap();
-        let meta = SegmentFile::read_metadata_from_bytes(&fs::read(&path).unwrap()).unwrap();
-        assert_eq!(meta.num_partitions, 1);
-        assert_eq!(meta.index[0].codec, PART_CODEC_ARROW);
+        let err = SegmentFile::read_metadata_from_bytes(&fs::read(&path).unwrap()).unwrap_err();
+        assert!(
+            err.to_string().contains("unsupported SEGF version"),
+            "{err}"
+        );
     }
 
     #[test]

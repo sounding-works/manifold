@@ -25,7 +25,7 @@ When the same setting can come from more than one place, Mfd resolves it like th
 |---|---|
 | Pipeline settings such as `buffer_threshold_bytes`, `data_dir`, `sync_frequency_seconds`, and `transform.*` | `mfd.yml` pipeline key → environment variable → built-in default |
 | `mfd.workspace`, `mfd.tenant`, `mfd.mfd_s3_bucket`, `mfd.mfd_el_storage_mode`, `mfd.perf_profile`, `mfd.telemetry` | `mfd.yml` → environment variable → built-in default. `--log perf` also turns `perf_profile` on. CI still posts telemetry as `origin=ci`. |
-| `mfd.wal_s3_bucket`, `mfd.store.type` | `mfd.yml` → CLI flag → environment variable → built-in default. Leftover `store.name` in YAML is ignored. |
+| `mfd.wal_s3_bucket`, `mfd.store.type` | `mfd.yml` → CLI flag → environment variable → built-in default. Unknown store keys such as `name` are a load error. |
 | `WAL_STORAGE` | `--wal-storage` flag → `WAL_STORAGE` environment variable → `disk` |
 | Which config file to read | `--config` → `SKIPPR_CONFIG_FILE` → `./mfd.yml` and the other default names |
 | Which pipeline to run | `--pipeline` → `PIPELINE_NAME` |

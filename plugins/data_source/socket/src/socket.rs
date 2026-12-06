@@ -14,7 +14,7 @@ use crate::serdes::input_format::InputFormat;
 use crate::RUNNING;
 use mfd_runtime_sdk::plugins::DataSource;
 use mfd_runtime_sdk::progress::OffsetKey;
-use mfd_runtime_sdk::source_compat::{submit_payload_batches, IngestBatch, SourceSyncContext};
+use mfd_runtime_sdk::{submit_payload_batches, IngestBatch, SourceSyncContext};
 
 #[derive(Debug, Deserialize, ManifoldConfig, Clone)]
 pub struct DataSourceSocketPluginConfig {

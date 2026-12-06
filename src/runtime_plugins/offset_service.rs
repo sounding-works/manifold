@@ -218,7 +218,7 @@ mod tests {
 
     #[test]
     #[serial]
-    fn dropping_offset_service_releases_sled_so_sync_can_reopen() {
+    fn dropping_offset_service_releases_store_so_sync_can_reopen() {
         let dir = tempfile::tempdir().unwrap();
         let data_dir = dir.path().join("pipeline");
         std::fs::create_dir_all(&data_dir).unwrap();
@@ -237,8 +237,9 @@ mod tests {
             std::env::remove_var("DATA_DIR");
             Config::set_evncache("DATA_DIR", "");
         }
-        reopened
-            .expect("discover-then-sync must reopen sled after the runtime offset service drops");
+        reopened.expect(
+            "discover-then-sync must reopen the store after the runtime offset service drops",
+        );
     }
 
     async fn rpc_validate_and_load(

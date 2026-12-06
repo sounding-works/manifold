@@ -1147,14 +1147,12 @@ def ingest_profile_totals(events: list[dict[str, Any]]) -> dict[str, int]:
         return {
             "exact_arrow_rows": 0,
             "exact_fallback_rows": 0,
-            "legacy_rows": 0,
             "rows": 0,
         }
     last = profiles[-1]
     return {
         "exact_arrow_rows": int(last.get("exact_arrow_rows") or 0),
         "exact_fallback_rows": int(last.get("exact_fallback_rows") or 0),
-        "legacy_rows": int(last.get("legacy_rows") or 0),
         "rows": int(last.get("rows") or 0),
     }
 
@@ -2027,7 +2025,6 @@ def report_payload(
         "bytes_per_s": (bytes_total / (elapsed / 1000.0)) if elapsed and bytes_total else 0,
         "exact_arrow_rows": profile["exact_arrow_rows"],
         "exact_fallback_rows": profile["exact_fallback_rows"],
-        "legacy_rows": profile["legacy_rows"],
         "plugin_spawn_ms": ipc.get("spawn_ms"),
         "plugin_apply_ms": ipc.get("apply_ms"),
         "wal_persist_events": len(persist),

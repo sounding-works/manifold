@@ -83,12 +83,12 @@ impl FromStr for ElStorageMode {
     }
 }
 
-/// ManifoldStore kind. Default is fjall; leftover YAML `sled` maps here. `slatedb` is explicit.
+/// ManifoldStore kind. Default is fjall. `slatedb` is explicit. `sled` is invalid (RFC 0003).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum, Deserialize, Serialize)]
 pub enum ManifoldStoreKind {
     #[default]
-    #[serde(rename = "fjall", alias = "sled")]
-    #[value(name = "fjall", alias = "sled")]
+    #[serde(rename = "fjall")]
+    #[value(name = "fjall")]
     Fjall,
     #[serde(rename = "slatedb")]
     #[value(name = "slatedb")]
@@ -101,9 +101,6 @@ pub enum ManifoldStoreKind {
 pub struct ManifoldStore {
     #[serde(rename = "type")]
     pub kind: ManifoldStoreKind,
-    /// Leftover YAML; ignored. Not a remote table.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
     /// Required when `kind` is slatedb. `file://` is dev/test; production is S3/R2.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uri: Option<String>,
@@ -122,7 +119,6 @@ impl ManifoldStore {
     pub fn fjall() -> Self {
         Self {
             kind: ManifoldStoreKind::Fjall,
-            name: None,
             uri: None,
             endpoint: None,
             region: None,
@@ -133,7 +129,6 @@ impl ManifoldStore {
     pub fn slatedb(uri: impl Into<String>) -> Self {
         Self {
             kind: ManifoldStoreKind::SlateDb,
-            name: None,
             uri: Some(uri.into()),
             endpoint: None,
             region: None,
@@ -160,7 +155,7 @@ impl FromStr for ManifoldStoreKind {
 
     fn from_str(raw: &str) -> Result<Self, Self::Err> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "" | "sled" | "fjall" => Ok(Self::Fjall),
+            "" | "fjall" => Ok(Self::Fjall),
             "slatedb" => Ok(Self::SlateDb),
             other => Err(ConfigError::InvalidManifoldStore(other.to_owned())),
         }
@@ -171,7 +166,6 @@ impl ManifoldStore {
     pub fn from_kind(kind: ManifoldStoreKind) -> Self {
         Self {
             kind,
-            name: None,
             uri: None,
             endpoint: None,
             region: None,
@@ -305,7 +299,7 @@ pub enum ConfigError {
     InvalidWalStorage(String),
     #[error("invalid mfd_el_storage_mode value '{0}'; expected local or s3")]
     InvalidElStorageMode(String),
-    #[error("invalid mfd.store.type value '{0}'; expected fjall or slatedb (leftover sled maps to fjall); dynamodb is not Manifold Store")]
+    #[error("invalid mfd.store.type value '{0}'; expected fjall or slatedb; sled and dynamodb are not Manifold Store")]
     InvalidManifoldStore(String),
     #[error("mfd.store.type=slatedb requires mfd.store.uri")]
     SlateDbUriRequired,
@@ -397,10 +391,7 @@ mod tests {
             }
         }
         assert!("dynamodb".parse::<ManifoldStoreKind>().is_err());
-        assert_eq!(
-            "sled".parse::<ManifoldStoreKind>().unwrap(),
-            ManifoldStoreKind::Fjall
-        );
+        assert!("sled".parse::<ManifoldStoreKind>().is_err());
         assert_eq!(
             "fjall".parse::<ManifoldStoreKind>().unwrap(),
             ManifoldStoreKind::Fjall
@@ -412,9 +403,9 @@ mod tests {
     }
 
     #[test]
-    fn mfd_store_yaml_sled_maps_to_fjall() {
-        let store: ManifoldStore = serde_yaml::from_str("type: sled\n").unwrap();
-        assert_eq!(store.kind, ManifoldStoreKind::Fjall);
+    fn mfd_store_yaml_sled_and_name_are_invalid() {
+        assert!(serde_yaml::from_str::<ManifoldStore>("type: sled\n").is_err());
+        assert!(serde_yaml::from_str::<ManifoldStore>("type: fjall\nname: offsets\n").is_err());
         assert!(serde_yaml::from_str::<ManifoldStore>("type: dynamodb\nname: offsets\n").is_err());
     }
 
@@ -500,15 +491,19 @@ mod tests {
         );
         assert!(
             lock.contains("not a Store trait implementation"),
-            "sled is a migrate reader, not a third trait impl"
+            "sled is not a third trait impl"
         );
         assert!(
-            lock.contains("mfd.store.type=sled after cutover maps to fjall"),
+            lock.contains("`mfd.store.type=dynamodb` and `mfd.store.type=sled` fail closed"),
             "leftover YAML sled is not a live engine choice"
         );
         assert!(
-            lock.contains("checksums differ, fail closed"),
-            "local vs S3 metadata.json conflict must be fail-closed"
+            lock.contains("Leftover `{DATA_DIR}/db` is fail-closed"),
+            "leftover sled directory is rejected"
+        );
+        assert!(
+            lock.contains("fail closed"),
+            "leftover metadata.json with empty schema must be fail-closed"
         );
         assert!(
             lock.contains("unsupported for fjall") && lock.contains("supported for slatedb"),
@@ -525,8 +520,8 @@ mod tests {
             "ManifoldStore / ManifoldStoreRead is the only live KV"
         );
         assert!(
-            lock.contains("The only `sled::open` is leftover"),
-            "sled open is migrate-only"
+            lock.contains("Callers MUST NOT `sled::open`"),
+            "sled open is gone"
         );
         assert!(
             lock.contains("StoreFamily::Journal"),
@@ -772,7 +767,7 @@ mod tests {
     }
 
     #[test]
-    fn live_kv_access_is_mfd_store_except_sled_migrate() {
+    fn live_kv_access_is_mfd_store() {
         use std::path::{Path, PathBuf};
 
         fn production_src(path: &Path) -> String {
@@ -826,14 +821,7 @@ mod tests {
         sled_opens.sort();
         builders.sort();
         slatedb_dbs.sort();
-        assert_eq!(
-            sled_opens,
-            vec![
-                "crates/mfd-wal-catalog/src/sled_migrate.rs".to_string(),
-                "src/sqlrt/dst/store.rs".to_string(),
-            ],
-            "sled::open is migrate-only (sled_migrate + DST leftover fixture): {sled_opens:?}"
-        );
+        assert!(sled_opens.is_empty(), "sled::open is gone: {sled_opens:?}");
         assert_eq!(
             builders,
             vec!["crates/mfd-wal-catalog/src/fjall_kv.rs".to_string()],

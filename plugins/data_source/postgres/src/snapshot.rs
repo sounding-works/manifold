@@ -9,7 +9,7 @@ use mfd_runtime_sdk::helpers::snapshot_chunk::{
 use mfd_runtime_sdk::helpers::sql_ident::quote_pg_ident;
 use mfd_runtime_sdk::plugins::cdc::WalRowMeta;
 use mfd_runtime_sdk::snapshot::{replicate_snapshot_meta, submit_snapshot_chunk};
-use mfd_runtime_sdk::source_compat::SourceSyncContext;
+use mfd_runtime_sdk::SourceSyncContext;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tokio_postgres::{Client, NoTls};

@@ -10,11 +10,11 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use crate::helpers::offsets::{OffsetTypes, OffsetValue};
-use mfd_lease::{decide_wal_publish, OffsetPublishError, PublishAction, PublishMode};
+use mfd_identity::{decide_wal_publish, OffsetPublishError, PublishAction, PublishMode};
 use mfd_wal_catalog::{CatalogFence, KvOp, ManifoldStore, StoreFamily};
 use zerocopy::{byteorder::U64, AsBytes, LayoutVerified};
 
-pub trait OffsetStore: Send + Sync {
+pub trait ResumeOverlay: Send + Sync {
     fn get_bytes(&self, sk: &str) -> Result<Option<Vec<u8>>, String>;
     fn get_offset(&self, namespace: &str, partition: &str) -> Result<Option<Vec<u8>>, String>;
     fn get_checkpoint(&self, key: &str) -> Result<Option<Vec<u8>>, String>;
@@ -55,7 +55,7 @@ pub fn filesize_from_offset_bytes(bytes: &[u8]) -> u64 {
 }
 
 pub fn publish_committed(
-    store: &dyn OffsetStore,
+    store: &dyn ResumeOverlay,
     offsets: &[mfd_wal_catalog::CommittedOffset],
     checkpoints: &[mfd_wal_catalog::CommittedCheckpoint],
     epoch: u64,
@@ -82,13 +82,13 @@ pub fn publish_committed(
     Ok(())
 }
 
-pub struct StoreOffsetStore {
+pub struct StoreResumeOverlay {
     store: Arc<dyn ManifoldStore>,
     fence: CatalogFence,
     live: Mutex<HashMap<String, Vec<u8>>>,
 }
 
-impl StoreOffsetStore {
+impl StoreResumeOverlay {
     pub fn new(store: Arc<dyn ManifoldStore>, fence: CatalogFence) -> Self {
         Self {
             store,
@@ -142,7 +142,7 @@ impl StoreOffsetStore {
     }
 }
 
-impl OffsetStore for StoreOffsetStore {
+impl ResumeOverlay for StoreResumeOverlay {
     fn get_bytes(&self, sk: &str) -> Result<Option<Vec<u8>>, String> {
         let live = self
             .live
@@ -259,7 +259,7 @@ impl OffsetStore for StoreOffsetStore {
     }
 }
 
-impl OffsetStore for Arc<dyn OffsetStore> {
+impl ResumeOverlay for Arc<dyn ResumeOverlay> {
     fn get_bytes(&self, sk: &str) -> Result<Option<Vec<u8>>, String> {
         (**self).get_bytes(sk)
     }
@@ -336,9 +336,9 @@ pub fn apply_offset_field(
 }
 
 #[cfg(test)]
-pub fn memory_offset_store() -> Arc<dyn OffsetStore> {
+pub fn memory_resume_overlay() -> Arc<dyn ResumeOverlay> {
     let fence = mfd_wal_catalog::CatalogFence::local();
-    Arc::new(StoreOffsetStore::new(
+    Arc::new(StoreResumeOverlay::new(
         Arc::new(mfd_wal_catalog::MemoryManifoldStore::open(fence)),
         fence,
     ))
@@ -349,9 +349,9 @@ mod tests {
     use super::*;
     use crate::helpers::offsets::OffsetKey;
 
-    fn mem_offsets() -> StoreOffsetStore {
+    fn mem_offsets() -> StoreResumeOverlay {
         let fence = mfd_wal_catalog::CatalogFence::local();
-        StoreOffsetStore::new(
+        StoreResumeOverlay::new(
             Arc::new(mfd_wal_catalog::MemoryManifoldStore::open(fence)),
             fence,
         )
@@ -360,8 +360,9 @@ mod tests {
     #[test]
     fn remember_committed_is_visible_without_family_write() {
         let fence = CatalogFence::local();
-        let kv: Arc<dyn ManifoldStore> = Arc::new(mfd_wal_catalog::MemoryManifoldStore::open(fence));
-        let store = StoreOffsetStore::new(Arc::clone(&kv), fence);
+        let kv: Arc<dyn ManifoldStore> =
+            Arc::new(mfd_wal_catalog::MemoryManifoldStore::open(fence));
+        let store = StoreResumeOverlay::new(Arc::clone(&kv), fence);
         store
             .remember_committed(
                 &[mfd_wal_catalog::CommittedOffset {
@@ -404,7 +405,7 @@ mod tests {
     #[test]
     fn store_offset_store_returns_errors_instead_of_swallowing() {
         let store = mem_offsets();
-        let sk = StoreOffsetStore::offset_key("ns", "p");
+        let sk = StoreResumeOverlay::offset_key("ns", "p");
         let bytes = apply_offset_field(None, OffsetTypes::Closed, 1, false).unwrap();
         let sha = {
             use sha2::{Digest, Sha256};
@@ -428,8 +429,9 @@ mod tests {
     #[test]
     fn reset_published_ingest_does_not_delete_journal_family() {
         let fence = CatalogFence::local();
-        let kv: Arc<dyn ManifoldStore> = Arc::new(mfd_wal_catalog::MemoryManifoldStore::open(fence));
-        let store = StoreOffsetStore::new(kv.clone(), fence);
+        let kv: Arc<dyn ManifoldStore> =
+            Arc::new(mfd_wal_catalog::MemoryManifoldStore::open(fence));
+        let store = StoreResumeOverlay::new(kv.clone(), fence);
         kv.commit(
             &[KvOp::Put {
                 key: StoreFamily::Journal.key(b"migration#ws#p"),
@@ -438,7 +440,7 @@ mod tests {
             fence,
         )
         .unwrap();
-        let sk = StoreOffsetStore::offset_key("ns", "part");
+        let sk = StoreResumeOverlay::offset_key("ns", "part");
         store
             .publish_wal_commit(&sk, b"off", 1, 1, "h", PublishMode::Fresh)
             .unwrap();
@@ -455,7 +457,7 @@ mod tests {
 
     #[test]
     fn offset_store_has_no_journal_access() {
-        let src = include_str!("offset_store.rs");
+        let src = include_str!("resume_overlay.rs");
         let prod = src.split("#[cfg(test)]").next().unwrap();
         assert!(!prod.contains("get_journal"));
         assert!(!prod.contains("fetch_and_update_journal"));
@@ -466,7 +468,7 @@ mod tests {
     #[test]
     fn store_publish_fresh_errors_on_newer_tuple_and_does_not_move_value() {
         let store = mem_offsets();
-        let sk = StoreOffsetStore::offset_key("ns", "p");
+        let sk = StoreResumeOverlay::offset_key("ns", "p");
         store
             .publish_wal_commit(&sk, b"newer", 2, 10, "h2", PublishMode::Fresh)
             .unwrap();
@@ -490,7 +492,7 @@ mod tests {
     #[test]
     fn store_publish_same_tuple_same_hash_is_idempotent() {
         let store = mem_offsets();
-        let sk = StoreOffsetStore::offset_key("ns", "p");
+        let sk = StoreResumeOverlay::offset_key("ns", "p");
         store
             .publish_wal_commit(&sk, b"v", 1, 4, "abc", PublishMode::Fresh)
             .unwrap();
@@ -507,8 +509,8 @@ mod tests {
     fn offsets_dispatch_is_the_offset_store_trait() {
         let offsets = include_str!("offsets.rs");
         assert!(
-            offsets.contains("Arc<dyn OffsetStore>"),
-            "Offsets must dispatch through dyn OffsetStore"
+            offsets.contains("Arc<dyn ResumeOverlay>"),
+            "Offsets must dispatch through dyn ResumeOverlay"
         );
         assert!(!offsets.contains(concat!("pub fn insert", "(")));
         assert!(!offsets.contains(concat!("pub fn set", "(")));
@@ -518,7 +520,7 @@ mod tests {
 
     #[test]
     fn reset_published_ingest_flushes_store() {
-        let src = include_str!("offset_store.rs");
+        let src = include_str!("resume_overlay.rs");
         assert!(
             src.contains("query_prefix(StoreFamily::Offsets.prefix()"),
             "reset must prefix-scan offsets family"

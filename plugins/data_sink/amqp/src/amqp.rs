@@ -789,6 +789,7 @@ mod tests {
             time: Some(99),
             schema_fingerprint: "schema".to_string(),
             cdc_meta_hash: Some([0xab; 32]),
+            ordinal: 0,
         }
     }
 

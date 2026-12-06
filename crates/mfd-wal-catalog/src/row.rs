@@ -1,4 +1,4 @@
-use mfd_lease::{LeaseEpoch, NodeId, SegmentId};
+use mfd_identity::{CatalogEpoch, NodeId, SegmentId};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -32,14 +32,14 @@ impl CatalogSeq {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CatalogFence {
     pub owner: NodeId,
-    pub epoch: LeaseEpoch,
+    pub epoch: CatalogEpoch,
 }
 
 impl CatalogFence {
     pub fn local() -> Self {
         Self {
             owner: NodeId::single_node(),
-            epoch: LeaseEpoch::SINGLE_NODE,
+            epoch: CatalogEpoch::SINGLE_NODE,
         }
     }
 }
@@ -116,22 +116,6 @@ impl SliceBitmap {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-/// Catalog format <= 2 only. Read by import migration; never written.
-pub struct LegacySliceRow {
-    pub segment_id: SegmentId,
-    pub ordinal: u32,
-    pub namespace: String,
-    pub partition: String,
-    pub start: u64,
-    pub len: u64,
-    pub codec: u8,
-    /// Byte range of the CDC sidecar. Zero length means append (no sidecar).
-    pub part_meta_start: u64,
-    pub part_meta_len: u64,
-    pub version: u64,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct SliceDirEntry {
     pub ordinal: u32,
     pub namespace: String,
@@ -167,7 +151,7 @@ pub struct SegmentRow {
     pub done: SliceBitmap,
     pub offsets: Vec<CommittedOffset>,
     pub checkpoints: Vec<CommittedCheckpoint>,
-    pub epoch: LeaseEpoch,
+    pub epoch: CatalogEpoch,
     pub version: u64,
 }
 
@@ -201,7 +185,7 @@ pub enum ControlBody {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ControlRow {
     pub seq: CatalogSeq,
-    pub epoch: LeaseEpoch,
+    pub epoch: CatalogEpoch,
     pub body: ControlBody,
     pub version: u64,
 }
@@ -228,8 +212,8 @@ pub struct FormatRow {
 pub enum CatalogRow {
     Segment(SegmentRow),
     Index(SegmentIndexRow),
-    /// Catalog format <= 2 only. Variant index 2 is on-disk format and MUST NOT move.
-    LegacySlice(LegacySliceRow),
+    /// Historical bincode discriminant 2. Never written. Decode is an error.
+    Reserved2,
     Compaction(CompactionRow),
     Control(ControlRow),
     Seq(SeqRow),
@@ -238,11 +222,19 @@ pub enum CatalogRow {
 
 impl CatalogRow {
     pub fn encode(&self) -> Result<Vec<u8>, CatalogError> {
+        if matches!(self, Self::Reserved2) {
+            return Err(CatalogError::UnsupportedRow);
+        }
         bincode::serialize(self).map_err(|err| CatalogError::Codec(err.to_string()))
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, CatalogError> {
-        bincode::deserialize(bytes).map_err(|err| CatalogError::Codec(err.to_string()))
+        let row: Self =
+            bincode::deserialize(bytes).map_err(|err| CatalogError::Codec(err.to_string()))?;
+        if matches!(row, Self::Reserved2) {
+            return Err(CatalogError::UnsupportedRow);
+        }
+        Ok(row)
     }
 
     pub fn sha256(bytes: &[u8]) -> [u8; 32] {
@@ -253,7 +245,7 @@ impl CatalogRow {
         match self {
             Self::Segment(row) => Some(row.version),
             Self::Index(row) => Some(row.version),
-            Self::LegacySlice(row) => Some(row.version),
+            Self::Reserved2 => None,
             Self::Compaction(row) => Some(row.version),
             Self::Control(row) => Some(row.version),
             Self::Format(row) => Some(row.row_version),
@@ -301,7 +293,7 @@ impl CatalogOp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mfd_lease::SegmentId;
+    use mfd_identity::SegmentId;
 
     #[test]
     fn slice_bitmap_or_is_idempotent_and_all_done() {
@@ -334,7 +326,7 @@ mod tests {
                 closed: 1,
             }],
             checkpoints: vec![],
-            epoch: LeaseEpoch::new(1),
+            epoch: CatalogEpoch::new(1),
             version: 0,
         });
         let bytes = row.encode().unwrap();
@@ -345,19 +337,8 @@ mod tests {
         u32::from_le_bytes(row.encode().unwrap()[..4].try_into().unwrap())
     }
 
-    fn legacy_slice_row() -> CatalogRow {
-        CatalogRow::LegacySlice(LegacySliceRow {
-            segment_id: SegmentId::new("s").unwrap(),
-            ordinal: 0,
-            namespace: "pipe".into(),
-            partition: "p".into(),
-            start: 16,
-            len: 32,
-            codec: 0,
-            part_meta_start: 8,
-            part_meta_len: 0,
-            version: 0,
-        })
+    fn reserved2_bytes() -> Vec<u8> {
+        bincode::serialize(&CatalogRow::Reserved2).unwrap()
     }
 
     #[test]
@@ -374,7 +355,7 @@ mod tests {
             done: SliceBitmap::new(1),
             offsets: vec![],
             checkpoints: vec![],
-            epoch: LeaseEpoch::new(1),
+            epoch: CatalogEpoch::new(1),
             version: 0,
         });
         let index = CatalogRow::Index(SegmentIndexRow {
@@ -390,7 +371,7 @@ mod tests {
         });
         let control = CatalogRow::Control(ControlRow {
             seq: CatalogSeq::new(1),
-            epoch: LeaseEpoch::new(1),
+            epoch: CatalogEpoch::new(1),
             body: ControlBody::OffsetHint {
                 position: 0,
                 closed: false,
@@ -407,16 +388,13 @@ mod tests {
         });
         assert_eq!(variant_index(&segment), 0);
         assert_eq!(variant_index(&index), 1);
-        assert_eq!(variant_index(&legacy_slice_row()), 2);
+        assert_eq!(&reserved2_bytes()[..4], &2u32.to_le_bytes());
+        assert!(CatalogRow::decode(&reserved2_bytes()).is_err());
         assert_eq!(variant_index(&compaction), 3);
         assert_eq!(variant_index(&control), 4);
         assert_eq!(variant_index(&seq), 5);
         assert_eq!(&seq.encode().unwrap()[..4], &5u32.to_le_bytes());
         assert_eq!(variant_index(&format), 6);
-        assert_eq!(
-            CatalogRow::decode(&legacy_slice_row().encode().unwrap()).unwrap(),
-            legacy_slice_row()
-        );
     }
 
     #[test]
