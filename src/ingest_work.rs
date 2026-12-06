@@ -87,7 +87,9 @@ use crate::ingest::exact_arrow::{
     append_row_to_exact_partition, prepare_exact_arrow_source, resolve_cached_exact_plan,
     ExactArrowPartition, ExactArrowPlan, UnknownJsonKeys,
 };
-use crate::ingest::fast_ingest::{create_default_nested_message, DEFAULT_NESTED_MESSAGE};
+use crate::ingest::fast_ingest::{
+    create_default_nested_message, fast_path_ingest, DEFAULT_NESTED_MESSAGE,
+};
 use crate::ingest::record_types::SourceRecord;
 use crate::serdes::copy::CopyWalRecord;
 // use crate::converters::mfd_avro::convert_mfd_to_avro_field_types;
@@ -4288,40 +4290,127 @@ impl Ingest {
                             }
 
                             let source = SourceRecord::new(record.clone());
+                            let fast_started = Instant::now();
+                            let fast_msg = match metadata_snapshot.metadata.get(skpr_namespace) {
+                                Some(metadata) => match metadata_snapshot.output(skpr_namespace) {
+                                    Ok(output) => fast_path_ingest(
+                                        config,
+                                        source.inner(),
+                                        metadata.fields.as_ref(),
+                                        skpr_namespace,
+                                        flatten,
+                                        &output,
+                                    )
+                                    .ok(),
+                                    Err(_) => None,
+                                },
+                                None => None,
+                            };
+                            ingest_profile::add_fast_path_ns(
+                                fast_started.elapsed().as_nanos() as u64
+                            );
+                            if let Some(coerced) = fast_msg.as_ref() {
+                                if metadata_snapshot.metadata.contains_key(skpr_namespace) {
+                                    let schema_hash = resolve_partition_schema(
+                                        config,
+                                        skpr_namespace,
+                                        &mut schema_hash_cache,
+                                    );
+                                    if let Some(plan) = resolve_cached_exact_plan(
+                                        &mut exact_plan_cache,
+                                        skpr_namespace,
+                                        &schema_hash.hash,
+                                        config,
+                                        &metadata_snapshot,
+                                        flatten,
+                                        schema_hash.schema.clone(),
+                                    ) {
+                                        cached_exact_partition_key = Some((
+                                            primary_sink_ref.clone(),
+                                            skpr_namespace.to_string(),
+                                            skpr_partition.to_string(),
+                                            skpr_time_bucket.clone(),
+                                            schema_hash.hash.clone(),
+                                        ));
+                                        let partition_key = cached_exact_partition_key
+                                            .as_ref()
+                                            .expect("partition key");
+                                        match append_row_to_exact_partition(
+                                            &mut exact_partitions,
+                                            partition_key,
+                                            plan,
+                                            coerced,
+                                            UnknownJsonKeys::Miss,
+                                            1024,
+                                        ) {
+                                            Ok(()) => {
+                                                ingest_profile::add_exact_arrow_rows(1);
+                                                let row_cdc_meta =
+                                                    ingest_batch.cdc_rows.as_ref().and_then(
+                                                        |rows| rows.get(cdc_row_idx - 1).cloned(),
+                                                    );
+                                                track_partition_offset_with_key(
+                                                    &mut buf,
+                                                    &primary_sink_ref,
+                                                    partition_key,
+                                                    &schema_hash,
+                                                    skpr_namespace,
+                                                    skpr_partition,
+                                                    &skpr_time_bucket,
+                                                    &ingest_batch.offset_key,
+                                                    offset_pos,
+                                                    row_cdc_meta,
+                                                    &mut cdc_row_buf,
+                                                );
+                                                used_exact_arrow = true;
+                                                _j += 1;
+                                            }
+                                            Err(_) => {}
+                                        }
+                                    }
+                                }
+                            }
+                            if used_exact_arrow {
+                                continue;
+                            }
+
                             let slow_started = Instant::now();
                             let slow_result =
                                 slow_ingest_blocking(config, &skpr_namespace, &source, flatten);
                             ingest_profile::add_slow_path_ns(
                                 slow_started.elapsed().as_nanos() as u64
                             );
-                            if let Err(e) = slow_result {
-                                if Config::debug_enabled() {
-                                    debug!(
-                                        "Ingest: slow-path failed ns={} err={}",
-                                        skpr_namespace, e
+                            record = match slow_result {
+                                Ok(evolved) => evolved,
+                                Err(e) => {
+                                    if Config::debug_enabled() {
+                                        debug!(
+                                            "Ingest: slow-path failed ns={} err={}",
+                                            skpr_namespace, e
+                                        );
+                                    }
+                                    dl_records.push(DeadletterRecord {
+                                        namespace: skpr_namespace.to_string(),
+                                        record: source.inner().to_string(),
+                                        error: e.message.clone(),
+                                        failure_code: e.code.clone(),
+                                        event_time: skpr_time,
+                                        source_uri: ingest_batch.source_uri.clone(),
+                                        offset_key: format!(
+                                            "{}:{}",
+                                            ingest_batch.offset_key.namespace,
+                                            ingest_batch.offset_key.partition
+                                        ),
+                                        offset_pos,
+                                    });
+                                    merge_dl_offset_for_key(
+                                        &mut dl_offsets,
+                                        &ingest_batch.offset_key,
+                                        offset_pos,
                                     );
+                                    continue;
                                 }
-                                dl_records.push(DeadletterRecord {
-                                    namespace: skpr_namespace.to_string(),
-                                    record: source.inner().to_string(),
-                                    error: e.message.clone(),
-                                    failure_code: e.code.clone(),
-                                    event_time: skpr_time,
-                                    source_uri: ingest_batch.source_uri.clone(),
-                                    offset_key: format!(
-                                        "{}:{}",
-                                        ingest_batch.offset_key.namespace,
-                                        ingest_batch.offset_key.partition
-                                    ),
-                                    offset_pos,
-                                });
-                                merge_dl_offset_for_key(
-                                    &mut dl_offsets,
-                                    &ingest_batch.offset_key,
-                                    offset_pos,
-                                );
-                                continue;
-                            }
+                            };
 
                             schema_hash_cache.remove(skpr_namespace);
                             exact_plan_cache.retain(|(ns, _), _| ns != skpr_namespace);

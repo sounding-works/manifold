@@ -259,6 +259,39 @@ fn e_exact_arrow_cdc_batches_use_exact_path() {
     );
 }
 
+#[test]
+fn e_exact_arrow_miss_fast_ingest_then_slow() {
+    let src = include_str!("../../ingest_work.rs");
+    let prod = src
+        .split("#[cfg(test)]\nmod cdc_sidecar_tests")
+        .next()
+        .expect("production ingest_work");
+    let start = prod
+        .find("if used_exact_arrow {")
+        .expect("exact Arrow miss arm");
+    let miss = &prod[start..];
+    let miss = miss
+        .split("if Config::debug_enabled()")
+        .next()
+        .expect("miss arm end");
+    let fast = miss.find("fast_path_ingest").expect("fast ingest coerce");
+    let slow = miss
+        .find("slow_ingest_blocking")
+        .expect("slow ingest evolution");
+    assert!(
+        fast < slow,
+        "Exact Arrow miss must fast-ingest coerce before slow evolution"
+    );
+    assert!(
+        !miss.contains("if let Err(e) = slow_result"),
+        "slow ingest Ok JSON is the Exact Arrow retry payload, not discarded"
+    );
+    assert!(
+        !miss.contains("enqueue_legacy_record"),
+        "fast ingest is coerce; Exact Arrow remains the only WAL encoder"
+    );
+}
+
 fn wal_handle(
     dir: &std::path::Path,
     pipeline: &str,

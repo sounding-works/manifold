@@ -1076,6 +1076,55 @@ mod tests {
     }
 
     #[test]
+    fn date_dest_type_mismatch_fast_ingest_sibling_then_exact_arrow() {
+        use crate::discover::evolution::Evolution;
+        let namespace = "date_sibling";
+        let mut when = Metadata::new_with_type(ManifoldDataType::Date, "when");
+        when.date_candidate = Some(DateCandidate {
+            check_count: 10,
+            valid_count: 10,
+            field: "when".to_string(),
+            format: DateFormats::Iso8601_2.name().to_string(),
+        });
+        when.date_parser_kind = Some(DateParserKind::ZNoMsT);
+        when.evolution.insert(
+            "when_string".to_string(),
+            Evolution {
+                type_string: ManifoldDataType::String,
+                new_field: "when_string".to_string(),
+                sovled: true,
+            },
+        );
+        let mut fields = HashMap::new();
+        fields.insert("when".to_string(), when);
+        fields.insert(
+            "when_string".to_string(),
+            Metadata::new_with_type(ManifoldDataType::String, "when_string"),
+        );
+        let schema = schema_for_fields(namespace, &fields);
+        let plan = plan_for_namespace(&fields, false, schema).expect("sibling dest is Exact Arrow");
+        let row = json!({"when": "20mm"});
+        let mut builders = ExactArrowBuilders::new(&plan, 1).expect("builders");
+        assert!(
+            try_append_row(&plan, &row, UnknownJsonKeys::Miss, &mut builders).is_err(),
+            "unparseable Date dest is not Exact Arrow"
+        );
+        let coerced = fast_path_ingest(
+            &Config::new(),
+            &row,
+            &fields,
+            namespace,
+            false,
+            &identity_output(&fields),
+        )
+        .expect("fast ingest applies published sibling");
+        assert_eq!(coerced.get("when_string"), Some(&json!("20mm")));
+        try_append_row(&plan, &coerced, UnknownJsonKeys::Miss, &mut builders)
+            .expect("coerced sibling JSON must Exact Arrow without slow ingest");
+        assert_eq!(builders.len(), 1);
+    }
+
+    #[test]
     fn committed_evolution_history_is_still_exact_arrow() {
         use crate::discover::evolution::Evolution;
         let mut amount = int_field("amount");
