@@ -9491,6 +9491,7 @@ dependencies = [
  "datafusion 55.2.0",
  "futures",
  "libc",
+ "mfd-cdc",
  "mfd-core",
  "mfd-plugin-macros",
  "serde",

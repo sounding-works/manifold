@@ -213,7 +213,7 @@ pub struct SegmentFileMetadata {
     pub body_sha256: [u8; 32],
 }
 
-/// Encoded SEGF body plus FOOT. Offsets live in the body; SEGC is a sibling object.
+/// Encoded SEGF body plus FOOT. Offsets live in the catalog index.
 pub struct EncodedSnapshot {
     pub bytes: Vec<u8>,
     pub meta: SegmentFileMetadata,

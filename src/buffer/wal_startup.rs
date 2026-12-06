@@ -91,8 +91,10 @@ fn reject_leftover_slice_keys(config: &Config) -> Result<(), DurableError> {
     let Some((kv, _)) = crate::helpers::offsets::live_kv_for(&config.mfd_store_dir()) else {
         return Ok(());
     };
-    mfd_wal_catalog::reject_leftover_slice_keys(kv.as_ref())
-        .map_err(|err| leftover_not_supported(err))
+    mfd_wal_catalog::reject_leftover_slice_keys(kv.as_ref()).map_err(|err| match err {
+        mfd_wal_catalog::CatalogError::Io(msg) => DurableError::ProtocolMismatch(msg),
+        other => DurableError::Io(other.to_string()),
+    })
 }
 
 #[cfg(test)]
@@ -456,6 +458,11 @@ mod tests {
         crate::helpers::offsets::reset_live_kv();
         assert!(err.contains("is not supported"), "{err}");
         assert!(err.contains("delete or re-discover"), "{err}");
+        assert_eq!(
+            err.matches("is not supported").count(),
+            1,
+            "operator message must not wrap twice: {err}"
+        );
         assert!(!err.to_lowercase().contains("migrat"), "{err}");
     }
 }
