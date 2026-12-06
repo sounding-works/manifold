@@ -817,7 +817,7 @@ mod format_tests {
         );
         assert!(!before.row.is_empty());
         assert_eq!(
-            meta.source_transaction_id.as_deref(),
+            meta.source_transaction_id.as_ref().map(|id| id.as_bytes()),
             Some(b"tx-1".as_slice())
         );
     }

@@ -405,7 +405,7 @@ mod persist_before_commit_tests {
         let (data, meta) = decoded.into_wal_row(b"e".to_vec()).unwrap();
         assert!(data.contains("\"id\":1"));
         assert_eq!(
-            meta.source_transaction_id.as_deref(),
+            meta.source_transaction_id.as_ref().map(|id| id.as_bytes()),
             Some(b"42".as_slice())
         );
     }

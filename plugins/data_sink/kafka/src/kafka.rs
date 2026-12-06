@@ -673,9 +673,10 @@ impl DataSinkKafkaPlugin {
                         ts_ms,
                         source,
                         compaction_id: Some(ctx.compaction_id),
-                        event_id: meta.map(|m| m.event_id.as_slice()),
+                        event_id: meta.map(|m| m.event_id.as_bytes()),
                         source_transaction_id: meta
-                            .and_then(|m| m.source_transaction_id.as_deref()),
+                            .and_then(|m| m.source_transaction_id.as_ref())
+                            .map(|id| id.as_bytes()),
                         schema: Some(&batch.schema()),
                         schema_id,
                         num_partitions: ctx.num_partitions,
@@ -778,7 +779,8 @@ impl<'a> WriteCtx<'a> {
 }
 
 fn named_tx_id(meta: Option<&WalRowMeta>) -> Option<&[u8]> {
-    meta.and_then(|m| m.source_transaction_id.as_deref())
+    meta.and_then(|m| m.source_transaction_id.as_ref())
+        .map(|id| id.as_bytes())
         .filter(|id| !id.is_empty())
 }
 
@@ -1351,6 +1353,17 @@ mod tests {
         assert_ne!(a, c);
         assert_eq!(kafka_murmur2(b"key") as u32, kafka_murmur2(b"key") as u32);
         assert!(partition_for_key(b"k", 0).is_err());
+    }
+
+    #[test]
+    fn named_tx_id_reads_source_transaction_bytes() {
+        assert_eq!(
+            named_tx_id(Some(&row_meta("e", Some(b"tx-1")))),
+            Some(&b"tx-1"[..])
+        );
+        assert_eq!(named_tx_id(Some(&row_meta("e", Some(b"")))), None);
+        assert_eq!(named_tx_id(Some(&row_meta("e", None))), None);
+        assert_eq!(row_meta("e", None).event_id.as_bytes(), b"e".as_slice());
     }
 
     #[test]
