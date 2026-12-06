@@ -3,6 +3,7 @@
 //! Bypasses normalized JSON allocation and Arrow JSON re-encoding when every enabled
 //! field is a flat scalar and incoming rows match metadata without evolution.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -14,7 +15,7 @@ use arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use arrow::error::ArrowError;
 use serde_json::Value;
 
-use crate::discover::{DateParserKind, Metadata, ManifoldDataType};
+use crate::discover::{DateParserKind, ManifoldDataType, Metadata};
 use crate::ingest::fast_ingest::{fast_set_date, validate_required_fields};
 use crate::metrics::ingest_profile;
 
@@ -81,10 +82,10 @@ fn scalar_type_supported(dt: &ManifoldDataType) -> bool {
 }
 
 /// True when every enabled field is a flat scalar with no nested children.
-pub fn is_exact_arrow_eligible(fields: &HashMap<String, Metadata>, flatten: bool) -> bool {
-    if flatten {
-        return false;
-    }
+///
+/// `flatten_events` is a source-JSON transform (`type: py` requires it even for
+/// already-flat rows). Eligibility is the dest schema shape, not that flag.
+pub fn is_exact_arrow_eligible(fields: &HashMap<String, Metadata>, _flatten: bool) -> bool {
     for meta in fields.values() {
         if !meta.enabled {
             continue;
@@ -175,6 +176,22 @@ pub fn plan_for_namespace(
         columns,
         allowed_source_fields,
     })
+}
+
+/// Flatten nested source JSON when `flatten_events` is on so Exact Arrow sees
+/// dest leaf names (`detail.site` → `detail_site`). No-op when flatten is off.
+pub fn prepare_exact_arrow_source<'a>(
+    source: &'a Value,
+    fields: &HashMap<String, Metadata>,
+    flatten: bool,
+) -> Cow<'a, Value> {
+    if !flatten {
+        return Cow::Borrowed(source);
+    }
+    match crate::helpers::Helpers::flatten(source, fields) {
+        Ok(flat) => Cow::Owned(flat),
+        Err(_) => Cow::Borrowed(source),
+    }
 }
 
 /// Per-batch cache keyed by `(namespace, schema_version)`. Schema version is the
@@ -593,16 +610,19 @@ pub fn try_append_row(
         .as_object()
         .ok_or(ExactArrowFallbackReason::NotObject)?;
 
-    if obj.len() > plan.allowed_source_fields.len() {
-        return Err(ExactArrowFallbackReason::TypeMismatch);
-    }
     for (field, value) in obj {
         if is_empty_value(value) {
             continue;
         }
-        if !plan.allowed_source_fields.contains(field) {
-            return Err(ExactArrowFallbackReason::TypeMismatch);
+        if plan.allowed_source_fields.contains(field) {
+            continue;
         }
+        // Known source keys missing from the dest plan are DROP / dest-only
+        // (SQL compose). Unknown keys miss Exact Arrow so evolution can add them.
+        if fields.contains_key(field) {
+            continue;
+        }
+        return Err(ExactArrowFallbackReason::TypeMismatch);
     }
 
     if builders.builders.len() != plan.columns.len() {
@@ -624,9 +644,6 @@ pub fn try_append_row(
             Err(reason) => return Err(reason),
         }
     }
-
-    // Required nested validation is a no-op for flat schemas; keep parity with fast path.
-    let _ = fields;
 
     builders.rows += 1;
     Ok(())
@@ -706,11 +723,39 @@ mod tests {
         DEFAULT_NESTED_MESSAGE.insert(namespace.to_string(), Arc::new(template));
     }
 
+    fn schema_for_fields(
+        namespace: &str,
+        fields: &HashMap<String, Metadata>,
+    ) -> arrow::datatypes::SchemaRef {
+        install_template(namespace, fields);
+        let mut pipeline = crate::discover::PipelineMetadata::new(&Config::new());
+        let mut ns_meta = Metadata::new_with_type(ManifoldDataType::Record, namespace);
+        ns_meta.fields = Box::new(fields.clone());
+        pipeline.metadata.insert(namespace.to_string(), ns_meta);
+        Ingest::prepare_arrow_schema_with_metadata(&Config::new(), namespace, &pipeline)
+            .expect("schema")
+    }
+
+    fn int_field(name: &str) -> Metadata {
+        Metadata::new_with_type(ManifoldDataType::Integer, name)
+    }
+
+    fn string_field(name: &str) -> Metadata {
+        Metadata::new_with_type(ManifoldDataType::String, name)
+    }
+
+    fn bool_field(name: &str) -> Metadata {
+        Metadata::new_with_type(ManifoldDataType::Boolean, name)
+    }
+
     #[test]
     fn eligible_flat_schema_is_detected() {
         let mut fields = flat_metadata();
         assert!(is_exact_arrow_eligible(&fields, false));
-        assert!(!is_exact_arrow_eligible(&fields, true));
+        assert!(
+            is_exact_arrow_eligible(&fields, true),
+            "type: py sets flatten_events; a flat dest schema must still Exact Arrow"
+        );
     }
 
     #[test]
@@ -792,6 +837,62 @@ mod tests {
         let err = try_append_row(&plan, &row, &fields, &mut builders).unwrap_err();
         assert_eq!(err, ExactArrowFallbackReason::TypeMismatch);
         assert_eq!(builders.len(), 0);
+    }
+
+    #[test]
+    fn nested_site_and_mapped_append_after_flatten_and_evolution() {
+        let namespace = "py_site_mapped";
+        let mut fields = HashMap::new();
+        fields.insert("id".to_string(), int_field("id"));
+        fields.insert("detail_site".to_string(), string_field("detail_site"));
+        let schema = schema_for_fields(namespace, &fields);
+        let plan = plan_for_namespace(&fields, true, schema)
+            .expect("flatten_events on a flat schema must still build an Exact Arrow plan");
+
+        let nested = json!({
+            "id": 1,
+            "detail": {"site": "plant-a"},
+            "mapped": true
+        });
+        let flat = prepare_exact_arrow_source(&nested, &fields, true).into_owned();
+        assert_eq!(flat["detail_site"], "plant-a");
+        assert_eq!(flat["mapped"], true);
+
+        let mut builders = ExactArrowBuilders::new(&plan, 1).expect("builders");
+        let err = try_append_row(&plan, &flat, &fields, &mut builders).unwrap_err();
+        assert_eq!(err, ExactArrowFallbackReason::TypeMismatch);
+        assert_eq!(builders.len(), 0);
+
+        fields.insert("mapped".to_string(), bool_field("mapped"));
+        let schema_v2 = schema_for_fields("py_site_mapped_v2", &fields);
+        let plan_v2 = plan_for_namespace(&fields, true, schema_v2).expect("evolved plan");
+        let mut builders = ExactArrowBuilders::new(&plan_v2, 1).expect("builders");
+        try_append_row(&plan_v2, &flat, &fields, &mut builders)
+            .expect("Exact Arrow must append nested site + mapped:true after evolution");
+        assert_eq!(builders.len(), 1);
+    }
+
+    #[test]
+    fn dropped_source_column_is_ignored_on_append() {
+        let mut name = string_field("name");
+        name.field_id = 2;
+        let mut id = int_field("id");
+        id.field_id = 1;
+        let mut fields = HashMap::new();
+        fields.insert("id".to_string(), id);
+        fields.insert("name".to_string(), name);
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, true)
+            .with_metadata(HashMap::from([(
+                crate::compute::PARQUET_FIELD_ID.to_string(),
+                "1".to_string(),
+            )]))]));
+        let plan = plan_for_namespace(&fields, false, schema).expect("plan after DROP name");
+        assert!(!plan.allowed_source_fields.contains("name"));
+        let mut builders = ExactArrowBuilders::new(&plan, 1).expect("builders");
+        let row = json!({"id": 50001, "name": "user_50001"});
+        try_append_row(&plan, &row, &fields, &mut builders)
+            .expect("DROP leaves the source key in the row; Exact Arrow must ignore it");
+        assert_eq!(builders.len(), 1);
     }
 
     #[test]

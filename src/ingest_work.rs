@@ -84,7 +84,8 @@ use crate::buffer::ingest_buffer::{Buffers, IngestBufferBatch};
 use crate::buffer::segment_file::{CopyPart, WalPayload};
 use crate::discover::evolution::{infer_specs_for_record, EvolutionProposal};
 use crate::ingest::exact_arrow::{
-    append_row_to_exact_partition, resolve_cached_exact_plan, ExactArrowPartition, ExactArrowPlan,
+    append_row_to_exact_partition, prepare_exact_arrow_source, resolve_cached_exact_plan,
+    ExactArrowPartition, ExactArrowPlan,
 };
 use crate::ingest::fast_ingest::{create_default_nested_message, DEFAULT_NESTED_MESSAGE};
 use crate::ingest::record_types::SourceRecord;
@@ -4187,6 +4188,22 @@ impl Ingest {
                                 &mut metadata_versions,
                             );
 
+                            if flatten {
+                                if let Some(ns_metadata) =
+                                    metadata_snapshot.metadata.get(skpr_namespace)
+                                {
+                                    if let std::borrow::Cow::Owned(flat) =
+                                        prepare_exact_arrow_source(
+                                            &record,
+                                            ns_metadata.fields.as_ref(),
+                                            true,
+                                        )
+                                    {
+                                        record = flat;
+                                    }
+                                }
+                            }
+
                             let mut used_exact_arrow = false;
                             {
                                 if let Some(ns_metadata) =
@@ -4373,8 +4390,14 @@ impl Ingest {
                                             retried_exact = true;
                                             _j += 1;
                                         }
-                                        Err(_) => {
+                                        Err(reason) => {
                                             ingest_profile::add_exact_arrow_fallback_rows(1);
+                                            if Config::debug_enabled() {
+                                                debug!(
+                                                    "Ingest: Exact Arrow retry failed ns={} err={}",
+                                                    skpr_namespace, reason
+                                                );
+                                            }
                                         }
                                     }
                                 }
