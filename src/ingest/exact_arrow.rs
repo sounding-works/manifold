@@ -549,29 +549,13 @@ fn append_float(
     Err(ExactArrowFallbackReason::TypeMismatch)
 }
 
-fn json_timestamp_millis(value: &Value) -> Option<i64> {
-    if let Some(i) = value.as_i64() {
-        return Some(if i < 10_000_000_000 { i * 1000 } else { i });
-    }
-    let s = value.as_str()?;
-    if let Ok(i) = s.parse::<i64>() {
-        return Some(if i < 10_000_000_000 { i * 1000 } else { i });
-    }
-    Helpers::fast_parse_z_no_millis(s, 'T')
-        .or_else(|| Helpers::fast_parse_z_no_millis(s, ' '))
-        .map(|dt| dt.timestamp() * 1000)
-        .or_else(|| {
-            Helpers::fast_parse_offset_no_millis(s, 'T')
-                .or_else(|| Helpers::fast_parse_offset_no_millis(s, ' '))
-                .map(|dt| dt.timestamp() * 1000)
-        })
-}
-
 fn append_timestamp_millis(
     builder: &mut TimestampMillisecondBuilder,
     value: &Value,
 ) -> Result<(), ExactArrowFallbackReason> {
-    let millis = json_timestamp_millis(value).ok_or(ExactArrowFallbackReason::TypeMismatch)?;
+    let millis = Helpers::posix_seconds_from_json(value)
+        .and_then(|secs| secs.checked_mul(1000))
+        .ok_or(ExactArrowFallbackReason::TypeMismatch)?;
     builder.append_value(millis);
     Ok(())
 }
@@ -851,11 +835,25 @@ mod tests {
             .as_any()
             .downcast_ref::<arrow::array::TimestampMillisecondArray>()
             .expect("timestamp millis");
-        let expected = crate::helpers::Helpers::fast_parse_z_no_millis("2024-01-15T12:34:56Z", 'T')
-            .unwrap()
-            .timestamp()
-            * 1000;
+        let expected = crate::helpers::Helpers::posix_seconds_from_str("2024-01-15T12:34:56Z")
+            .and_then(|secs| secs.checked_mul(1000))
+            .expect("event-time SoT");
         assert_eq!(col.value(0), expected);
+    }
+
+    #[test]
+    fn timestamp_dest_uses_event_time_sot() {
+        let prod = include_str!("exact_arrow.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap();
+        assert!(
+            prod.contains("Helpers::posix_seconds_from_json"),
+            "Exact Arrow timestamp dest must use Helpers event-time parse, not a second ISO path"
+        );
+        assert!(!prod.contains("json_timestamp_millis"));
+        assert!(!prod.contains("fast_parse_z_no_millis"));
+        assert!(!prod.contains("fast_parse_offset_no_millis"));
     }
 
     #[test]
