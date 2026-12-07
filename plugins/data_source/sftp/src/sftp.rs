@@ -97,7 +97,7 @@ impl DataSourceSftpPlugin {
             offset_key: file_key,
             data: contents,
             bytes,
-            offset_cursor: None,
+            offset_pos: None,
             source_uri,
             namespace: Some(namespace),
             cdc_rows: None,

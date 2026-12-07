@@ -58,7 +58,7 @@ impl DataSourceStdinPlugin {
             },
             data: buffer,
             bytes,
-            offset_cursor: None,
+            offset_pos: None,
             source_uri: String::new(),
             namespace: None,
             cdc_rows: None,

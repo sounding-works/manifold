@@ -243,7 +243,7 @@ impl DataSourceStripePlugin {
                 offset_key,
                 data: payload.into(),
                 bytes,
-                offset_cursor: None,
+                offset_pos: None,
                 source_uri: format!("stripe://{}/{}", self.stripe_account_id, namespace),
                 namespace: Some(namespace.to_string()),
                 cdc_rows: None,

@@ -363,7 +363,7 @@ impl DataSourceGoogleSearchConsolePlugin {
                 offset_key,
                 data: payload.into(),
                 bytes,
-                offset_cursor: None,
+                offset_pos: None,
                 source_uri: format!(
                     "gsc://{}/searchAnalytics",
                     self.config.normalized_site_url()

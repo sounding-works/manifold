@@ -134,7 +134,7 @@ impl DataSourceDynamodbPlugin {
             offset_key,
             data: json_str.into(),
             bytes,
-            offset_cursor: None,
+            offset_pos: None,
             source_uri,
             namespace,
             cdc_rows,

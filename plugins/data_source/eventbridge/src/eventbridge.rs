@@ -115,7 +115,7 @@ impl DataSource for DataSourceEventbridgePlugin {
                     offset_key,
                     data: detail.into(),
                     bytes,
-                    offset_cursor: None,
+                    offset_pos: None,
                     source_uri: format!("eventbridge://{}", self.config.event_bus_name),
                     namespace: Some(namespace.clone()),
                     cdc_rows: None,

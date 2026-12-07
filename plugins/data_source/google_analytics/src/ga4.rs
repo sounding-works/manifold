@@ -342,7 +342,7 @@ impl DataSourceGoogleAnalyticsPlugin {
                 offset_key: OffsetKey::new(stream.namespace, date_key.clone()),
                 data: payload.into(),
                 bytes,
-                offset_cursor: None,
+                offset_pos: None,
                 source_uri: source_uri.clone(),
                 namespace: Some(stream.namespace.to_string()),
                 cdc_rows: None,

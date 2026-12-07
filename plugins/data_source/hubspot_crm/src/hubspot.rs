@@ -506,7 +506,7 @@ impl DataSourceHubspotCrmPlugin {
                 offset_key: OffsetKey::new(namespace, partition.to_string()),
                 data: payload.into(),
                 bytes,
-                offset_cursor: None,
+                offset_pos: None,
                 source_uri: format!("hubspot://{}/{}", self.hub_id, namespace),
                 namespace: Some(namespace.to_string()),
                 cdc_rows: None,

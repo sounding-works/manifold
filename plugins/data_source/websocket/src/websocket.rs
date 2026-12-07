@@ -96,7 +96,7 @@ impl DataSource for DataSourceWebsocketPlugin {
                             offset_key,
                             data: data.into(),
                             bytes,
-                            offset_cursor: None,
+                            offset_pos: None,
                             source_uri: self.config.url.clone(),
                             namespace: Some(namespace.clone()),
                             cdc_rows: None,
