@@ -722,6 +722,7 @@ pub fn ipc_batch(
         source_uri: String::new(),
         namespace: Some(namespace.to_string()),
         cdc_rows: None,
+        seal: true,
     })
 }
 

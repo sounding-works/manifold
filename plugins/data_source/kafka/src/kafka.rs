@@ -22,9 +22,7 @@ use mfd_runtime_sdk::plugins::{
 };
 use mfd_runtime_sdk::progress::OffsetKey;
 use mfd_runtime_sdk::serdes::stream_mode::StreamConsumerMode;
-use mfd_runtime_sdk::{
-    submit_payload_batches_durable, IngestBatch, SourceSyncContext,
-};
+use mfd_runtime_sdk::{submit_payload_batches_durable, IngestBatch, SourceSyncContext};
 
 const DEFAULT_BATCH_SIZE_BYTES: i64 = 1_048_576;
 const DEFAULT_BATCH_SIZE_SECONDS: i64 = 1;
@@ -293,6 +291,7 @@ impl DataSource for DataSourceKafkaPlugin {
                         ),
                         namespace: Some(namespace.clone()),
                         cdc_rows,
+                        seal: true,
                     });
                     pending_bytes = pending_bytes.saturating_add(bytes);
                     pending_commits.insert(

@@ -37,9 +37,11 @@ use serde::{Deserialize, Serialize};
 // Protocol 22: PipelineType is a bincode u32 (YAML/JSON stay lowercase names).
 // 18.3.1 keeps protocol 22 and rejects trailing frame bytes so a too-long
 // payload cannot steal the next length prefix (EU Staging COPY desync).
+// Protocol 32: RuntimeRawIngestBatch.seal — WAL Closed only when seal is true
+// so file/object chunks persist position and stay open until the last chunk.
 // Bump every plugin crate patch when this constant changes so catalog paths
 // stay immutable.
-pub const RUNTIME_PROTOCOL_VERSION: u32 = 31;
+pub const RUNTIME_PROTOCOL_VERSION: u32 = 32;
 pub const COMMIT_RECEIPT_VERSION: u32 = 1;
 pub const CATALOG_INTENT_VERSION: u32 = 2;
 pub const GLUE_PARTITION_CATALOG_INTENT_VERSION: u32 = 1;
@@ -513,6 +515,9 @@ pub struct RuntimeRawIngestBatch {
     pub source_uri: String,
     pub namespace: Option<String>,
     pub cdc_rows: Option<Vec<crate::plugins::cdc::WalRowMeta>>,
+    /// When false, persist position and leave the object open. Default true
+    /// (whole-object Closed) so Kafka/CDC/OTLP keep today's seal-on-flush.
+    pub seal: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -1214,6 +1219,7 @@ mod tests {
                 source_uri: "mysql://localhost/orders".into(),
                 namespace: Some("mysql.orders".into()),
                 cdc_rows: None,
+                seal: true,
             }]],
         };
 
@@ -1225,6 +1231,7 @@ mod tests {
         };
         assert_eq!(request_id, 42);
         assert_eq!(tasks[0][0].offset_pos, None);
+        assert_eq!(tasks[0][0].seal, true);
         assert_eq!(tasks[0][0].source_uri, "mysql://localhost/orders");
     }
 
@@ -1494,8 +1501,8 @@ mod tests {
     }
 
     #[test]
-    fn protocol_version_is_hard_cut_to_v31() {
-        assert_eq!(RUNTIME_PROTOCOL_VERSION, 31);
+    fn protocol_version_is_hard_cut_to_v32() {
+        assert_eq!(RUNTIME_PROTOCOL_VERSION, 32);
     }
 
     #[test]

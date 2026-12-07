@@ -1,0 +1,47 @@
+name: S3 1.1GB object into ManifoldLake
+description: Ingest one 1.1GB uncompressed JSONL object from R2 and assert 10_000 rows.
+inputs:
+  mfd_path:
+    required: true
+  plugin_binaries_dir:
+    required: false
+    default: ""
+  r2_account_id:
+    required: true
+  r2_access_key_id:
+    required: true
+  r2_secret_access_key:
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Install Python deps and DuckDB
+      shell: bash
+      run: |
+        set -euo pipefail
+        python3 -m pip install --quiet boto3
+        if ! command -v duckdb >/dev/null 2>&1; then
+          curl -fsSL https://install.duckdb.org | sh
+          echo "${HOME}/.duckdb/cli/latest" >> "$GITHUB_PATH"
+        fi
+    - name: Sync 1.1GB JSONL into ManifoldLake
+      shell: bash
+      env:
+        AWS_ACCESS_KEY_ID: ${{ inputs.r2_access_key_id }}
+        AWS_SECRET_ACCESS_KEY: ${{ inputs.r2_secret_access_key }}
+        AWS_DEFAULT_REGION: auto
+        AWS_EC2_METADATA_DISABLED: "true"
+        R2_ACCOUNT_ID: ${{ inputs.r2_account_id }}
+        R2_ACCESS_KEY_ID: ${{ inputs.r2_access_key_id }}
+        R2_SECRET_ACCESS_KEY: ${{ inputs.r2_secret_access_key }}
+        MFD_PATH: ${{ inputs.mfd_path }}
+        PLUGIN_BINARIES_DIR: ${{ inputs.plugin_binaries_dir }}
+      run: |
+        set -euo pipefail
+        source "${GITHUB_WORKSPACE}/.github/scripts/e2e_stage_plugins.sh"
+        work="${RUNNER_TEMP:-/tmp}/mfd-s3-large-object"
+        mkdir -p "${work}"
+        export COPY_WORK="${work}"
+        e2e_stage_plugins .github/actions/e2e/s3_manifoldlake_large_object/mfd.yml large_object "${work}/manifests"
+        python3 .github/actions/e2e/s3_manifoldlake_large_object/run.py
+        e2e_assert_downloaded 'mfd-plugin-data-source-s3*' 'mfd-plugin-data-sink-manifoldlake*'

@@ -114,6 +114,7 @@ impl DataSourceSocketPlugin {
                 source_uri: format!("socket://{}:{}", self.config.mode, self.config.address),
                 namespace: Some(namespace),
                 cdc_rows: None,
+                seal: true,
             }],
         )
         .map(|_| ())

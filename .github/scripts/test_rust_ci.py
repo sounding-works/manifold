@@ -107,6 +107,7 @@ class RustCiTests(unittest.TestCase):
         self.assertNotIn("cargo test -p mfd-lease", text)
         self.assertNotIn("cargo check --all-features", text)
         self.assertIn("test_runtime_e2e_harness.py", text)
+        self.assertIn("test_seed_large_object_r2.py", text)
         self.assertIn("test_local_runtime_plugins.py", text)
         self.assertIn("test_publish_runtime_plugins.py", text)
         self.assertIn("test_runtime_plugin_release_plan.py", text)
@@ -130,6 +131,7 @@ class RustCiTests(unittest.TestCase):
         self.assertIn("test_release_sha_batteries.py", linux_test)
         self.assertIn("tests/tpc/test_run.py", linux_test)
         self.assertIn("tests/manifoldlake_e2e/test_run.py", linux_test)
+        self.assertIn("test_seed_large_object_r2.py", linux_test)
         self.assertIn("tests/perf/test_query.py", linux_test)
         self.assertIn("runs-on: ubuntu-latest", linux_test)
         self.assertNotIn("dtolnay/rust-toolchain", linux_test)
@@ -188,6 +190,7 @@ class RustCiTests(unittest.TestCase):
         self.assertIn("e2e_file_copy:", text)
         self.assertIn("e2e_s3_file_copy:", text)
         self.assertIn("e2e_s3_s3_copy:", text)
+        self.assertIn("e2e_s3_large_object:", text)
         self.assertIn("s3_manifoldlake_evolve", text)
         self.assertIn("s3_manifoldlake_alter", text)
         self.assertIn("file_postgres_append", text)
@@ -199,7 +202,7 @@ class RustCiTests(unittest.TestCase):
             text,
         )
         manifoldlake_local = text.split("\n  e2e_manifoldlake_local:", 1)[1].split(
-            "\n  linux_dst:", 1
+            "\n  e2e_s3_large_object:", 1
         )[0]
         self.assertIn("[self-hosted, mfd-linux-x64-32]", manifoldlake_local)
         self.assertIn("tests/manifoldlake_e2e/run.py", manifoldlake_local)
@@ -208,6 +211,28 @@ class RustCiTests(unittest.TestCase):
         self.assertIn("SKIP_CARGO_BUILD", manifoldlake_local)
         self.assertIn("runtime-plugin-binaries-linux_x86", manifoldlake_local)
         self.assertNotIn("USE_PUBLISHED_PLUGINS", manifoldlake_local)
+        large_object = text.split("\n  e2e_s3_large_object:", 1)[1].split("\n  linux_dst:", 1)[0]
+        self.assertIn("[self-hosted, mfd-linux-x64-32]", large_object)
+        self.assertIn("timeout-minutes: 90", large_object)
+        self.assertIn("s3_manifoldlake_large_object", large_object)
+        self.assertIn("plugin_binaries_dir: ./runtime-plugin-binaries-linux_x86", large_object)
+        self.assertIn("secrets.R2_ACCOUNT_ID", large_object)
+        self.assertIn("actions/setup-java@v4", large_object)
+        large_object_action = (
+            ROOT / ".github" / "actions" / "e2e" / "s3_manifoldlake_large_object" / "action.yaml"
+        ).read_text(encoding="utf-8")
+        large_object_run = (
+            ROOT / ".github" / "actions" / "e2e" / "s3_manifoldlake_large_object" / "run.py"
+        ).read_text(encoding="utf-8")
+        large_object_yml = (
+            ROOT / ".github" / "actions" / "e2e" / "s3_manifoldlake_large_object" / "mfd.yml"
+        ).read_text(encoding="utf-8")
+        self.assertIn("run.py", large_object_action)
+        self.assertIn("1.1GB", large_object_action)
+        self.assertIn("seed.ROW_COUNT", large_object_run)
+        self.assertIn("iceberg_scan", large_object_run)
+        self.assertIn("large-object/", large_object_yml)
+        self.assertIn("ManifoldLake:", large_object_yml)
         file_duckdb = text.split("\n  e2e_file_duckdb:", 1)[1].split("\n  e2e_slatedb_file:", 1)[0]
         self.assertIn("chmod +x target/release/mfd-plugin-*", file_duckdb)
         self.assertIn("unsafe_enable_version_guessing", file_duckdb)

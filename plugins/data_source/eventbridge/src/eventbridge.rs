@@ -13,9 +13,7 @@ use crate::helpers::plugin_config::PluginConfigEntry;
 use crate::RUNNING;
 use mfd_runtime_sdk::plugins::DataSource;
 use mfd_runtime_sdk::progress::OffsetKey;
-use mfd_runtime_sdk::{
-    submit_payload_batches_durable, IngestBatch, SourceSyncContext,
-};
+use mfd_runtime_sdk::{submit_payload_batches_durable, IngestBatch, SourceSyncContext};
 
 #[derive(Debug, Deserialize, ManifoldConfig, Clone)]
 pub struct DataSourceEventbridgePluginConfig {
@@ -121,6 +119,7 @@ impl DataSource for DataSourceEventbridgePlugin {
                     source_uri: format!("eventbridge://{}", self.config.event_bus_name),
                     namespace: Some(namespace.clone()),
                     cdc_rows: None,
+                    seal: true,
                 });
             }
 

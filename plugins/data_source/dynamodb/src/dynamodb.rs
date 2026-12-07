@@ -138,6 +138,7 @@ impl DataSourceDynamodbPlugin {
             source_uri,
             namespace,
             cdc_rows,
+            seal: true,
         }
     }
 

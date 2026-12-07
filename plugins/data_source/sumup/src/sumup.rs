@@ -4,8 +4,6 @@ use std::time::Instant;
 
 use async_trait::async_trait;
 use chrono::{NaiveDate, Utc};
-use serde::Deserialize;
-use serde_json::{json, Value};
 use mfd_plugin_shared_api_source::{RetryConfig, RetryableHttpClient};
 use mfd_runtime_sdk::helpers::offsets::OffsetKey;
 use mfd_runtime_sdk::plugins::source_contract::{
@@ -15,6 +13,8 @@ use mfd_runtime_sdk::plugins::{
     DataSource, SourceExecutionContract, SourceOnceContract, SourceSyncContext,
 };
 use mfd_runtime_sdk::{submit_payload_batches_durable, IngestBatch};
+use serde::Deserialize;
+use serde_json::{json, Value};
 use tracing::{info, warn};
 
 use crate::privacy::{PrivacyConfig, PrivacyStats};
@@ -296,6 +296,7 @@ impl DataSourceSumUpPlugin {
                 source_uri: format!("sumup://{}/{}", self.merchant_code, namespace),
                 namespace: Some(namespace.to_string()),
                 cdc_rows: None,
+                seal: true,
             }],
         )
         .map_err(std::io::Error::other)?;

@@ -16,9 +16,7 @@ use crate::serdes::input_format::InputFormat;
 use crate::RUNNING;
 use mfd_runtime_sdk::plugins::{DataSource, SourceExecutionContract, SourceOnceContract};
 use mfd_runtime_sdk::progress::OffsetKey;
-use mfd_runtime_sdk::{
-    submit_payload_batch_groups, IngestBatch, SourceSyncContext,
-};
+use mfd_runtime_sdk::{submit_payload_batch_groups, IngestBatch, SourceSyncContext};
 
 #[derive(Debug, Deserialize, ManifoldConfig, Clone)]
 pub struct DataSourceHttpAuthConfig {
@@ -159,6 +157,7 @@ impl DataSourceHttpClientPlugin {
                 source_uri,
                 namespace: Some("http".to_string()),
                 cdc_rows: None,
+                seal: true,
             }]);
         } else {
             let text = std::str::from_utf8(&payload).map_err(|err| {
@@ -182,6 +181,7 @@ impl DataSourceHttpClientPlugin {
                         source_uri: source_uri.clone(),
                         namespace: Some("http".to_string()),
                         cdc_rows: None,
+                        seal: true,
                     }]);
                 }
             }
@@ -195,6 +195,7 @@ impl DataSourceHttpClientPlugin {
                     source_uri,
                     namespace: Some("http".to_string()),
                     cdc_rows: None,
+                    seal: true,
                 }]);
             }
         }

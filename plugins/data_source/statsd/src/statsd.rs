@@ -132,6 +132,7 @@ impl DataSource for DataSourceStatsdPlugin {
                                     source_uri: format!("statsd://{}", addr),
                                     namespace: Some("statsd".to_string()),
                                     cdc_rows: None,
+                                    seal: true,
                                 }],
                             )?;
                         }

@@ -4,8 +4,6 @@ use std::time::Instant;
 
 use async_trait::async_trait;
 use chrono::Utc;
-use serde::Deserialize;
-use serde_json::{json, Value};
 use mfd_plugin_shared_api_source::{RetryConfig, RetryableHttpClient};
 use mfd_runtime_sdk::helpers::offsets::OffsetKey;
 use mfd_runtime_sdk::plugins::cdc::{CheckpointAuthority, CheckpointEnvelope, CheckpointKind};
@@ -15,9 +13,9 @@ use mfd_runtime_sdk::plugins::source_contract::{
 use mfd_runtime_sdk::plugins::{
     DataSource, SourceExecutionContract, SourceOnceContract, SourceSyncContext,
 };
-use mfd_runtime_sdk::{
-    load_checkpoint_payload, submit_payload_batches_durable, IngestBatch,
-};
+use mfd_runtime_sdk::{load_checkpoint_payload, submit_payload_batches_durable, IngestBatch};
+use serde::Deserialize;
+use serde_json::{json, Value};
 
 const CHECKPOINT_PAYLOAD_VERSION: u32 = 1;
 use tracing::{info, warn};
@@ -512,6 +510,7 @@ impl DataSourceHubspotCrmPlugin {
                 source_uri: format!("hubspot://{}/{}", self.hub_id, namespace),
                 namespace: Some(namespace.to_string()),
                 cdc_rows: None,
+                seal: true,
             }],
         )?;
         Ok(())

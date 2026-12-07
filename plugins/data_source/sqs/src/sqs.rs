@@ -14,9 +14,7 @@ use crate::RUNNING;
 use mfd_runtime_sdk::plugins::{DataSource, SourceExecutionContract, SourceOnceContract};
 use mfd_runtime_sdk::progress::OffsetKey;
 use mfd_runtime_sdk::serdes::stream_mode::StreamConsumerMode;
-use mfd_runtime_sdk::{
-    submit_payload_batches_durable, IngestBatch, SourceSyncContext,
-};
+use mfd_runtime_sdk::{submit_payload_batches_durable, IngestBatch, SourceSyncContext};
 
 #[derive(Debug, Deserialize, ManifoldConfig, Clone)]
 pub struct DataSourceSqsPluginConfig {
@@ -169,6 +167,7 @@ impl DataSourceSqsPlugin {
                     source_uri: queue_url.clone(),
                     namespace: Some(ns_display.clone()),
                     cdc_rows: None,
+                    seal: true,
                 });
                 pending_bytes += bytes;
                 to_delete.push((msg_id, receipt));
@@ -255,9 +254,7 @@ impl DataSource for DataSourceSqsPlugin {
 mod origin_commit_tests {
     use super::*;
     use mfd_runtime_sdk::plugins::cdc::CheckpointEnvelope;
-    use mfd_runtime_sdk::plugins::{
-        OffsetValidationEntry, SourcePayloadTask, SourceSyncContext,
-    };
+    use mfd_runtime_sdk::plugins::{OffsetValidationEntry, SourcePayloadTask, SourceSyncContext};
     use mfd_runtime_sdk::protocol::{RuntimeExecutionMode, RuntimeOffsetMaterializationHint};
     use mfd_runtime_sdk::{IngestBatch, ThroughputMetrics};
 
@@ -322,6 +319,7 @@ mod origin_commit_tests {
             source_uri: "sqs://q".into(),
             namespace: Some("sqs.q".into()),
             cdc_rows: None,
+            seal: true,
         }
     }
 

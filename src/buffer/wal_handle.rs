@@ -1,7 +1,7 @@
 //! Catalog-backed pipeline WAL handle. The store catalog is the only
 //! authority for live segments; payload files and objects hold bytes only.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Instant, SystemTime};
@@ -575,6 +575,30 @@ impl PipelineWalHandle {
         checkpoint_updates: &HashMap<String, CheckpointEnvelope>,
         created_at: SystemTime,
     ) -> Result<SegmentWriteResult, DurableError> {
+        self.persist_segment_unsealed(
+            snapshot_id,
+            offsets,
+            batches,
+            partitions_meta,
+            part_meta_blobs,
+            checkpoint_updates,
+            created_at,
+            &HashSet::new(),
+        )
+        .await
+    }
+
+    pub async fn persist_segment_unsealed(
+        &self,
+        snapshot_id: &str,
+        offsets: &HashMap<OffsetKey, u64>,
+        batches: &HashMap<PartitionKey, WalPayload>,
+        partitions_meta: &HashMap<PartitionKey, (u64, SystemTime)>,
+        part_meta_blobs: &HashMap<PartitionKey, Vec<u8>>,
+        checkpoint_updates: &HashMap<String, CheckpointEnvelope>,
+        created_at: SystemTime,
+        unsealed: &HashSet<OffsetKey>,
+    ) -> Result<SegmentWriteResult, DurableError> {
         let epoch = self.fence.epoch;
         let fence = self.fence();
         let id = SegmentId::new(snapshot_id).map_err(|err| DurableError::Io(err.to_string()))?;
@@ -586,7 +610,7 @@ impl PipelineWalHandle {
             created_at,
         )
         .map_err(DurableError::from)?;
-        let committed_offsets = committed_offsets_from(offsets, self.offsets.as_ref())?;
+        let committed_offsets = committed_offsets_from(offsets, self.offsets.as_ref(), unsealed)?;
         let checkpoints = checkpoints_from(checkpoint_updates)?;
         let slice_count = encoded.meta.num_partitions.max(1);
         if let Some(row) = self.segment_row(&id)? {
@@ -743,6 +767,7 @@ impl PipelineWalHandle {
         object_key: &str,
         offsets: &HashMap<OffsetKey, u64>,
         checkpoint_updates: &HashMap<String, CheckpointEnvelope>,
+        unsealed: &HashSet<OffsetKey>,
     ) -> Result<SegmentWriteResult, DurableError> {
         let epoch = self.fence.epoch;
         let fence = self.fence();
@@ -751,7 +776,7 @@ impl PipelineWalHandle {
             bucket: bucket.to_string(),
             key: object_key.to_string(),
         };
-        let committed_offsets = committed_offsets_from(offsets, self.offsets.as_ref())?;
+        let committed_offsets = committed_offsets_from(offsets, self.offsets.as_ref(), unsealed)?;
         let checkpoints = checkpoints_from(checkpoint_updates)?;
         let slice_count = encoded.meta.num_partitions.max(1);
         let existing = self
@@ -1523,16 +1548,18 @@ pub(crate) fn admit_payload(
 fn committed_offsets_from(
     offsets: &HashMap<OffsetKey, u64>,
     store: &dyn ResumeOverlay,
+    unsealed: &HashSet<OffsetKey>,
 ) -> Result<Vec<CommittedOffset>, DurableError> {
     let mut out = Vec::with_capacity(offsets.len());
     for (key, position) in offsets {
         let existing = store
             .get_offset(&key.namespace, &key.partition)
             .map_err(|err| DurableError::Io(err))?;
-        let (filesize, closed) = match existing.as_deref() {
-            Some(bytes) if bytes.len() == 24 => (filesize_from_offset_bytes(bytes), 1u64),
-            _ => (0, 1),
+        let filesize = match existing.as_deref() {
+            Some(bytes) if bytes.len() == 24 => filesize_from_offset_bytes(bytes),
+            _ => 0,
         };
+        let closed = if unsealed.contains(key) { 0u64 } else { 1u64 };
         out.push(CommittedOffset {
             namespace: key.namespace.clone(),
             partition: key.partition.clone(),

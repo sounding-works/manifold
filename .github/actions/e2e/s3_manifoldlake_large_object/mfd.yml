@@ -1,0 +1,28 @@
+mfd:
+  workspace: test
+  mfd_el_storage_mode: local
+pipelines:
+  large_object:
+    auto_approve: true
+    env: test
+    buffer_threshold_bytes: 67108864
+    buffer_threshold_seconds: 60
+    data_source: data_sources.s3_large_object
+    data_sink: data_sinks.lake
+data_sources:
+  s3_large_object:
+    S3:
+      batch_size_bytes: 2048000
+      s3_bucket: manifold-e2e-sample-data
+      s3_prefix: large-object/
+      endpoint_url: R2_S3_ENDPOINT_PLACEHOLDER
+      region: auto
+data_sinks:
+  lake:
+    ManifoldLake:
+      warehouse: LAKE_WAREHOUSE_PLACEHOLDER
+      catalog_table: mfd-large-object-catalog
+      region: us-east-1
+      table_namespace: bronze
+      object_store:
+        type: file

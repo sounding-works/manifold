@@ -15,9 +15,7 @@ use crate::RUNNING;
 use mfd_runtime_sdk::plugins::{DataSource, SourceExecutionContract, SourceOnceContract};
 use mfd_runtime_sdk::progress::OffsetKey;
 use mfd_runtime_sdk::serdes::stream_mode::StreamConsumerMode;
-use mfd_runtime_sdk::{
-    submit_payload_batches_durable, IngestBatch, SourceSyncContext,
-};
+use mfd_runtime_sdk::{submit_payload_batches_durable, IngestBatch, SourceSyncContext};
 
 #[derive(Debug, Deserialize, ManifoldConfig, Clone)]
 pub struct DataSourceWebsocketPluginConfig {
@@ -102,6 +100,7 @@ impl DataSource for DataSourceWebsocketPlugin {
                             source_uri: self.config.url.clone(),
                             namespace: Some(namespace.clone()),
                             cdc_rows: None,
+                            seal: true,
                         }],
                     )?;
                 }

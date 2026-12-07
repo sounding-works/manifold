@@ -14,9 +14,7 @@ use crate::RUNNING;
 use mfd_runtime_sdk::plugins::{DataSource, SourceExecutionContract, SourceOnceContract};
 use mfd_runtime_sdk::progress::OffsetKey;
 use mfd_runtime_sdk::serdes::stream_mode::StreamConsumerMode;
-use mfd_runtime_sdk::{
-    submit_payload_batches_durable, IngestBatch, SourceSyncContext,
-};
+use mfd_runtime_sdk::{submit_payload_batches_durable, IngestBatch, SourceSyncContext};
 
 #[derive(Debug, Deserialize, ManifoldConfig, Clone)]
 pub struct DataSourceAmqpPluginConfig {
@@ -149,6 +147,7 @@ impl DataSource for DataSourceAmqpPlugin {
                             source_uri: format!("amqp://{}", self.config.queue),
                             namespace: Some(namespace.clone()),
                             cdc_rows: None,
+                            seal: true,
                         }],
                     )?;
                     if ack.origin_commit_permitted() {
