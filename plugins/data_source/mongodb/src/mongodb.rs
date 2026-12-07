@@ -151,6 +151,7 @@ impl DataSourceMongodbPlugin {
                 source_uri: source_uri.clone(),
                 namespace: Some(namespace.clone()),
                 cdc_rows,
+                seal: true,
             });
             current_bytes += bytes;
             row_idx += 1;
@@ -335,6 +336,7 @@ impl DataSourceMongodbPlugin {
                     event_id,
                     OrderToken::new(order_token).unwrap(),
                 )]),
+                seal: true,
             };
 
             submit_payload_batches_durable(ctx.as_ref(), vec![batch])?;

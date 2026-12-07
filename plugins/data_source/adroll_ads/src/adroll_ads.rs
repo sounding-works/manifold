@@ -2,8 +2,6 @@ use crate::adroll_ads_api::{parse_rows, AdRollAdsApiClient};
 use crate::streams::{resolve_streams, AdRollStreamDef, AdRollStreamKind, StreamProfile};
 use async_trait::async_trait;
 use chrono::{Duration, NaiveDate, Utc};
-use serde::Deserialize;
-use serde_derive::Serialize;
 use mfd_plugin_shared_api_source::{
     DateWindowPlanner, OAuth2RefreshTokenAuth, RetryConfig, RetryableHttpClient,
 };
@@ -15,10 +13,10 @@ use mfd_runtime_sdk::plugins::source_contract::{
 use mfd_runtime_sdk::plugins::{
     DataSource, SourceExecutionContract, SourceOnceContract, SourceSyncContext,
 };
-use mfd_runtime_sdk::{
-    load_checkpoint_payload, submit_payload_batches_durable, IngestBatch,
-};
 use mfd_runtime_sdk::ManifoldConfig;
+use mfd_runtime_sdk::{load_checkpoint_payload, submit_payload_batches_durable, IngestBatch};
+use serde::Deserialize;
+use serde_derive::Serialize;
 use std::sync::Arc;
 const CHECKPOINT_PAYLOAD_VERSION: u32 = 1;
 const DISCOVER_SAMPLE_DAYS: u32 = 3;
@@ -266,6 +264,7 @@ impl DataSourceAdRollAdsPlugin {
                 source_uri: format!("adroll-ads://{}", self.advertiser_id),
                 namespace: Some(s.namespace.to_string()),
                 cdc_rows: None,
+                seal: true,
             }],
         )?;
         Ok(())

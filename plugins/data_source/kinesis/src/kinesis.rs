@@ -310,6 +310,7 @@ impl DataSourceKinesisPlugin {
                         source_uri: format!("kinesis://{stream_name}/{sid}"),
                         namespace: Some(ns_display.clone()),
                         cdc_rows: None,
+                        seal: true,
                     });
                     *bbytes += bytes;
                     *last_seq = Some(seq);

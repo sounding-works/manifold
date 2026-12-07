@@ -172,6 +172,7 @@ struct SegmentSnapshot {
     meta: HashMap<PartitionKey, SegmentPartitionMeta>,
     part_meta_blobs: HashMap<PartitionKey, Vec<u8>>,
     checkpoint_updates: Vec<(String, crate::plugins::cdc::CheckpointEnvelope)>,
+    offset_unsealed: HashSet<OffsetKey>,
 }
 
 impl SegmentSnapshot {
@@ -183,6 +184,7 @@ impl SegmentSnapshot {
         total_bytes: u64,
         part_meta_blobs: HashMap<PartitionKey, Vec<u8>>,
         checkpoint_updates: Vec<(String, crate::plugins::cdc::CheckpointEnvelope)>,
+        offset_unsealed: HashSet<OffsetKey>,
     ) -> Self {
         let now = SystemTime::now();
         SegmentSnapshot {
@@ -194,6 +196,7 @@ impl SegmentSnapshot {
             meta,
             part_meta_blobs,
             checkpoint_updates,
+            offset_unsealed,
         }
     }
 }
@@ -1040,6 +1043,7 @@ pub struct OffsetKeySerialize {
 
 pub struct IngestBufferBatch {
     pub(crate) offsets: HashMap<OffsetKey, u64>,
+    pub(crate) offset_unsealed: HashSet<OffsetKey>,
     pub(crate) sink_ref: String,
     pub(crate) _namespace: String,
     pub(crate) _partition: String,
@@ -1058,6 +1062,7 @@ pub struct IngestBufferBatch {
 struct GlobalSegment {
     batches: HashMap<PartitionKey, WalPayload>,
     offsets: HashMap<OffsetKey, u64>,
+    offset_unsealed: HashSet<OffsetKey>,
     cdc_meta: HashMap<PartitionKey, Vec<crate::plugins::cdc::WalRowMeta>>,
     checkpoint_updates: Vec<(String, crate::plugins::cdc::CheckpointEnvelope)>,
     bytes: u64,
@@ -1071,6 +1076,7 @@ impl GlobalSegment {
         GlobalSegment {
             batches: HashMap::with_capacity(64),
             offsets: HashMap::new(),
+            offset_unsealed: HashSet::new(),
             cdc_meta: HashMap::new(),
             checkpoint_updates: Vec::new(),
             bytes: 0,
@@ -1083,6 +1089,7 @@ impl GlobalSegment {
         key: PartitionKey,
         payload: WalPayload,
         offsets: &HashMap<OffsetKey, u64>,
+        offset_unsealed: &HashSet<OffsetKey>,
         cdc_rows: Option<Vec<crate::plugins::cdc::WalRowMeta>>,
         checkpoint_update: Option<(String, crate::plugins::cdc::CheckpointEnvelope)>,
     ) -> Result<(), String> {
@@ -1107,6 +1114,14 @@ impl GlobalSegment {
                 .and_modify(|p| *p = (*p).max(*v))
                 .or_insert(*v);
         }
+        for k in offset_unsealed {
+            self.offset_unsealed.insert(k.clone());
+        }
+        for k in offsets.keys() {
+            if !offset_unsealed.contains(k) {
+                self.offset_unsealed.remove(k);
+            }
+        }
         if let Some(update) = checkpoint_update {
             self.checkpoint_updates.push(update);
         }
@@ -1119,17 +1134,26 @@ impl GlobalSegment {
     ) -> (
         HashMap<PartitionKey, WalPayload>,
         HashMap<OffsetKey, u64>,
+        HashSet<OffsetKey>,
         HashMap<PartitionKey, Vec<crate::plugins::cdc::WalRowMeta>>,
         Vec<(String, crate::plugins::cdc::CheckpointEnvelope)>,
         u64,
     ) {
         let batches = std::mem::take(&mut self.batches);
         let offsets = std::mem::take(&mut self.offsets);
+        let offset_unsealed = std::mem::take(&mut self.offset_unsealed);
         let cdc_meta = std::mem::take(&mut self.cdc_meta);
         let checkpoint_updates = std::mem::take(&mut self.checkpoint_updates);
         let bytes = std::mem::replace(&mut self.bytes, 0);
         self.updated_at = SystemTime::now();
-        (batches, offsets, cdc_meta, checkpoint_updates, bytes)
+        (
+            batches,
+            offsets,
+            offset_unsealed,
+            cdc_meta,
+            checkpoint_updates,
+            bytes,
+        )
     }
 }
 
@@ -1260,6 +1284,7 @@ impl Buffers {
                 key,
                 payload,
                 &ingest_buffer_batch.offsets,
+                &ingest_buffer_batch.offset_unsealed,
                 ingest_buffer_batch.cdc_rows.take(),
                 ingest_buffer_batch.checkpoint_update.take(),
             )?;
@@ -1318,6 +1343,7 @@ impl Buffers {
                 .cloned()
                 .collect::<std::collections::HashMap<_, _>>(),
             snapshot.created_at,
+            &snapshot.offset_unsealed,
         )
         .await
         {
@@ -1409,14 +1435,21 @@ impl Buffers {
         config: &Config,
         offsets_db: &Offsets,
     ) -> Result<(u64, u64), ArrowError> {
-        let (to_flush_batches, to_flush_offsets, to_flush_cdc, to_flush_checkpoints, total_bytes) = {
+        let (
+            to_flush_batches,
+            to_flush_offsets,
+            to_flush_unsealed,
+            to_flush_cdc,
+            to_flush_checkpoints,
+            total_bytes,
+        ) = {
             let mut guard = SEGMENT_LIVE.lock().unwrap();
             if guard.batches.is_empty() {
                 return Ok((0, 0));
             }
             guard.flushed_at = SystemTime::now();
-            let (b, o, c, cp, bytes) = guard.take();
-            (b, o, c, cp, bytes)
+            let (b, o, u, c, cp, bytes) = guard.take();
+            (b, o, u, c, cp, bytes)
         };
 
         let mut meta: HashMap<PartitionKey, SegmentPartitionMeta> = HashMap::new();
@@ -1439,6 +1472,7 @@ impl Buffers {
             total_bytes,
             part_meta_blobs,
             to_flush_checkpoints,
+            to_flush_unsealed,
         );
 
         match Self::persist_snapshot_to_wal(config, &mut snapshot, offsets_db, "live flush").await {
@@ -4842,6 +4876,7 @@ mod tests_wal_commit {
 
         let ingest_batch = IngestBufferBatch {
             offsets: StdHashMap::from([(offset_key.clone(), 42_u64)]),
+            offset_unsealed: HashSet::new(),
             sink_ref: "data_outputs.test".to_string(),
             _namespace: "ns".to_string(),
             _partition: "".to_string(),

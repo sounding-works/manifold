@@ -128,6 +128,7 @@ impl DataSource for DataSourceHttpServerPlugin {
                             source_uri: format!("http_server://{}{}", addr, path),
                             namespace: Some("http_server".to_string()),
                             cdc_rows: None,
+                            seal: true,
                         }],
                     )?;
                 }

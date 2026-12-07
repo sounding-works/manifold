@@ -4,8 +4,6 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use chrono::{Duration, NaiveDate, Utc};
-use serde::Deserialize;
-use serde_derive::Serialize;
 use mfd_plugin_shared_api_source::{
     BearerAuth, DateWindowPlanner, OAuth2RefreshTokenAuth, RetryConfig, RetryableHttpClient,
     StaticBearerAuth,
@@ -18,9 +16,9 @@ use mfd_runtime_sdk::plugins::source_contract::{
 use mfd_runtime_sdk::plugins::{
     DataSource, SourceExecutionContract, SourceOnceContract, SourceSyncContext,
 };
-use mfd_runtime_sdk::{
-    load_checkpoint_payload, submit_payload_batches_durable, IngestBatch,
-};
+use mfd_runtime_sdk::{load_checkpoint_payload, submit_payload_batches_durable, IngestBatch};
+use serde::Deserialize;
+use serde_derive::Serialize;
 use tracing::info;
 
 use crate::meta_api::{
@@ -331,6 +329,7 @@ impl DataSourceMetaInstagramAdsPlugin {
                 source_uri: format!("meta-instagram-ads://act_{}/insights", self.ad_account_id),
                 namespace: Some(stream.namespace.to_string()),
                 cdc_rows: None,
+                seal: true,
             }],
         )?;
         Ok(())
@@ -1048,9 +1047,7 @@ mod tests {
         std::env::remove_var("SKIPPR_META_INSTAGRAM_ADS_FIXTURE_DIR");
     }
 
-    use mfd_runtime_sdk::plugins::{
-        OffsetValidationEntry, SourcePayloadTask, SourceSyncContext,
-    };
+    use mfd_runtime_sdk::plugins::{OffsetValidationEntry, SourcePayloadTask, SourceSyncContext};
     use mfd_runtime_sdk::protocol::RuntimeOffsetMaterializationHint;
     use mfd_runtime_sdk::ThroughputMetrics;
 

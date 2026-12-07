@@ -450,6 +450,7 @@ impl DataSourceS3Plugin {
         let mem_sem_clone = mem_sem.clone();
         let dl_sem_clone = dl_sem.clone();
         let inflate_ratio_clone = inflate_ratio;
+        let mem_budget_dl = mem_budget_mb;
         let download_stream = keys_stream
             .map(move |(key, size_bytes)| {
                 let s3 = s3_client_clone.clone();
@@ -457,11 +458,13 @@ impl DataSourceS3Plugin {
                 let mem = mem_sem_clone.clone();
                 let dl_ctrl = dl_sem_clone.clone();
                 let inflate_ratio = inflate_ratio_clone;
+                let mem_budget_dl = mem_budget_dl;
                 async move {
-                    // Acquire permits for estimated decompressed MiB (min 1)
-                    let est_uncompressed_bytes: u64 = (std::cmp::max(1i64, size_bytes) as u64)
-                        .saturating_mul(inflate_ratio as u64);
-                    let permits: u32 = ((est_uncompressed_bytes + 1_048_575) / 1_048_576) as u32;
+                    // Cap at the semaphore size. acquire_many(n) with n larger than
+                    // the budget waits forever (1.1GB * inflate 4 > CI 2048 MiB).
+                    let est_uncompressed_bytes: u64 =
+                        (size_bytes.max(1) as u64).saturating_mul(inflate_ratio as u64);
+                    let permits = download_memory_permits(size_bytes, inflate_ratio, mem_budget_dl);
                     // Retain memory permits for the lifetime of this task to avoid premature drop
                     let mut mem_permits: Vec<OwnedSemaphorePermit> = Vec::with_capacity(2);
                     if let Ok(p0) = mem.clone().acquire_many_owned(permits.max(1)).await {
@@ -493,8 +496,7 @@ impl DataSourceS3Plugin {
                                                 if extra > 0 {
                                                     if let Ok(p1) = mem
                                                         .clone()
-                                                        .acquire_many_owned(extra as u32)
-                                                        .await
+                                                        .try_acquire_many_owned(extra as u32)
                                                     {
                                                         mem_permits.push(p1);
                                                     }
@@ -749,6 +751,13 @@ impl DataSourceS3Plugin {
     }
 }
 
+fn download_memory_permits(size_bytes: i64, inflate_ratio: u32, mem_budget_mb: u32) -> u32 {
+    let budget = mem_budget_mb.max(1);
+    let est_uncompressed_bytes = (size_bytes.max(1) as u64).saturating_mul(inflate_ratio as u64);
+    let need = ((est_uncompressed_bytes + 1_048_575) / 1_048_576) as u32;
+    need.max(1).min(budget)
+}
+
 fn s3_spool_path(key: &str) -> std::path::PathBuf {
     let seq = S3_SPOOL_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
     let mut hasher = DefaultHasher::new();
@@ -847,6 +856,18 @@ mod tests {
             None,
             None,
         )
+    }
+
+    #[test]
+    fn download_memory_permits_never_exceed_the_semaphore_budget() {
+        let eleven_hundred_mb = 1_100_000_000i64;
+        let ci_budget = 2048u32;
+        assert_eq!(
+            download_memory_permits(eleven_hundred_mb, 4, ci_budget),
+            ci_budget
+        );
+        assert_eq!(download_memory_permits(1, 4, ci_budget), 1);
+        assert_eq!(download_memory_permits(8 * 1024 * 1024, 1, ci_budget), 8);
     }
 
     #[test]

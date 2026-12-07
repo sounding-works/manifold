@@ -101,6 +101,7 @@ impl DataSourceSftpPlugin {
             source_uri,
             namespace: Some(namespace),
             cdc_rows: None,
+            seal: true,
         })
     }
 

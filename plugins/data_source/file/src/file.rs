@@ -124,6 +124,7 @@ where
         source_uri: String::new(),
         namespace: None,
         cdc_rows: None,
+        seal: true,
     })
 }
 
@@ -425,10 +426,10 @@ mod tests {
     use arrow::array::{Int64Array, StringArray};
     use arrow::datatypes::{DataType, Field, Schema};
     use arrow::record_batch::RecordBatch;
-    use parquet::arrow::arrow_writer::ArrowWriter;
     use mfd_runtime_sdk::helpers::configuration::Config;
     use mfd_runtime_sdk::progress::OffsetKey;
     use mfd_runtime_sdk::IngestBatch;
+    use parquet::arrow::arrow_writer::ArrowWriter;
     use std::fs;
     use std::fs::File;
     use std::sync::Arc;

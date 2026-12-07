@@ -2,8 +2,6 @@ use crate::streams::{resolve_streams, StreamProfile, XAdsStreamDef, XAdsStreamKi
 use crate::x_ads_api::{normalize_account_id, parse_rows, XAdsApiClient, XOAuth1Credentials};
 use async_trait::async_trait;
 use chrono::{Duration, NaiveDate, Utc};
-use serde::Deserialize;
-use serde_derive::Serialize;
 use mfd_plugin_shared_api_source::{DateWindowPlanner, RetryConfig, RetryableHttpClient};
 use mfd_runtime_sdk::helpers::offsets::OffsetKey;
 use mfd_runtime_sdk::plugins::cdc::{CheckpointAuthority, CheckpointEnvelope, CheckpointKind};
@@ -13,10 +11,10 @@ use mfd_runtime_sdk::plugins::source_contract::{
 use mfd_runtime_sdk::plugins::{
     DataSource, SourceExecutionContract, SourceOnceContract, SourceSyncContext,
 };
-use mfd_runtime_sdk::{
-    load_checkpoint_payload, submit_payload_batches_durable, IngestBatch,
-};
 use mfd_runtime_sdk::ManifoldConfig;
+use mfd_runtime_sdk::{load_checkpoint_payload, submit_payload_batches_durable, IngestBatch};
+use serde::Deserialize;
+use serde_derive::Serialize;
 use std::sync::Arc;
 const CHECKPOINT_PAYLOAD_VERSION: u32 = 1;
 const DISCOVER_SAMPLE_DAYS: u32 = 3;
@@ -228,6 +226,7 @@ impl DataSourceXAdsPlugin {
                 source_uri: format!("x-ads://{}", self.account_id),
                 namespace: Some(s.namespace.to_string()),
                 cdc_rows: None,
+                seal: true,
             }],
         )?;
         Ok(())

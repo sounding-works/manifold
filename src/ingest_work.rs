@@ -737,12 +737,17 @@ fn ensure_partition_buffer_entry<'a>(
     buf.get_mut(key).expect("partition buffer entry")
 }
 
-fn update_partition_offset(entry: &mut IngestBufferBatch, ok: &OffsetKey, pos: u64) {
+fn update_partition_offset(entry: &mut IngestBufferBatch, ok: &OffsetKey, pos: u64, seal: bool) {
     match entry.offsets.get_mut(ok) {
         Some(existing) => *existing = (*existing).max(pos),
         None => {
             entry.offsets.insert(ok.clone(), pos);
         }
+    }
+    if seal {
+        entry.offset_unsealed.remove(ok);
+    } else {
+        entry.offset_unsealed.insert(ok.clone());
     }
 }
 
@@ -775,12 +780,14 @@ fn track_partition_offset_with_key(
     time_b: &Option<i64>,
     ok: &OffsetKey,
     pos: u64,
+    seal: bool,
     cdc_meta: Option<crate::plugins::cdc::WalRowMeta>,
     cdc_row_buf: &mut HashMap<IngestPartitionKey, Vec<crate::plugins::cdc::WalRowMeta>>,
 ) {
     let buffer_started = Instant::now();
     let entry = ensure_partition_buffer_entry(buf, key, || IngestBufferBatch {
         offsets: HashMap::new(),
+        offset_unsealed: HashSet::new(),
         sink_ref: primary_sink_ref.to_string(),
         _namespace: ns.to_string(),
         _partition: part.to_string(),
@@ -791,7 +798,7 @@ fn track_partition_offset_with_key(
         cdc_rows: None,
         checkpoint_update: None,
     });
-    update_partition_offset(entry, ok, pos);
+    update_partition_offset(entry, ok, pos, seal);
     if let Some(meta) = cdc_meta {
         push_cdc_row_meta(cdc_row_buf, key, meta);
     }
@@ -807,6 +814,7 @@ fn track_partition_offset_with_schema(
     time_b: &Option<i64>,
     ok: &OffsetKey,
     pos: u64,
+    seal: bool,
     cdc_meta: Option<crate::plugins::cdc::WalRowMeta>,
     cdc_row_buf: &mut HashMap<IngestPartitionKey, Vec<crate::plugins::cdc::WalRowMeta>>,
 ) -> IngestPartitionKey {
@@ -814,6 +822,7 @@ fn track_partition_offset_with_schema(
     let key = partition_key_for_record(primary_sink_ref, ns, part, time_b, schema_hash);
     let entry = ensure_partition_buffer_entry(buf, &key, || IngestBufferBatch {
         offsets: HashMap::new(),
+        offset_unsealed: HashSet::new(),
         sink_ref: primary_sink_ref.to_string(),
         _namespace: ns.to_string(),
         _partition: part.to_string(),
@@ -824,7 +833,7 @@ fn track_partition_offset_with_schema(
         cdc_rows: None,
         checkpoint_update: None,
     });
-    update_partition_offset(entry, ok, pos);
+    update_partition_offset(entry, ok, pos, seal);
     if let Some(meta) = cdc_meta {
         push_cdc_row_meta(cdc_row_buf, &key, meta);
     }
@@ -1009,6 +1018,7 @@ fn ingest_schema_arrow_batches(
             &skpr_time_bucket,
             &ingest_batch.offset_key,
             offset_pos,
+            ingest_batch.seal,
             None,
             &mut HashMap::new(),
         );
@@ -1358,6 +1368,7 @@ fn commit_deadletters(
                 key,
                 IngestBufferBatch {
                     offsets: std::mem::take(&mut dl_offsets),
+                    offset_unsealed: HashSet::new(),
                     sink_ref: deadletter_sink_ref,
                     _namespace: dl_ns,
                     _partition: String::new(),
@@ -1474,6 +1485,8 @@ pub struct IngestBatch {
     /// rows parsed from `data`. Sources that don't produce CDC leave this as
     /// `None` (append semantics).
     pub cdc_rows: Option<Vec<crate::plugins::cdc::WalRowMeta>>,
+    /// When false, WAL persists position and leaves the offset key open.
+    pub seal: bool,
 }
 
 impl IngestBatch {
@@ -1529,6 +1542,7 @@ impl IngestBatch {
             source_uri,
             namespace: namespace.map(|ns| storage_namespace(config, &ns)),
             cdc_rows: Self::normalize_cdc_rows(cdc_rows),
+            seal: true,
         }
     }
 
@@ -1697,6 +1711,7 @@ impl From<IngestBatch> for RuntimeRawIngestBatch {
             source_uri: batch.source_uri,
             namespace: batch.namespace,
             cdc_rows: batch.cdc_rows,
+            seal: batch.seal,
         }
     }
 }
@@ -1713,6 +1728,7 @@ impl IngestBatch {
             batch.cdc_rows,
         );
         ingest_batch.offset_pos = batch.offset_pos;
+        ingest_batch.seal = batch.seal;
         ingest_batch
     }
 }
@@ -3356,6 +3372,7 @@ impl Ingest {
                     let entry =
                         ensure_partition_buffer_entry(&mut buf, &key, || IngestBufferBatch {
                             offsets: HashMap::new(),
+                            offset_unsealed: HashSet::new(),
                             sink_ref: primary_sink_ref.clone(),
                             _namespace: namespace.clone(),
                             _partition: String::new(),
@@ -3366,7 +3383,12 @@ impl Ingest {
                             cdc_rows: None,
                             checkpoint_update: None,
                         });
-                    update_partition_offset(entry, &ingest_batch.offset_key, offset_pos);
+                    update_partition_offset(
+                        entry,
+                        &ingest_batch.offset_key,
+                        offset_pos,
+                        ingest_batch.seal,
+                    );
                     records_by_key.entry(key).or_default().extend(records);
                     key_ns += key_started
                         .map(|started| started.elapsed().as_nanos() as u64)
@@ -3433,6 +3455,7 @@ impl Ingest {
                 );
                 let entry = ensure_partition_buffer_entry(&mut buf, &key, || IngestBufferBatch {
                     offsets: HashMap::new(),
+                    offset_unsealed: HashSet::new(),
                     sink_ref: primary_sink_ref.clone(),
                     _namespace: namespace,
                     _partition: partition,
@@ -3443,7 +3466,12 @@ impl Ingest {
                     cdc_rows: None,
                     checkpoint_update: None,
                 });
-                update_partition_offset(entry, &ingest_batch.offset_key, offset_pos);
+                update_partition_offset(
+                    entry,
+                    &ingest_batch.offset_key,
+                    offset_pos,
+                    ingest_batch.seal,
+                );
                 records_by_key.entry(key).or_default().push(record);
             }
             key_ns += key_started
@@ -4271,6 +4299,7 @@ impl Ingest {
                                                     &skpr_time_bucket,
                                                     &ingest_batch.offset_key,
                                                     offset_pos,
+                                                    ingest_batch.seal,
                                                     row_cdc_meta,
                                                     &mut cdc_row_buf,
                                                 );
@@ -4359,6 +4388,7 @@ impl Ingest {
                                                     &skpr_time_bucket,
                                                     &ingest_batch.offset_key,
                                                     offset_pos,
+                                                    ingest_batch.seal,
                                                     row_cdc_meta,
                                                     &mut cdc_row_buf,
                                                 );
@@ -4473,6 +4503,7 @@ impl Ingest {
                                                 &skpr_time_bucket,
                                                 &ingest_batch.offset_key,
                                                 offset_pos,
+                                                ingest_batch.seal,
                                                 row_cdc_meta,
                                                 &mut cdc_row_buf,
                                             );
@@ -4960,6 +4991,7 @@ mod cdc_sidecar_tests {
             &None,
             &OffsetKey::new("ns", "p"),
             1,
+            true,
             Some(update_meta()),
             &mut cdc_row_buf,
         );
@@ -5395,6 +5427,7 @@ mod empty_ingest_tasks_tests {
             source_uri: String::new(),
             namespace,
             cdc_rows: None,
+            seal: true,
         }
     }
 

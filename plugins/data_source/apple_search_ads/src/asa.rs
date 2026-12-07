@@ -4,8 +4,6 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use chrono::{Duration, NaiveDate, Utc};
-use serde::Deserialize;
-use serde_derive::Serialize;
 use mfd_plugin_shared_api_source::{
     AppleAdsClientCredentialsAuth, DateWindowPlanner, RetryConfig, RetryableHttpClient,
 };
@@ -17,9 +15,9 @@ use mfd_runtime_sdk::plugins::source_contract::{
 use mfd_runtime_sdk::plugins::{
     DataSource, SourceExecutionContract, SourceOnceContract, SourceSyncContext,
 };
-use mfd_runtime_sdk::{
-    load_checkpoint_payload, submit_payload_batches_durable, IngestBatch,
-};
+use mfd_runtime_sdk::{load_checkpoint_payload, submit_payload_batches_durable, IngestBatch};
+use serde::Deserialize;
+use serde_derive::Serialize;
 use tokio::sync::Semaphore;
 use tracing::{info, warn};
 
@@ -363,6 +361,7 @@ impl DataSourceAppleSearchAdsPlugin {
                 ),
                 namespace: Some(stream.namespace.to_string()),
                 cdc_rows: None,
+                seal: true,
             }],
         )?;
         Ok(())
@@ -1203,9 +1202,7 @@ mod tests {
         std::env::remove_var("SKIPPR_APPLE_SEARCH_ADS_FIXTURE_DIR");
     }
 
-    use mfd_runtime_sdk::plugins::{
-        OffsetValidationEntry, SourcePayloadTask, SourceSyncContext,
-    };
+    use mfd_runtime_sdk::plugins::{OffsetValidationEntry, SourcePayloadTask, SourceSyncContext};
     use mfd_runtime_sdk::protocol::RuntimeOffsetMaterializationHint;
     use mfd_runtime_sdk::ThroughputMetrics;
 

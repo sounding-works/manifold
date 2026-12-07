@@ -4,11 +4,11 @@ use std::time::Instant;
 
 use async_trait::async_trait;
 use chrono::{Datelike, NaiveDate, Utc};
-use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
 use mfd_plugin_shared_api_source::{RetryConfig, RetryableHttpClient};
 use mfd_runtime_sdk::helpers::offsets::OffsetKey;
 use mfd_runtime_sdk::plugins::cdc::{CheckpointAuthority, CheckpointEnvelope, CheckpointKind};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 
 const CHECKPOINT_PAYLOAD_VERSION: u32 = 1;
 use mfd_runtime_sdk::plugins::source_contract::{
@@ -17,9 +17,7 @@ use mfd_runtime_sdk::plugins::source_contract::{
 use mfd_runtime_sdk::plugins::{
     DataSource, SourceExecutionContract, SourceOnceContract, SourceSyncContext,
 };
-use mfd_runtime_sdk::{
-    load_checkpoint_payload, submit_payload_batches_durable, IngestBatch,
-};
+use mfd_runtime_sdk::{load_checkpoint_payload, submit_payload_batches_durable, IngestBatch};
 use tracing::{info, warn};
 
 use crate::privacy::{PrivacyConfig, PrivacyStats};
@@ -382,6 +380,7 @@ impl DataSourceXeroAccountingPlugin {
                 source_uri: format!("xero://{}/{}", self.tenant_id, namespace),
                 namespace: Some(namespace.to_string()),
                 cdc_rows: None,
+                seal: true,
             }],
         )
         .map_err(std::io::Error::other)?;

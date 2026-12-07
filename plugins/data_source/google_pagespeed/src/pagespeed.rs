@@ -116,6 +116,7 @@ impl DataSourceGooglePageSpeedPlugin {
                 source_uri: format!("google-pagespeed://{}", self.config.site),
                 namespace: Some(namespace.to_string()),
                 cdc_rows: None,
+                seal: true,
             }],
         )?;
         Ok(())

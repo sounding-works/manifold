@@ -28,6 +28,7 @@ jobs:
       - run: python3 .github/scripts/test_host_dependency_boundaries.py
       - run: python3 .github/scripts/test_runtime_e2e_harness.py
       - run: python3 .github/scripts/test_seed_bike_hire_r2.py
+      - run: python3 .github/scripts/test_seed_large_object_r2.py
       - run: python3 .github/scripts/test_local_runtime_plugins.py
       - run: python3 .github/scripts/test_runtime_plugin_catalog.py
       - run: python3 .github/scripts/test_publish_runtime_plugins.py
@@ -375,6 +376,45 @@ jobs:
           chmod +x target/release/mfd-plugin-*
           python3 -m pip install --quiet boto3
           python3 tests/manifoldlake_e2e/run.py
+
+  e2e_s3_large_object:
+    if: github.event.pull_request.head.repo.full_name == github.repository || github.event_name != 'pull_request'
+    name: S3 1.1GB object to ManifoldLake (linux x86)
+    needs:
+      - linux_x86
+    runs-on: [self-hosted, mfd-linux-x64-32]
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Download mfd
+        uses: actions/download-artifact@v4
+        with:
+          name: mfd-linux_x86
+          path: mfd-linux_x86
+      - name: Download runtime plugins
+        uses: actions/download-artifact@v4
+        with:
+          name: runtime-plugin-binaries-linux_x86
+          path: runtime-plugin-binaries-linux_x86
+      - name: Make mfd executable
+        run: chmod +x ./mfd-linux_x86/mfd
+      - name: S3 1.1GB JSONL into ManifoldLake
+        uses: ./.github/actions/e2e/s3_manifoldlake_large_object
+        with:
+          mfd_path: ./mfd-linux_x86/mfd
+          plugin_binaries_dir: ./runtime-plugin-binaries-linux_x86
+          r2_account_id: ${{ secrets.R2_ACCOUNT_ID }}
+          r2_access_key_id: ${{ secrets.R2_ACCESS_KEY_ID }}
+          r2_secret_access_key: ${{ secrets.R2_SECRET_ACCESS_KEY }}
 
   linux_dst:
     if: github.event.pull_request.head.repo.full_name == github.repository || github.event_name != 'pull_request'

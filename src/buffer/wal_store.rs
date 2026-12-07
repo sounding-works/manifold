@@ -100,6 +100,7 @@ pub async fn persist_snapshot(
     part_meta_blobs: &HashMap<PartitionKey, Vec<u8>>,
     checkpoint_updates: &HashMap<String, crate::plugins::cdc::CheckpointEnvelope>,
     created_at: SystemTime,
+    unsealed: &std::collections::HashSet<crate::helpers::offsets::OffsetKey>,
 ) -> io::Result<SegmentWriteResult> {
     let handle = ingest_wal_handle()
         .ok_or_else(|| io::Error::other("WAL write requires an installed catalog handle"))?;
@@ -143,6 +144,7 @@ pub async fn persist_snapshot(
                         &key,
                         offsets,
                         checkpoint_updates,
+                        unsealed,
                     )
                     .await
                     .map_err(|err| io::Error::other(err.to_string()));
@@ -184,12 +186,13 @@ pub async fn persist_snapshot(
                     key,
                     offsets,
                     checkpoint_updates,
+                    unsealed,
                 )
                 .await
                 .map_err(|err| io::Error::other(err.to_string()))
         }
         WalStorage::Disk => handle
-            .persist_segment(
+            .persist_segment_unsealed(
                 snapshot_id,
                 offsets,
                 batches,
@@ -197,6 +200,7 @@ pub async fn persist_snapshot(
                 part_meta_blobs,
                 checkpoint_updates,
                 created_at,
+                unsealed,
             )
             .await
             .map_err(|err| io::Error::other(err.to_string())),

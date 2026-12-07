@@ -29,22 +29,108 @@ use crate::append_source_runtime::{
 /// Keep host-ingest frames under the runtime wire limit (see `wire::MAX_RUNTIME_FRAME_BYTES`).
 const MAX_SOURCE_PAYLOAD_FRAME_BYTES: usize = 256 * 1024 * 1024;
 const SOURCE_PAYLOAD_FRAME_HEADROOM: usize = 64 * 1024;
+/// JSONL payload cap so bincode wrapping stays under [`MAX_SOURCE_PAYLOAD_FRAME_BYTES`].
+const MAX_SOURCE_BATCH_PAYLOAD_BYTES: usize = 192 * 1024 * 1024;
+
+fn encoded_source_frame_len(tasks: &[Vec<RuntimeRawIngestBatch>]) -> usize {
+    bincode::serialize(&PluginDataFrame::SourcePayloadBatches {
+        request_id: 0,
+        tasks: tasks.to_vec(),
+    })
+    .map(|bytes| bytes.len())
+    .unwrap_or(usize::MAX)
+}
+
+fn split_raw_ingest_batch_with_limit(
+    batch: RuntimeRawIngestBatch,
+    limit: usize,
+) -> Vec<RuntimeRawIngestBatch> {
+    // Opt-in: whole-object file payloads (no CDC, no existing position).
+    // Postgres LSN / OTLP already set offset_pos and must keep auto-Closed.
+    if batch.data.len() <= limit
+        || batch.cdc_rows.is_some()
+        || batch.offset_pos.is_some()
+        || !batch.seal
+    {
+        return vec![batch];
+    }
+
+    let original_key = batch.offset_key.clone();
+    let source_uri = batch.source_uri.clone();
+    let namespace = batch.namespace.clone();
+    let data = batch.data;
+    let mut pieces = Vec::new();
+    let mut start = 0usize;
+    while start < data.len() {
+        let mut end = (start.saturating_add(limit)).min(data.len());
+        if end < data.len() {
+            if let Some(rel) = data[start..end].iter().rposition(|&b| b == b'\n') {
+                end = start + rel + 1;
+            } else if let Some(rel) = data[start..].iter().position(|&b| b == b'\n') {
+                end = start + rel + 1;
+            } else {
+                end = data.len();
+            }
+            if end == start {
+                end = data.len();
+            }
+        }
+        let is_last = end >= data.len();
+        let slice = data[start..end].to_vec();
+        let bytes = slice.len();
+        pieces.push(RuntimeRawIngestBatch {
+            offset_key: original_key.clone(),
+            data: slice,
+            bytes,
+            offset_pos: Some(end as u64),
+            source_uri: source_uri.clone(),
+            namespace: namespace.clone(),
+            cdc_rows: None,
+            seal: is_last,
+        });
+        start = end;
+    }
+    pieces
+}
+
+fn explode_oversized_tasks(
+    runtime_tasks: Vec<Vec<RuntimeRawIngestBatch>>,
+    batch_limit: usize,
+) -> Vec<Vec<RuntimeRawIngestBatch>> {
+    let mut out = Vec::new();
+    for task in runtime_tasks {
+        for batch in task {
+            for piece in split_raw_ingest_batch_with_limit(batch, batch_limit) {
+                out.push(vec![piece]);
+            }
+        }
+    }
+    out
+}
 
 fn chunk_source_payload_tasks(
     runtime_tasks: Vec<Vec<RuntimeRawIngestBatch>>,
 ) -> Vec<Vec<Vec<RuntimeRawIngestBatch>>> {
-    let limit = MAX_SOURCE_PAYLOAD_FRAME_BYTES.saturating_sub(SOURCE_PAYLOAD_FRAME_HEADROOM);
+    chunk_source_payload_tasks_with_limits(
+        runtime_tasks,
+        MAX_SOURCE_BATCH_PAYLOAD_BYTES,
+        MAX_SOURCE_PAYLOAD_FRAME_BYTES.saturating_sub(SOURCE_PAYLOAD_FRAME_HEADROOM),
+    )
+}
+
+fn chunk_source_payload_tasks_with_limits(
+    runtime_tasks: Vec<Vec<RuntimeRawIngestBatch>>,
+    batch_limit: usize,
+    frame_limit: usize,
+) -> Vec<Vec<Vec<RuntimeRawIngestBatch>>> {
+    let limit = frame_limit;
+    let runtime_tasks = explode_oversized_tasks(runtime_tasks, batch_limit);
     let mut chunks: Vec<Vec<Vec<RuntimeRawIngestBatch>>> = Vec::new();
     let mut current: Vec<Vec<RuntimeRawIngestBatch>> = Vec::new();
 
     for task in runtime_tasks {
         current.push(task);
-        let encoded_len = bincode::serialize(&PluginDataFrame::SourcePayloadBatches {
-            request_id: 0,
-            tasks: current.clone(),
-        })
-        .map(|bytes| bytes.len())
-        .unwrap_or(limit.saturating_add(1));
+        let encoded_len = encoded_source_frame_len(&current);
         if encoded_len > limit {
             let overflow = current
                 .pop()
@@ -374,6 +460,7 @@ impl SourceSyncContext for RuntimeSourceSyncContext {
                         source_uri: batch.source_uri,
                         namespace: batch.namespace,
                         cdc_rows: batch.cdc_rows,
+                        seal: batch.seal,
                     })
                     .collect::<Vec<_>>()
             })
@@ -386,7 +473,14 @@ impl SourceSyncContext for RuntimeSourceSyncContext {
             .map(|batch| batch.bytes)
             .sum::<usize>();
 
-        for chunk in chunk_source_payload_tasks(runtime_tasks) {
+        for (chunk_idx, chunk) in chunk_source_payload_tasks(runtime_tasks)
+            .into_iter()
+            .enumerate()
+        {
+            if chunk_idx > 0 && !request_ids.is_empty() {
+                self.ingest_ack_client.wait_for_request_ids(&request_ids)?;
+                request_ids.clear();
+            }
             let request_id = self.ingest_ack_client.next_request_id();
             self.ingest_ack_client.register_request(request_id);
             if let Err(err) = block_on_handle(&self.control_writer.handle, async {
@@ -798,5 +892,86 @@ mod tests {
             batch: Err(io::ErrorKind::Other),
         };
         assert!(partition_already_closed(&down, &key).is_err());
+    }
+
+    fn raw_jsonl_batch(partition: &str, body: &str) -> RuntimeRawIngestBatch {
+        let data = body.as_bytes().to_vec();
+        let bytes = data.len();
+        RuntimeRawIngestBatch {
+            offset_key: mfd_core::helpers::offsets::OffsetKey::new("bucket", partition),
+            data,
+            bytes,
+            offset_pos: None,
+            source_uri: format!("s3://bucket/{partition}"),
+            namespace: None,
+            cdc_rows: None,
+            seal: true,
+        }
+    }
+
+    #[test]
+    fn split_jsonl_batch_keeps_one_offset_key_and_seals_last() {
+        let batch = raw_jsonl_batch("obj.jsonl", "{\"a\":1}\n{\"b\":2}\n{\"c\":3}\n");
+        let pieces = split_raw_ingest_batch_with_limit(batch, 10);
+        assert!(pieces.len() >= 2, "pieces={}", pieces.len());
+        let last = pieces.last().unwrap();
+        assert_eq!(last.offset_key.partition, "obj.jsonl");
+        assert!(last.seal);
+        let mut prev_end = 0u64;
+        for piece in &pieces[..pieces.len() - 1] {
+            assert_eq!(piece.offset_key.partition, "obj.jsonl");
+            assert!(!piece.seal);
+            let end = piece.offset_pos.expect("chunk stamps exclusive end");
+            assert!(end > prev_end);
+            prev_end = end;
+        }
+        assert_eq!(
+            last.offset_pos,
+            Some(b"{\"a\":1}\n{\"b\":2}\n{\"c\":3}\n".len() as u64)
+        );
+        let joined: Vec<u8> = pieces.iter().flat_map(|p| p.data.iter().copied()).collect();
+        assert_eq!(joined, b"{\"a\":1}\n{\"b\":2}\n{\"c\":3}\n");
+    }
+
+    #[test]
+    fn split_skips_cdc_and_positioned_batches() {
+        let mut cdc = raw_jsonl_batch("obj.jsonl", "{\"a\":1}\n{\"b\":2}\n{\"c\":3}\n");
+        cdc.cdc_rows = Some(Vec::new());
+        assert_eq!(split_raw_ingest_batch_with_limit(cdc, 10).len(), 1);
+        let mut positioned = raw_jsonl_batch("obj.jsonl", "{\"a\":1}\n{\"b\":2}\n{\"c\":3}\n");
+        positioned.offset_pos = Some(9);
+        assert_eq!(split_raw_ingest_batch_with_limit(positioned, 10).len(), 1);
+    }
+
+    #[test]
+    fn explode_then_chunk_keeps_each_frame_under_wire_limit() {
+        let mut body = String::new();
+        for i in 0..80 {
+            body.push_str(&format!("{{\"n\":{i},\"pad\":\"xxxxxxxx\"}}\n"));
+        }
+        let batch = raw_jsonl_batch("big.jsonl", &body);
+        let batch_limit = 64;
+        let frame_limit = 4096;
+        let chunks =
+            chunk_source_payload_tasks_with_limits(vec![vec![batch]], batch_limit, frame_limit);
+        assert!(
+            chunks.len() >= 2,
+            "expected split frames, got {}",
+            chunks.len()
+        );
+        for chunk in &chunks {
+            assert!(
+                encoded_source_frame_len(chunk) <= frame_limit,
+                "frame encoded {} over {}",
+                encoded_source_frame_len(chunk),
+                frame_limit
+            );
+        }
+        let last_partition = chunks
+            .last()
+            .and_then(|c| c.last())
+            .and_then(|t| t.last())
+            .map(|b| b.offset_key.partition.as_str());
+        assert_eq!(last_partition, Some("big.jsonl"));
     }
 }
