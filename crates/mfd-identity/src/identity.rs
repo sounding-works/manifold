@@ -143,6 +143,13 @@ impl SegmentId {
         Ok(Self(value))
     }
 
+    pub fn from_session_request(
+        session: &str,
+        request_id: std::num::NonZeroU64,
+    ) -> Result<Self, PathError> {
+        Self::new(format!("{session}-{request_id}"))
+    }
+
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -169,5 +176,19 @@ mod tests {
         assert!(PipelineKey::parse_pipe_pk("acme#default#orders").is_err());
         assert!(PipelineKey::parse_pipe_pk("PIPE#acme#default#orders#extra").is_err());
         assert!(PipelineKey::parse_pipe_pk("RUN#t#r").is_err());
+    }
+
+    #[test]
+    fn segment_id_from_session_request_is_path_safe() {
+        let id = SegmentId::from_session_request(
+            "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+            std::num::NonZeroU64::new(7).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(id.as_str(), "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee-7");
+        assert!(
+            SegmentId::from_session_request("bad/id", std::num::NonZeroU64::new(1).unwrap())
+                .is_err()
+        );
     }
 }

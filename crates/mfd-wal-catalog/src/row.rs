@@ -45,11 +45,34 @@ impl CatalogFence {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum OffsetCursor {
+    Pos(u64),
+    Token(String),
+}
+
+impl OffsetCursor {
+    pub fn as_pos(&self) -> Option<u64> {
+        match self {
+            Self::Pos(v) => Some(*v),
+            Self::Token(_) => None,
+        }
+    }
+
+    pub fn merge_watermark(&self, other: &Self) -> Self {
+        match (self, other) {
+            (Self::Pos(a), Self::Pos(b)) => Self::Pos((*a).max(*b)),
+            (_, token @ Self::Token(_)) => token.clone(),
+            (token @ Self::Token(_), Self::Pos(_)) => token.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CommittedOffset {
     pub namespace: String,
     pub partition: String,
     pub filesize: u64,
-    pub position: u64,
+    pub cursor: OffsetCursor,
     pub closed: u64,
 }
 
@@ -322,7 +345,7 @@ mod tests {
                 namespace: "ns".into(),
                 partition: "p".into(),
                 filesize: 0,
-                position: 1,
+                cursor: OffsetCursor::Pos(1),
                 closed: 1,
             }],
             checkpoints: vec![],
@@ -443,5 +466,22 @@ mod tests {
         let src = include_str!("row.rs");
         assert!(!src.contains(concat!("ROW_MAX_", "BYTES")));
         assert!(!src.contains(concat!("RowToo", "Large")));
+    }
+
+    #[test]
+    fn offset_cursor_merge_prefers_token_and_max_pos() {
+        assert_eq!(
+            OffsetCursor::Pos(3).merge_watermark(&OffsetCursor::Pos(9)),
+            OffsetCursor::Pos(9)
+        );
+        assert_eq!(
+            OffsetCursor::Pos(3).merge_watermark(&OffsetCursor::Token("seq".into())),
+            OffsetCursor::Token("seq".into())
+        );
+        let bytes = bincode::serialize(&OffsetCursor::Token("abc".into())).unwrap();
+        assert_eq!(
+            bincode::deserialize::<OffsetCursor>(&bytes).unwrap(),
+            OffsetCursor::Token("abc".into())
+        );
     }
 }

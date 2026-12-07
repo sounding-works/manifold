@@ -298,7 +298,7 @@ pub fn apply(world: &mut World, op: Op) {
                 world.deadletter_skip = false;
                 return;
             }
-            if world.armed == Some(FailpointName::BeforeCatalogCommit) || world.disk_paused {
+            if world.armed == Some(FailpointName::BeforePayloadDurable) || world.disk_paused {
                 return;
             }
             let payloads_before = world.payloads.len();
@@ -368,6 +368,7 @@ pub fn apply(world: &mut World, op: Op) {
                 _ => world.armed = None,
             }
             world.catalog_committed = true;
+            index_trailing_payloads(world);
             world.offsets = world.payloads.len() as u64;
         }
         Op::HoldPin => {
@@ -477,6 +478,8 @@ fn apply_failpoint(world: &mut World, name: FailpointName) {
         FailpointName::BeforeCompactionSink
         | FailpointName::AfterCompactionSink
         | FailpointName::HoldBeforeCompactionSink => {}
+        FailpointName::BeforePayloadDurable => world.catalog_committed = false,
+        FailpointName::AfterPayloadDurable => world.catalog_committed = false,
     }
 }
 
@@ -504,6 +507,35 @@ fn segment_id_for(sha: &[u8; 32]) -> SegmentId {
 fn commit_ingest(world: &mut World, event: &WalEvent) -> bool {
     let sha = payload_sha(event);
     let segment_id = segment_id_for(&sha);
+    world
+        .payloads
+        .entry(segment_id.as_str().to_string())
+        .or_insert_with(|| event.clone());
+    if !world.catalog_committed {
+        return true;
+    }
+    commit_ingest_catalog(world, event, sha, segment_id)
+}
+
+fn index_trailing_payloads(world: &mut World) {
+    let events: Vec<WalEvent> = world.payloads.values().cloned().collect();
+    for event in events {
+        let sha = payload_sha(&event);
+        let segment_id = segment_id_for(&sha);
+        let key = CatalogKey::Segment(segment_id.clone());
+        if matches!(world.catalog.get(&key), Ok(Some(CatalogRow::Segment(_)))) {
+            continue;
+        }
+        let _ = commit_ingest_catalog(world, &event, sha, segment_id);
+    }
+}
+
+fn commit_ingest_catalog(
+    world: &mut World,
+    event: &WalEvent,
+    sha: [u8; 32],
+    segment_id: SegmentId,
+) -> bool {
     let key = CatalogKey::Segment(segment_id.clone());
     let mut txn = CatalogTxn::new();
     match world.catalog.get(&key) {
@@ -516,10 +548,6 @@ fn commit_ingest(world: &mut World, event: &WalEvent) -> bool {
             }
         }
         Ok(None) | Ok(Some(_)) | Err(_) => {
-            world
-                .payloads
-                .entry(segment_id.as_str().to_string())
-                .or_insert_with(|| event.clone());
             let row = SegmentRow {
                 segment_id,
                 seq: CatalogSeq::new(event.seq),
@@ -761,6 +789,8 @@ fn dst_failpoint_idx(name: FailpointName) -> u8 {
         FailpointName::BeforeCompactionSink => 3,
         FailpointName::AfterCompactionSink => 4,
         FailpointName::HoldBeforeCompactionSink => 5,
+        FailpointName::BeforePayloadDurable => 6,
+        FailpointName::AfterPayloadDurable => 7,
     }
 }
 
@@ -772,6 +802,8 @@ fn dst_op_from_failpoint_idx(idx: u8) -> Option<Op> {
         3 => Some(Op::Failpoint(FailpointName::BeforeCompactionSink)),
         4 => Some(Op::Failpoint(FailpointName::AfterCompactionSink)),
         5 => Some(Op::Failpoint(FailpointName::HoldBeforeCompactionSink)),
+        6 => Some(Op::Failpoint(FailpointName::BeforePayloadDurable)),
+        7 => Some(Op::Failpoint(FailpointName::AfterPayloadDurable)),
         _ => None,
     }
 }

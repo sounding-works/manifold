@@ -319,7 +319,7 @@ mod tests {
     use crate::buffer::segment_file::{PartitionKey, SegmentFile, WalPayload};
     use crate::discover::schema_alter::CanonicalAlter;
     use crate::discover::ManifoldDataType;
-    use crate::helpers::configuration::{Pipeline, Manifold, Transform};
+    use crate::helpers::configuration::{Manifold, Pipeline, Transform};
     use crate::helpers::wal_storage::ElStorageMode;
     use crate::migration::file::load_sql_file;
     use crate::plugins::alter_ddl::WarehouseDialect;
@@ -521,7 +521,7 @@ mod tests {
             schema_fingerprint: "schema".into(),
         };
         handle
-            .persist_segment(
+            .persist_indexed_for_test(
                 "live1",
                 &HashMap::new(),
                 &HashMap::from([(key, WalPayload::Arrow(vec![batch]))]),

@@ -25,7 +25,6 @@ pub struct WalCommitUnit {
 }
 
 struct RequestAckState {
-    remaining: usize,
     done: oneshot::Sender<WalPersistResult>,
 }
 
@@ -173,22 +172,16 @@ pub async fn submit(unit: WalCommitUnit) -> Result<(), String> {
     send_command(tx, WalWriterCommand::Submit(unit)).await
 }
 
-pub fn register_request_ack(
-    request_id: u64,
-    expected_units: usize,
-) -> oneshot::Receiver<WalPersistResult> {
+pub fn register_request_ack(request_id: u64) -> oneshot::Receiver<WalPersistResult> {
     let (tx, rx) = oneshot::channel();
-    if request_id == 0 || expected_units == 0 {
-        let _ = tx.send(Ok(()));
+    if request_id == 0 {
+        let _ = tx.send(Err("request_id 0 is illegal".to_string()));
         return rx;
     }
-    REQUEST_ACKS.lock().unwrap().insert(
-        request_id,
-        RequestAckState {
-            remaining: expected_units,
-            done: tx,
-        },
-    );
+    REQUEST_ACKS
+        .lock()
+        .unwrap()
+        .insert(request_id, RequestAckState { done: tx });
     rx
 }
 
@@ -196,20 +189,10 @@ fn complete_request_unit(request_id: u64, result: &WalPersistResult) {
     if request_id == 0 {
         return;
     }
-    let mut guard = REQUEST_ACKS.lock().unwrap();
-    let Some(state) = guard.get_mut(&request_id) else {
+    let Some(state) = REQUEST_ACKS.lock().unwrap().remove(&request_id) else {
         return;
     };
-    if result.is_err() {
-        let state = guard.remove(&request_id).unwrap();
-        let _ = state.done.send(result.clone());
-        return;
-    }
-    state.remaining = state.remaining.saturating_sub(1);
-    if state.remaining == 0 {
-        let state = guard.remove(&request_id).unwrap();
-        let _ = state.done.send(Ok(()));
-    }
+    let _ = state.done.send(result.clone());
 }
 
 pub fn complete_request_without_wal(request_id: u64) {
@@ -623,11 +606,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn request_ack_waits_for_all_registered_units() {
+    async fn request_ack_completes_on_one_persist() {
         let request_id = 9_000_001;
-        let mut rx = register_request_ack(request_id, 2);
-        complete_request_unit(request_id, &Ok(()));
-        assert!(rx.try_recv().is_err());
+        let rx = register_request_ack(request_id);
         complete_request_unit(request_id, &Ok(()));
         assert_eq!(rx.await.unwrap(), Ok(()));
     }
@@ -635,7 +616,7 @@ mod tests {
     #[tokio::test]
     async fn request_ack_completes_with_first_error() {
         let request_id = 9_000_002;
-        let rx = register_request_ack(request_id, 2);
+        let rx = register_request_ack(request_id);
         complete_request_unit(request_id, &Err("persist failed".to_string()));
         assert_eq!(rx.await.unwrap(), Err("persist failed".to_string()));
     }
@@ -643,31 +624,18 @@ mod tests {
     #[tokio::test]
     async fn request_ack_can_be_failed_explicitly() {
         let request_id = 9_000_003;
-        let rx = register_request_ack(request_id, 1);
+        let rx = register_request_ack(request_id);
         fail_request(request_id, "capacity exhausted");
         assert_eq!(rx.await.unwrap(), Err("capacity exhausted".to_string()));
     }
 
     #[tokio::test]
-    async fn fail_request_makes_late_unit_completions_harmless() {
-        let request_id = 9_000_005;
-        let rx = register_request_ack(request_id, 3);
-        fail_request(request_id, "yielded before remaining units scheduled");
-        // Sibling units that already ran, or complete after the shared fail, must not panic
-        // or resurrect the request.
-        complete_request_without_wal(request_id);
-        complete_request_unit(request_id, &Ok(()));
-        fail_request(request_id, "duplicate fail");
+    async fn request_id_zero_is_nak() {
+        let rx = register_request_ack(0);
         assert_eq!(
             rx.await.unwrap(),
-            Err("yielded before remaining units scheduled".to_string())
+            Err("request_id 0 is illegal".to_string())
         );
-    }
-
-    #[tokio::test]
-    async fn empty_request_ack_completes_immediately() {
-        let rx = register_request_ack(9_000_004, 0);
-        assert_eq!(rx.await.unwrap(), Ok(()));
     }
 
     #[tokio::test]

@@ -599,9 +599,7 @@ impl PipelineWalHandle {
         created_at: SystemTime,
         unsealed: &HashSet<OffsetKey>,
     ) -> Result<SegmentWriteResult, DurableError> {
-        let epoch = self.fence.epoch;
-        let fence = self.fence();
-        let id = SegmentId::new(snapshot_id).map_err(|err| DurableError::Io(err.to_string()))?;
+        let _id = SegmentId::new(snapshot_id).map_err(|err| DurableError::Io(err.to_string()))?;
         let encoded = encode_snapshot(
             offsets,
             batches,
@@ -610,11 +608,110 @@ impl PipelineWalHandle {
             created_at,
         )
         .map_err(DurableError::from)?;
+        crate::failpoint::hit(
+            crate::failpoint::FailpointName::BeforePayloadDurable,
+            &self.paths.root,
+        )?;
+        std::fs::create_dir_all(&self.paths.segs).map_err(DurableError::from)?;
+        let seg_file = SegmentFile::new(&self.paths.segs, snapshot_id)?;
+        if seg_file.path.exists() {
+            let existing = std::fs::read(&seg_file.path).map_err(DurableError::from)?;
+            let claimed = crate::buffer::segment_file::SegmentFile::verify_body_checksum(&existing)
+                .map_err(|err| DurableError::Io(err.to_string()))?;
+            if claimed != encoded.sha256 {
+                return Err(DurableError::ProtocolMismatch(
+                    "segment_id reuse with different payload sha".into(),
+                ));
+            }
+            crate::failpoint::hit(
+                crate::failpoint::FailpointName::AfterPayloadDurable,
+                &self.paths.root,
+            )?;
+            let _ = (offsets, checkpoint_updates, unsealed);
+            return Ok(SegmentWriteResult {
+                meta: encoded.meta,
+                total_rows: encoded.total_rows,
+                sha256: encoded.sha256,
+                location: SegmentWriteLocation::Disk {
+                    path: seg_file.path.clone(),
+                },
+            });
+        }
+        crate::buffer::segment_file::write_payload_atomically(&seg_file.path, &encoded.bytes)
+            .map_err(DurableError::from)?;
+        crate::failpoint::hit(
+            crate::failpoint::FailpointName::AfterPayloadDurable,
+            &self.paths.root,
+        )?;
+        let _ = (offsets, checkpoint_updates, unsealed);
+        Ok(SegmentWriteResult {
+            meta: encoded.meta,
+            total_rows: encoded.total_rows,
+            sha256: encoded.sha256,
+            location: SegmentWriteLocation::Disk {
+                path: seg_file.path.clone(),
+            },
+        })
+    }
+
+    #[cfg(test)]
+    pub async fn persist_indexed_for_test(
+        &self,
+        snapshot_id: &str,
+        offsets: &HashMap<OffsetKey, u64>,
+        batches: &HashMap<PartitionKey, WalPayload>,
+        partitions_meta: &HashMap<PartitionKey, (u64, SystemTime)>,
+        part_meta_blobs: &HashMap<PartitionKey, Vec<u8>>,
+        checkpoint_updates: &HashMap<String, CheckpointEnvelope>,
+        created_at: SystemTime,
+    ) -> Result<SegmentWriteResult, DurableError> {
+        let result = self
+            .persist_segment(
+                snapshot_id,
+                offsets,
+                batches,
+                partitions_meta,
+                part_meta_blobs,
+                checkpoint_updates,
+                created_at,
+            )
+            .await?;
+        self.index_written_segment(
+            snapshot_id,
+            &result,
+            offsets,
+            checkpoint_updates,
+            &HashSet::new(),
+        )
+        .await?;
+        Ok(result)
+    }
+
+    pub async fn index_written_segment(
+        &self,
+        snapshot_id: &str,
+        result: &SegmentWriteResult,
+        offsets: &HashMap<OffsetKey, u64>,
+        checkpoint_updates: &HashMap<String, CheckpointEnvelope>,
+        unsealed: &HashSet<OffsetKey>,
+    ) -> Result<(), DurableError> {
+        let epoch = self.fence.epoch;
+        let fence = self.fence();
+        let id = SegmentId::new(snapshot_id).map_err(|err| DurableError::Io(err.to_string()))?;
         let committed_offsets = committed_offsets_from(offsets, self.offsets.as_ref(), unsealed)?;
         let checkpoints = checkpoints_from(checkpoint_updates)?;
-        let slice_count = encoded.meta.num_partitions.max(1);
+        let slice_count = result.meta.num_partitions.max(1);
+        let location = match &result.location {
+            SegmentWriteLocation::Disk { path } => PayloadLocation::Disk {
+                path: path.to_string_lossy().into_owned(),
+            },
+            SegmentWriteLocation::S3 { key, bucket } => PayloadLocation::S3 {
+                bucket: bucket.clone(),
+                key: key.clone(),
+            },
+        };
         if let Some(row) = self.segment_row(&id)? {
-            if row.payload_sha256 != encoded.sha256 {
+            if row.payload_sha256 != result.sha256 {
                 return Err(DurableError::ProtocolMismatch(
                     "segment_id reuse with different payload sha".into(),
                 ));
@@ -622,24 +719,13 @@ impl PipelineWalHandle {
             self.offsets
                 .remember_committed(&committed_offsets, &checkpoints)
                 .map_err(DurableError::Io)?;
-            return Ok(SegmentWriteResult {
-                meta: encoded.meta,
-                total_rows: encoded.total_rows,
-                sha256: encoded.sha256,
-                location: match row.location {
-                    PayloadLocation::Disk { path } => SegmentWriteLocation::Disk {
-                        path: PathBuf::from(path),
-                    },
-                    PayloadLocation::S3 { bucket, key } => SegmentWriteLocation::S3 { key, bucket },
-                },
-            });
+            return Ok(());
         }
-        std::fs::create_dir_all(&self.paths.segs).map_err(DurableError::from)?;
-        let seg_file = SegmentFile::new(&self.paths.segs, snapshot_id)?;
-        crate::buffer::segment_file::write_payload_atomically(&seg_file.path, &encoded.bytes)
-            .map_err(DurableError::from)?;
-        let location = PayloadLocation::Disk {
-            path: seg_file.path.to_string_lossy().into_owned(),
+        let encoded = crate::buffer::segment_file::EncodedSnapshot {
+            bytes: Vec::new(),
+            sha256: result.sha256,
+            meta: result.meta.clone(),
+            total_rows: result.total_rows,
         };
         self.commit_new_segment(
             &id,
@@ -655,14 +741,7 @@ impl PipelineWalHandle {
         self.offsets
             .remember_committed(&committed_offsets, &checkpoints)
             .map_err(DurableError::Io)?;
-        Ok(SegmentWriteResult {
-            meta: encoded.meta,
-            total_rows: encoded.total_rows,
-            sha256: encoded.sha256,
-            location: SegmentWriteLocation::Disk {
-                path: seg_file.path.clone(),
-            },
-        })
+        Ok(())
     }
 
     pub fn segment_seq(&self, segment_id: &str) -> Result<Option<u64>, DurableError> {
@@ -769,42 +848,8 @@ impl PipelineWalHandle {
         checkpoint_updates: &HashMap<String, CheckpointEnvelope>,
         unsealed: &HashSet<OffsetKey>,
     ) -> Result<SegmentWriteResult, DurableError> {
-        let epoch = self.fence.epoch;
-        let fence = self.fence();
-        let id = SegmentId::new(snapshot_id).map_err(|err| DurableError::Io(err.to_string()))?;
-        let location = PayloadLocation::S3 {
-            bucket: bucket.to_string(),
-            key: object_key.to_string(),
-        };
-        let committed_offsets = committed_offsets_from(offsets, self.offsets.as_ref(), unsealed)?;
-        let checkpoints = checkpoints_from(checkpoint_updates)?;
-        let slice_count = encoded.meta.num_partitions.max(1);
-        let existing = self
-            .catalog
-            .get(&CatalogKey::Segment(id.clone()))
-            .map_err(|err| DurableError::Io(err.to_string()))?;
-        if let Some(CatalogRow::Segment(row)) = existing {
-            if row.payload_sha256 != encoded.sha256 {
-                return Err(DurableError::ProtocolMismatch(
-                    "segment_id reuse with different payload sha".into(),
-                ));
-            }
-        } else {
-            self.commit_new_segment(
-                &id,
-                encoded,
-                &location,
-                slice_count,
-                committed_offsets.clone(),
-                checkpoints.clone(),
-                fence,
-                epoch,
-            )
-            .await?;
-        }
-        self.offsets
-            .remember_committed(&committed_offsets, &checkpoints)
-            .map_err(DurableError::Io)?;
+        let _ = SegmentId::new(snapshot_id).map_err(|err| DurableError::Io(err.to_string()))?;
+        let _ = (offsets, checkpoint_updates, unsealed);
         Ok(SegmentWriteResult {
             meta: encoded.meta.clone(),
             total_rows: encoded.total_rows,
@@ -869,7 +914,7 @@ impl PipelineWalHandle {
                 namespace: namespace.to_string(),
                 partition: partition.to_string(),
                 filesize,
-                position,
+                cursor: mfd_wal_catalog::OffsetCursor::Pos(position),
                 closed: if closed { 1 } else { 0 },
             }],
             Vec::new(),
@@ -1286,7 +1331,7 @@ impl PipelineWalHandle {
                             namespace: hint.namespace().to_string(),
                             partition: hint.partition().to_string(),
                             filesize,
-                            position,
+                            cursor: mfd_wal_catalog::OffsetCursor::Pos(position),
                             closed: if closed { 1 } else { 0 },
                         }],
                         &[],
@@ -1564,7 +1609,7 @@ fn committed_offsets_from(
             namespace: key.namespace.clone(),
             partition: key.partition.clone(),
             filesize,
-            position: *position,
+            cursor: mfd_wal_catalog::OffsetCursor::Pos(*position),
             closed,
         });
     }
@@ -1655,6 +1700,16 @@ mod tests {
         (handle, offsets, kv)
     }
 
+    fn overlay_tuple(bytes: &[u8]) -> (u64, u64, u64) {
+        let (filesize, cursor, closed) =
+            crate::helpers::resume_overlay::decode_overlay_offset(bytes).expect("overlay");
+        let pos = match cursor {
+            mfd_wal_catalog::OffsetCursor::Pos(p) => p,
+            mfd_wal_catalog::OffsetCursor::Token(_) => panic!("expected Pos cursor"),
+        };
+        (filesize, pos, closed)
+    }
+
     fn offsets_family_empty(kv: &dyn mfd_wal_catalog::ManifoldStore) -> bool {
         kv.query_prefix(
             mfd_wal_catalog::StoreFamily::Offsets.prefix(),
@@ -1671,7 +1726,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let handle = leased_handle(dir.path());
         let result = handle
-            .persist_segment(
+            .persist_indexed_for_test(
                 "seg-1",
                 &HashMap::new(),
                 &HashMap::new(),
@@ -1713,7 +1768,7 @@ mod tests {
         let mut map = HashMap::new();
         map.insert(OffsetKey::new("ns", "part-a"), 7u64);
         handle
-            .persist_segment(
+            .persist_indexed_for_test(
                 "seg-live",
                 &map,
                 &HashMap::new(),
@@ -1728,8 +1783,9 @@ mod tests {
             .get_offset("ns", "part-a")
             .unwrap()
             .expect("catalog commit installs live resume");
-        assert_eq!(&live[8..16], &7u64.to_le_bytes());
-        assert_eq!(&live[16..24], &1u64.to_le_bytes());
+        let (_, pos, closed) = overlay_tuple(&live);
+        assert_eq!(pos, 7);
+        assert_eq!(closed, 1);
         assert!(
             offsets_family_empty(kv.as_ref()),
             "ingest must not write the offsets family"
@@ -1755,7 +1811,7 @@ mod tests {
             2u64,
         );
         handle
-            .persist_segment(
+            .persist_indexed_for_test(
                 "seg-file",
                 &map,
                 &HashMap::new(),
@@ -1787,8 +1843,9 @@ mod tests {
             )
             .unwrap()
             .expect("Closed must survive WAL reclaim across process restart");
-        assert_eq!(&closed[8..16], &2u64.to_le_bytes());
-        assert_eq!(&closed[16..24], &1u64.to_le_bytes());
+        let (_, pos, closed_flag) = overlay_tuple(&closed);
+        assert_eq!(pos, 2);
+        assert_eq!(closed_flag, 1);
     }
 
     #[tokio::test]
@@ -1804,8 +1861,9 @@ mod tests {
             .get_offset("ns", "part-hint")
             .unwrap()
             .expect("offset hint overlay");
-        assert_eq!(&live[8..16], &11u64.to_le_bytes());
-        assert_eq!(&live[16..24], &1u64.to_le_bytes());
+        let (_, pos, closed) = overlay_tuple(&live);
+        assert_eq!(pos, 11);
+        assert_eq!(closed, 1);
         let envelope = crate::plugins::cdc::CheckpointEnvelope::from_payload(
             crate::plugins::cdc::CheckpointAuthority::AdvisoryHint,
             crate::plugins::cdc::CheckpointKind::AdvisoryProgress,
@@ -1833,7 +1891,7 @@ mod tests {
         let mut map = HashMap::new();
         map.insert(OffsetKey::new("ns", "part-a"), 7u64);
         let err = match handle
-            .persist_segment(
+            .persist_indexed_for_test(
                 "seg-after",
                 &map,
                 &HashMap::new(),
@@ -1904,7 +1962,7 @@ mod tests {
                     namespace: "ns".into(),
                     partition: "part-hint".into(),
                     filesize: 42,
-                    position: 3,
+                    cursor: mfd_wal_catalog::OffsetCursor::Pos(3),
                     closed: 0,
                 }],
                 &[],
@@ -1913,7 +1971,7 @@ mod tests {
         let mut map = HashMap::new();
         map.insert(OffsetKey::new("ns", "part-hint"), 7u64);
         handle
-            .persist_segment(
+            .persist_indexed_for_test(
                 "seg-filesize",
                 &map,
                 &HashMap::new(),
@@ -1932,20 +1990,21 @@ mod tests {
             .get_offset("ns", "part-hint")
             .unwrap()
             .expect("hint overlay");
-        assert_eq!(&live[0..8], &42u64.to_le_bytes());
-        assert_eq!(&live[8..16], &11u64.to_le_bytes());
+        let (filesize, pos, _) = overlay_tuple(&live);
+        assert_eq!(filesize, 42);
+        assert_eq!(pos, 11);
         offsets.reset_published_ingest().unwrap();
         handle.republish_all().await.unwrap();
         let restarted = offsets
             .get_offset("ns", "part-hint")
             .unwrap()
             .expect("republish after overlay drop");
+        let (restarted_filesize, restarted_pos, _) = overlay_tuple(&restarted);
         assert_eq!(
-            &restarted[0..8],
-            &42u64.to_le_bytes(),
+            restarted_filesize, 42,
             "hint republish must not zero filesize already published from the segment row"
         );
-        assert_eq!(&restarted[8..16], &11u64.to_le_bytes());
+        assert_eq!(restarted_pos, 11);
         assert!(!offsets_family_empty(kv.as_ref()));
     }
 
@@ -1996,7 +2055,7 @@ mod tests {
             .unwrap()]),
         );
         handle
-            .persist_segment(
+            .persist_indexed_for_test(
                 "seg-part",
                 &HashMap::new(),
                 &batches,
@@ -2051,7 +2110,7 @@ mod tests {
             .unwrap()]),
         );
         handle
-            .persist_segment(
+            .persist_indexed_for_test(
                 "live-seg",
                 &HashMap::new(),
                 &batches,
@@ -2096,7 +2155,7 @@ mod tests {
                 .unwrap()]),
             );
             handle
-                .persist_segment(
+                .persist_indexed_for_test(
                     segment_id,
                     &HashMap::new(),
                     &batches,
@@ -2126,7 +2185,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let handle = leased_handle(dir.path());
         handle
-            .persist_segment(
+            .persist_indexed_for_test(
                 "seg-retry",
                 &HashMap::new(),
                 &HashMap::new(),
@@ -2138,7 +2197,7 @@ mod tests {
             .await
             .unwrap();
         handle
-            .persist_segment(
+            .persist_indexed_for_test(
                 "seg-retry",
                 &HashMap::new(),
                 &HashMap::new(),
@@ -2159,7 +2218,7 @@ mod tests {
         let handle = leased_handle(dir.path());
         crate::failpoint::arm(crate::failpoint::BEFORE_CATALOG_COMMIT);
         let err = match handle
-            .persist_segment(
+            .persist_indexed_for_test(
                 "seg-fp",
                 &HashMap::new(),
                 &HashMap::new(),
@@ -2253,7 +2312,7 @@ mod tests {
         let handle = leased_handle(dir.path());
         let (batches, _) = one_arrow_part();
         handle
-            .persist_segment(
+            .persist_indexed_for_test(
                 "idx-seg",
                 &HashMap::new(),
                 &batches,
@@ -2288,7 +2347,7 @@ mod tests {
         let handle = leased_handle(dir.path());
         let (batches, _) = one_arrow_part();
         handle
-            .persist_segment(
+            .persist_indexed_for_test(
                 "rebuild-seg",
                 &HashMap::new(),
                 &batches,
@@ -2339,7 +2398,7 @@ mod tests {
         let handle = leased_handle(dir.path());
         let (batches, key) = one_arrow_part();
         let result = handle
-            .persist_segment(
+            .persist_indexed_for_test(
                 "acked-mem",
                 &HashMap::new(),
                 &batches,
@@ -2422,7 +2481,7 @@ mod tests {
         let mut ids = Vec::new();
         for name in ["partial-a", "partial-b"] {
             let result = handle
-                .persist_segment(
+                .persist_indexed_for_test(
                     name,
                     &HashMap::new(),
                     &batches,
@@ -2493,27 +2552,24 @@ mod tests {
     }
 
     #[test]
-    fn persist_segment_checks_catalog_before_payload_write() {
+    fn persist_segment_acks_payload_without_catalog() {
         let src = include_str!("wal_handle.rs");
         let start = src
             .find("pub async fn persist_segment")
             .expect("persist_segment");
         let body = src[start..]
-            .split("fn segment_row(")
+            .split("pub async fn index_written_segment")
             .next()
             .expect("persist_segment body");
         assert!(
             !body.contains("SystemTime::now()"),
             "persist_segment must encode with the caller clock"
         );
-        let catalog_at = body.find("self.segment_row(&id)").expect("catalog check");
-        let write_at = body
-            .find("write_payload_atomically")
-            .expect("atomic payload write");
         assert!(
-            catalog_at < write_at,
-            "matching sha must skip payload rewrite"
+            !body.contains("commit_new_segment"),
+            "ACK persist must not catalog-commit"
         );
+        assert!(body.contains("write_payload_atomically"));
         let src = include_str!("wal_handle.rs");
         let map = src
             .find("fn catalog_durable_err")
@@ -2640,7 +2696,7 @@ mod tests {
         let handle = leased_handle(dir.path());
         let (batches, _) = one_arrow_part();
         handle
-            .persist_segment(
+            .persist_indexed_for_test(
                 "seg-mtime",
                 &HashMap::new(),
                 &batches,
@@ -2655,7 +2711,7 @@ mod tests {
         let before = std::fs::read(&path).unwrap();
         let mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
         handle
-            .persist_segment(
+            .persist_indexed_for_test(
                 "seg-mtime",
                 &HashMap::new(),
                 &batches,
@@ -2688,7 +2744,7 @@ mod tests {
         let handle = PipelineWalHandle::new(key, paths, failing.clone(), offsets, fence);
         let batches = two_arrow_parts();
         handle
-            .persist_segment(
+            .persist_indexed_for_test(
                 "seg-occ",
                 &HashMap::new(),
                 &batches,
@@ -2718,7 +2774,7 @@ mod tests {
         let handle = leased_handle(dir.path());
         let batches = two_arrow_parts();
         handle
-            .persist_segment(
+            .persist_indexed_for_test(
                 "seg-union",
                 &HashMap::new(),
                 &batches,

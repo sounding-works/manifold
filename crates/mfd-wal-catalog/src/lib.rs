@@ -34,8 +34,8 @@ pub use memory_kv::{
 pub use row::{
     CatalogFence, CatalogOp, CatalogRow, CatalogSeq, CommittedCheckpoint, CommittedOffset,
     CompactionRow, CompactionState, ControlBody, ControlRow, DeleteCond, FormatPhase, FormatRow,
-    PayloadLocation, PutCond, SegmentIndexRow, SegmentRow, SeqRow, SliceBitmap, SliceDirEntry,
-    FORMAT_VERSION,
+    OffsetCursor, PayloadLocation, PutCond, SegmentIndexRow, SegmentRow, SeqRow, SliceBitmap,
+    SliceDirEntry, FORMAT_VERSION,
 };
 pub use slatedb_kv::{SlateDbManifoldStore, SlateDbMemoryBackend, SlateDbReadStore};
 pub use store::{query_all, reset_catalog, WalCatalogRead, WalCatalogStore};

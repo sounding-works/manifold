@@ -531,14 +531,10 @@ pub fn parse_s3_prefix(prefix_url: &str) -> std::io::Result<(String, String)> {
 
 pub fn snapshot_body_key(prefix_url: &str, snapshot_id: &str) -> std::io::Result<(String, String)> {
     let (bucket, base) = parse_s3_prefix(prefix_url)?;
-    let now = chrono::Utc::now();
-    let key_prefix = format!(
-        "{}/p_year={}/p_month={}/p_day={}",
-        base,
-        now.format("%Y"),
-        now.format("%m"),
-        now.format("%d")
-    );
-    let seg_key = format!("{}/{}.seg", key_prefix, snapshot_id);
+    let seg_key = if base.is_empty() {
+        format!("{snapshot_id}.seg")
+    } else {
+        format!("{base}/{snapshot_id}.seg")
+    };
     Ok((bucket, seg_key))
 }

@@ -229,7 +229,7 @@ mod tests {
             schema_fingerprint: "schema".into(),
         };
         handle
-            .persist_segment(
+            .persist_indexed_for_test(
                 "t1",
                 &HashMap::new(),
                 &HashMap::from([(key, WalPayload::Arrow(vec![batch]))]),
@@ -331,7 +331,7 @@ mod tests {
             schema_fingerprint: "schema".into(),
         };
         handle
-            .persist_segment(
+            .persist_indexed_for_test(
                 "t1",
                 &HashMap::new(),
                 &HashMap::from([(key, WalPayload::Arrow(vec![batch]))]),

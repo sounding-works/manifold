@@ -1069,10 +1069,7 @@ pub async fn sync_runtime_input_plugin(
                             error: None,
                         });
                     } else {
-                        let ack_rx = crate::buffer::wal_writer::register_request_ack(
-                            request_id,
-                            non_empty_tasks,
-                        );
+                        let ack_rx = crate::buffer::wal_writer::register_request_ack(request_id);
                         let ack_tx = ingest_ack_tx.clone();
                         tokio::spawn(async move {
                             let error = match ack_rx.await {

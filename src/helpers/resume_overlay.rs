@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use crate::helpers::offsets::{OffsetTypes, OffsetValue};
 use mfd_identity::{decide_wal_publish, OffsetPublishError, PublishAction, PublishMode};
 use mfd_wal_catalog::{CatalogFence, KvOp, ManifoldStore, StoreFamily};
-use zerocopy::{byteorder::U64, AsBytes, LayoutVerified};
+use zerocopy::byteorder::U64;
 
 pub trait ResumeOverlay: Send + Sync {
     fn get_bytes(&self, sk: &str) -> Result<Option<Vec<u8>>, String>;
@@ -39,19 +39,31 @@ pub trait ResumeOverlay: Send + Sync {
 }
 
 pub fn committed_offset_bytes(offset: &mfd_wal_catalog::CommittedOffset) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(24);
-    bytes.extend_from_slice(&offset.filesize.to_le_bytes());
-    bytes.extend_from_slice(&offset.position.to_le_bytes());
-    bytes.extend_from_slice(&offset.closed.to_le_bytes());
-    bytes
+    bincode::serialize(&(offset.filesize, offset.cursor.clone(), offset.closed))
+        .expect("CommittedOffset overlay encodes")
+}
+
+pub fn decode_overlay_offset(bytes: &[u8]) -> Option<(u64, mfd_wal_catalog::OffsetCursor, u64)> {
+    if let Ok(decoded) = bincode::deserialize::<(u64, mfd_wal_catalog::OffsetCursor, u64)>(bytes) {
+        return Some(decoded);
+    }
+    if bytes.len() == 24 {
+        let filesize = u64::from_le_bytes(bytes[0..8].try_into().ok()?);
+        let position = u64::from_le_bytes(bytes[8..16].try_into().ok()?);
+        let closed = u64::from_le_bytes(bytes[16..24].try_into().ok()?);
+        return Some((
+            filesize,
+            mfd_wal_catalog::OffsetCursor::Pos(position),
+            closed,
+        ));
+    }
+    None
 }
 
 pub fn filesize_from_offset_bytes(bytes: &[u8]) -> u64 {
-    if bytes.len() == 24 {
-        u64::from_le_bytes(bytes[0..8].try_into().unwrap())
-    } else {
-        0
-    }
+    decode_overlay_offset(bytes)
+        .map(|(filesize, _, _)| filesize)
+        .unwrap_or(0)
 }
 
 pub fn publish_committed(
@@ -301,38 +313,46 @@ impl ResumeOverlay for Arc<dyn ResumeOverlay> {
     }
 }
 
+pub fn offset_value_from_overlay_bytes(bytes: &[u8]) -> Result<OffsetValue, String> {
+    let (filesize, cursor, closed) =
+        decode_overlay_offset(bytes).ok_or_else(|| "offset bytes do not fit schema".to_string())?;
+    Ok(OffsetValue {
+        filesize: U64::new(filesize),
+        line: U64::new(cursor.as_pos().unwrap_or(0)),
+        closed: U64::new(closed),
+    })
+}
+
 pub fn apply_offset_field(
     existing: Option<Vec<u8>>,
     offset_type: OffsetTypes,
     offset: u64,
     position_max: bool,
 ) -> Result<Vec<u8>, String> {
-    let mut backing = existing.unwrap_or_else(|| {
-        OffsetValue {
-            filesize: U64::new(0),
-            line: U64::new(0),
-            closed: U64::new(0),
-        }
-        .as_bytes()
-        .to_vec()
-    });
-    let layout: LayoutVerified<&mut [u8], OffsetValue> =
-        LayoutVerified::new_unaligned(backing.as_mut_slice())
-            .ok_or_else(|| "offset bytes do not fit schema".to_string())?;
-    let value: &mut OffsetValue = layout.into_mut();
+    let (mut filesize, mut cursor, mut closed) = match existing.as_deref() {
+        Some(bytes) => decode_overlay_offset(bytes)
+            .ok_or_else(|| "offset bytes do not fit schema".to_string())?,
+        None => (0, mfd_wal_catalog::OffsetCursor::Pos(0), 0),
+    };
     match offset_type {
-        OffsetTypes::Filesize => value.filesize = U64::new(offset),
+        OffsetTypes::Filesize => filesize = offset,
         OffsetTypes::Position => {
-            let current = value.line.get();
-            value.line = U64::new(if position_max {
+            let current = cursor.as_pos().unwrap_or(0);
+            cursor = mfd_wal_catalog::OffsetCursor::Pos(if position_max {
                 current.max(offset)
             } else {
                 offset
             });
         }
-        OffsetTypes::Closed => value.closed = U64::new(offset),
+        OffsetTypes::Closed => closed = offset,
     }
-    Ok(backing)
+    Ok(committed_offset_bytes(&mfd_wal_catalog::CommittedOffset {
+        namespace: String::new(),
+        partition: String::new(),
+        filesize,
+        cursor,
+        closed,
+    }))
 }
 
 #[cfg(test)]
@@ -369,14 +389,15 @@ mod tests {
                     namespace: "ns".into(),
                     partition: "p".into(),
                     filesize: 0,
-                    position: 9,
+                    cursor: mfd_wal_catalog::OffsetCursor::Pos(9),
                     closed: 1,
                 }],
                 &[],
             )
             .unwrap();
         let live = store.get_offset("ns", "p").unwrap().expect("overlay");
-        assert_eq!(&live[8..16], &9u64.to_le_bytes());
+        let (_, cursor, _) = decode_overlay_offset(&live).expect("typed overlay");
+        assert_eq!(cursor, mfd_wal_catalog::OffsetCursor::Pos(9));
         let family = kv
             .query_prefix(StoreFamily::Offsets.prefix(), None, usize::MAX)
             .unwrap();
@@ -394,7 +415,7 @@ mod tests {
             namespace: "ns".into(),
             partition: "p".into(),
             filesize: 42,
-            position: 9,
+            cursor: mfd_wal_catalog::OffsetCursor::Pos(9),
             closed: 1,
         });
         assert_eq!(filesize_from_offset_bytes(&bytes), 42);
@@ -424,6 +445,24 @@ mod tests {
         let err =
             apply_offset_field(Some(vec![1, 2, 3]), OffsetTypes::Closed, 1, false).unwrap_err();
         assert_eq!(err, "offset bytes do not fit schema");
+    }
+
+    #[test]
+    fn apply_offset_field_updates_bincode_overlay() {
+        let stored = committed_offset_bytes(&mfd_wal_catalog::CommittedOffset {
+            namespace: "ns".into(),
+            partition: "p".into(),
+            filesize: 10,
+            cursor: mfd_wal_catalog::OffsetCursor::Pos(3),
+            closed: 0,
+        });
+        let next = apply_offset_field(Some(stored), OffsetTypes::Position, 9, true).unwrap();
+        let (filesize, cursor, closed) = decode_overlay_offset(&next).expect("bincode overlay");
+        assert_eq!(filesize, 10);
+        assert_eq!(cursor, mfd_wal_catalog::OffsetCursor::Pos(9));
+        assert_eq!(closed, 0);
+        let value = offset_value_from_overlay_bytes(&next).unwrap();
+        assert_eq!(value.line.get(), 9);
     }
 
     #[test]

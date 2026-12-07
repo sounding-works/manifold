@@ -16,6 +16,8 @@ pub const AFTER_CATALOG_COMMIT: &str = "after_catalog_commit";
 pub const BEFORE_COMPACTION_SINK: &str = "before_compaction_sink";
 pub const AFTER_COMPACTION_SINK: &str = "after_compaction_sink";
 pub const HOLD_BEFORE_COMPACTION_SINK: &str = "hold_before_compaction_sink";
+pub const BEFORE_PAYLOAD_DURABLE: &str = "before_payload_durable";
+pub const AFTER_PAYLOAD_DURABLE: &str = "after_payload_durable";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FailpointName {
@@ -24,15 +26,19 @@ pub enum FailpointName {
     BeforeCompactionSink,
     AfterCompactionSink,
     HoldBeforeCompactionSink,
+    BeforePayloadDurable,
+    AfterPayloadDurable,
 }
 
 impl FailpointName {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 7] = [
         Self::BeforeCatalogCommit,
         Self::AfterCatalogCommit,
         Self::BeforeCompactionSink,
         Self::AfterCompactionSink,
         Self::HoldBeforeCompactionSink,
+        Self::BeforePayloadDurable,
+        Self::AfterPayloadDurable,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -42,6 +48,8 @@ impl FailpointName {
             Self::BeforeCompactionSink => BEFORE_COMPACTION_SINK,
             Self::AfterCompactionSink => AFTER_COMPACTION_SINK,
             Self::HoldBeforeCompactionSink => HOLD_BEFORE_COMPACTION_SINK,
+            Self::BeforePayloadDurable => BEFORE_PAYLOAD_DURABLE,
+            Self::AfterPayloadDurable => AFTER_PAYLOAD_DURABLE,
         }
     }
 
@@ -52,6 +60,8 @@ impl FailpointName {
             BEFORE_COMPACTION_SINK => Ok(Self::BeforeCompactionSink),
             AFTER_COMPACTION_SINK => Ok(Self::AfterCompactionSink),
             HOLD_BEFORE_COMPACTION_SINK => Ok(Self::HoldBeforeCompactionSink),
+            BEFORE_PAYLOAD_DURABLE => Ok(Self::BeforePayloadDurable),
+            AFTER_PAYLOAD_DURABLE => Ok(Self::AfterPayloadDurable),
             other => Err(DurableError::ProtocolMismatch(format!(
                 "unknown failpoint '{other}'"
             ))),
@@ -274,6 +284,8 @@ mod tests {
             FailpointName::AfterCatalogCommit,
             FailpointName::BeforeCompactionSink,
             FailpointName::AfterCompactionSink,
+            FailpointName::BeforePayloadDurable,
+            FailpointName::AfterPayloadDurable,
         ];
         for name in names {
             let dir = tempfile::tempdir().unwrap();

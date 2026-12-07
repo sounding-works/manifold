@@ -1707,7 +1707,7 @@ impl From<IngestBatch> for RuntimeRawIngestBatch {
             offset_key: batch.offset_key,
             data: batch.data,
             bytes: batch.bytes,
-            offset_pos: batch.offset_pos,
+            offset_cursor: batch.offset_pos.map(mfd_wal_catalog::OffsetCursor::Pos),
             source_uri: batch.source_uri,
             namespace: batch.namespace,
             cdc_rows: batch.cdc_rows,
@@ -1727,7 +1727,7 @@ impl IngestBatch {
             batch.namespace,
             batch.cdc_rows,
         );
-        ingest_batch.offset_pos = batch.offset_pos;
+        ingest_batch.offset_pos = batch.offset_cursor.and_then(|c| c.as_pos());
         ingest_batch.seal = batch.seal;
         ingest_batch
     }
@@ -5526,7 +5526,7 @@ mod empty_ingest_tasks_tests {
             Box::new(crate::plugins::NoopOutputPlugin);
         let output = Arc::new(noop);
         let submit_id = 9_100_001;
-        let mut rx = crate::buffer::wal_writer::register_request_ack(submit_id, 1);
+        let mut rx = crate::buffer::wal_writer::register_request_ack(submit_id);
         tasks.add(
             IngestTask::new(
                 vec![json_file_discover_batch(

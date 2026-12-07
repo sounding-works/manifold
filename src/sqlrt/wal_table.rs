@@ -676,7 +676,7 @@ mod tests {
             .unwrap()]),
         );
         handle
-            .persist_segment(
+            .persist_indexed_for_test(
                 "pinned-seg",
                 &HashMap::new(),
                 &first,
@@ -704,7 +704,7 @@ mod tests {
             .unwrap()]),
         );
         handle
-            .persist_segment(
+            .persist_indexed_for_test(
                 "after-pin",
                 &HashMap::new(),
                 &second,
@@ -773,7 +773,7 @@ mod tests {
             .unwrap()]),
         );
         handle
-            .persist_segment(
+            .persist_indexed_for_test(
                 "live-seg",
                 &HashMap::new(),
                 &batches,
@@ -902,7 +902,7 @@ mod tests {
         let mut blobs = std::collections::HashMap::new();
         blobs.insert(part, bincode::serialize(&meta).unwrap());
         handle
-            .persist_segment(
+            .persist_indexed_for_test(
                 segment_id,
                 &std::collections::HashMap::new(),
                 &batches,
@@ -1046,7 +1046,7 @@ mod tests {
             .unwrap()]),
         );
         handle
-            .persist_segment(
+            .persist_indexed_for_test(
                 "append-seg",
                 &std::collections::HashMap::new(),
                 &append,
@@ -1211,7 +1211,7 @@ mod tests {
             );
         }
         handle
-            .persist_segment(
+            .persist_indexed_for_test(
                 "seg-part",
                 &std::collections::HashMap::new(),
                 &batches,

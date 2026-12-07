@@ -141,7 +141,7 @@ mod tests {
             .unwrap()]),
         );
         handle
-            .persist_segment(
+            .persist_indexed_for_test(
                 segment_id,
                 &HashMap::new(),
                 &batches,
@@ -255,7 +255,7 @@ mod tests {
             );
         }
         handle
-            .persist_segment(
+            .persist_indexed_for_test(
                 "live-seg",
                 &HashMap::new(),
                 &batches,
@@ -311,7 +311,7 @@ mod tests {
             );
         }
         handle
-            .persist_segment(
+            .persist_indexed_for_test(
                 "seg-part",
                 &HashMap::new(),
                 &batches,

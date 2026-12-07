@@ -15,6 +15,7 @@ pub async fn wal_startup(
     let started = std::time::Instant::now();
     reject_leftover_wal_files(handle)?;
     reject_leftover_slice_keys(config)?;
+    crate::buffer::wal_index::index_unindexed_payloads(handle, config).await?;
     crate::buffer::ingest_buffer::Buffers::hydrate_from_catalog(handle, config);
     let acked = handle.apply_acked_in_memory()?;
     tracing::info!(compactions = acked.len(), "WAL catalog redo_acked begin");
@@ -158,7 +159,7 @@ mod tests {
         let handle = test_handle(dir.path());
         let (batches, parts_meta) = one_batch();
         let result = handle
-            .persist_segment(
+            .persist_indexed_for_test(
                 "acked-seg",
                 &HashMap::new(),
                 &batches,
@@ -277,7 +278,7 @@ mod tests {
             .build()
             .unwrap();
         runtime
-            .block_on(handle.persist_segment(
+            .block_on(handle.persist_indexed_for_test(
                 "log-seg",
                 &HashMap::new(),
                 &batches,
@@ -386,7 +387,7 @@ mod tests {
         let handle = test_handle(dir.path());
         let (batches, parts_meta) = one_batch();
         handle
-            .persist_segment(
+            .persist_indexed_for_test(
                 "live-seg",
                 &HashMap::new(),
                 &batches,
