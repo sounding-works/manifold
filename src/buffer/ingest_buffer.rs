@@ -1543,6 +1543,14 @@ impl Buffers {
 
     pub async fn drain_and_stop_compactor(config: &Config, offsets_db: Arc<Offsets>) -> bool {
         let _ = flush_all_segments(config, offsets_db).await;
+        if let Some(handle) = crate::buffer::wal_store::ingest_wal_handle() {
+            if let Err(err) =
+                crate::buffer::wal_index::index_unindexed_payloads(&handle, config).await
+            {
+                tracing::error!(error = %err, "trailing WAL index before compact drain failed");
+                return false;
+            }
+        }
         let tx = {
             let mut guard = match COMPACTOR_COMMAND_TX.lock() {
                 Ok(g) => g,
@@ -5978,6 +5986,31 @@ mod clustered_flush_retry_tests {
         let restore = concat!("restore_after_", "failed_flush");
         assert!(!src.contains(restore));
         assert!(src.contains("concatenate those retries into one segment"));
+    }
+}
+
+#[cfg(test)]
+mod compact_drain_index_tests {
+    #[test]
+    fn drain_indexes_trailing_payloads_before_compact() {
+        let src = include_str!("ingest_buffer.rs");
+        let start = src
+            .find("pub async fn drain_and_stop_compactor")
+            .expect("drain_and_stop_compactor");
+        let body = src[start..]
+            .split("pub fn wake_compactor")
+            .next()
+            .unwrap_or(&src[start..]);
+        let index_at = body
+            .find("index_unindexed_payloads")
+            .expect("compact drain must index trailing payloads");
+        let compact_at = body
+            .find("CompactorCommand::DrainAndStop")
+            .expect("DrainAndStop");
+        assert!(
+            index_at < compact_at,
+            "L6: indexer must accept payloads before compact drain"
+        );
     }
 }
 
