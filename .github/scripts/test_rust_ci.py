@@ -231,6 +231,8 @@ class RustCiTests(unittest.TestCase):
         self.assertIn("1.1GB", large_object_action)
         self.assertIn("seed.ROW_COUNT", large_object_run)
         self.assertIn("iceberg_scan", large_object_run)
+        self.assertIn("AWS_ENDPOINT_URL_DYNAMODB", large_object_run)
+        self.assertIn("mfd_query_count(mfd, config, env)", large_object_run)
         self.assertIn("large-object/", large_object_yml)
         self.assertIn("ManifoldLake:", large_object_yml)
         file_duckdb = text.split("\n  e2e_file_duckdb:", 1)[1].split("\n  e2e_slatedb_file:", 1)[0]

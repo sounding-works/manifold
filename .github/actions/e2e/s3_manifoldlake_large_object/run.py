@@ -36,6 +36,19 @@ def run(cmd: list[str], env: dict[str, str] | None = None) -> None:
     subprocess.run(cmd, check=True, env=env)
 
 
+def process_env(work: Path) -> dict[str, str]:
+    env = os.environ.copy()
+    env["DATA_DIR"] = str(work / "data")
+    env["DATA_DIR_MIN_FREE_BYTES"] = "0"
+    env["DATA_DIR_HIGH_WATERMARK_PCT"] = "0"
+    env["AWS_ACCESS_KEY_ID"] = os.environ["R2_ACCESS_KEY_ID"]
+    env["AWS_SECRET_ACCESS_KEY"] = os.environ["R2_SECRET_ACCESS_KEY"]
+    env["AWS_DEFAULT_REGION"] = "auto"
+    env["AWS_EC2_METADATA_DISABLED"] = "true"
+    env["AWS_ENDPOINT_URL_DYNAMODB"] = f"http://127.0.0.1:{DDB_PORT}"
+    return env
+
+
 def duckdb_count(scan: Path) -> int:
     duckdb = shutil.which("duckdb")
     if duckdb is None:
@@ -58,11 +71,7 @@ def duckdb_count(scan: Path) -> int:
     return int(lines[-1])
 
 
-def mfd_query_count(mfd: Path, config: Path, work: Path) -> int:
-    env = os.environ.copy()
-    env["DATA_DIR"] = str(work / "data")
-    env["DATA_DIR_MIN_FREE_BYTES"] = "0"
-    env["DATA_DIR_HIGH_WATERMARK_PCT"] = "0"
+def mfd_query_count(mfd: Path, config: Path, env: dict[str, str]) -> int:
     result = subprocess.run(
         [
             str(mfd),
@@ -73,17 +82,22 @@ def mfd_query_count(mfd: Path, config: Path, work: Path) -> int:
             "--sql",
             f"SELECT count(*) FROM {PIPELINE}.{PIPELINE}",
         ],
-        check=True,
         capture_output=True,
         text=True,
         env=env,
     )
+    if result.returncode != 0:
+        raise HarnessError(
+            "mfd query failed "
+            f"rc={result.returncode} stdout={result.stdout[-1500:]!r} "
+            f"stderr={result.stderr[-1500:]!r}"
+        )
     for line in reversed(result.stdout.splitlines()):
         stripped = line.strip()
         if stripped.startswith("{") and '"rows"' in stripped:
             payload = json.loads(stripped)
             return int(payload["rows"][0][0])
-    raise HarnessError(f"mfd query did not return rows: {result.stdout[-500:]}")
+    raise HarnessError(f"mfd query did not return rows: {result.stdout[-500:]!r}")
 
 
 def main() -> int:
@@ -107,15 +121,7 @@ def main() -> int:
         ),
         encoding="utf-8",
     )
-    env = os.environ.copy()
-    env["DATA_DIR"] = str(data)
-    env["DATA_DIR_MIN_FREE_BYTES"] = "0"
-    env["DATA_DIR_HIGH_WATERMARK_PCT"] = "0"
-    env["AWS_ACCESS_KEY_ID"] = os.environ["R2_ACCESS_KEY_ID"]
-    env["AWS_SECRET_ACCESS_KEY"] = os.environ["R2_SECRET_ACCESS_KEY"]
-    env["AWS_DEFAULT_REGION"] = "auto"
-    env["AWS_EC2_METADATA_DISABLED"] = "true"
-    env["AWS_ENDPOINT_URL_DYNAMODB"] = f"http://127.0.0.1:{DDB_PORT}"
+    env = process_env(work)
     run(
         [
             str(mfd),
@@ -131,7 +137,7 @@ def main() -> int:
     )
     scan = warehouse / WAREHOUSE_NS / PIPELINE
     lake_count = duckdb_count(scan)
-    query_count = mfd_query_count(mfd, config, work)
+    query_count = mfd_query_count(mfd, config, env)
     log(f"duckdb count={lake_count} mfd query count={query_count} expected={seed.ROW_COUNT}")
     if lake_count != seed.ROW_COUNT:
         raise HarnessError(f"duckdb count {lake_count} != {seed.ROW_COUNT}")
