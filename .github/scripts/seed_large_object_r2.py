@@ -6,7 +6,6 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import subprocess
 import sys
 from pathlib import Path
 
@@ -90,48 +89,45 @@ def r2_env() -> tuple[str, dict[str, str]]:
     return endpoint, env
 
 
-def object_size(endpoint: str, env: dict[str, str]) -> int | None:
-    result = subprocess.run(
-        [
-            "aws",
-            "s3api",
-            "head-object",
-            "--bucket",
-            BUCKET,
-            "--key",
-            OBJECT_KEY,
-            "--endpoint-url",
-            endpoint,
-        ],
-        env=env,
-        capture_output=True,
-        text=True,
+def r2_client(endpoint: str, env: dict[str, str]):
+    # Self-hosted runners do not ship the AWS CLI. The e2e action already
+    # installs boto3; keep this path on boto3 so --ensure does not FileNotFound.
+    import boto3
+    from botocore.config import Config as BotoConfig
+
+    return boto3.client(
+        "s3",
+        endpoint_url=endpoint,
+        region_name=env.get("AWS_DEFAULT_REGION") or "auto",
+        aws_access_key_id=env["AWS_ACCESS_KEY_ID"],
+        aws_secret_access_key=env["AWS_SECRET_ACCESS_KEY"],
+        config=BotoConfig(retries={"max_attempts": 8}),
     )
-    if result.returncode != 0:
-        return None
-    payload = json.loads(result.stdout)
-    return int(payload["ContentLength"])
+
+
+def object_size(endpoint: str, env: dict[str, str]) -> int | None:
+    from botocore.exceptions import ClientError
+
+    client = r2_client(endpoint, env)
+    try:
+        head = client.head_object(Bucket=BUCKET, Key=OBJECT_KEY)
+    except ClientError as err:
+        code = str(err.response.get("Error", {}).get("Code", ""))
+        status = err.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+        if status == 404 or code in {"404", "NoSuchKey", "NotFound"}:
+            return None
+        raise SeedError(str(err)) from err
+    return int(head["ContentLength"])
 
 
 def upload(path: Path, endpoint: str, env: dict[str, str]) -> None:
-    result = subprocess.run(
-        [
-            "aws",
-            "s3",
-            "cp",
-            str(path),
-            f"s3://{BUCKET}/{OBJECT_KEY}",
-            "--endpoint-url",
-            endpoint,
-            "--content-type",
-            "application/x-ndjson",
-        ],
-        env=env,
-        capture_output=True,
-        text=True,
+    client = r2_client(endpoint, env)
+    client.upload_file(
+        str(path),
+        BUCKET,
+        OBJECT_KEY,
+        ExtraArgs={"ContentType": "application/x-ndjson"},
     )
-    if result.returncode != 0:
-        raise SeedError(result.stderr.strip() or result.stdout.strip())
 
 
 def main(argv: list[str] | None = None) -> int:

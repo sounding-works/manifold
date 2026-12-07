@@ -52,6 +52,12 @@ class SeedLargeObjectR2Tests(unittest.TestCase):
             self.assertEqual(json.loads(lines[0])["id"], 1)
             self.assertEqual(json.loads(lines[-1])["id"], 4)
 
+    def test_seed_does_not_shell_out_to_aws_cli(self) -> None:
+        source = MODULE_PATH.read_text(encoding="utf-8")
+        self.assertNotIn('"aws"', source)
+        self.assertNotIn("'aws'", source)
+        self.assertIn("boto3.client", source)
+
 
 if __name__ == "__main__":
     unittest.main()
