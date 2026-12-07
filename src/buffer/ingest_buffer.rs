@@ -1384,18 +1384,26 @@ impl Buffers {
                 snapshot.checkpoint_updates.iter().cloned().collect();
             let unsealed = snapshot.offset_unsealed.clone();
             let result = write_result.clone();
+            let cfg = config.clone();
             tokio::spawn(async move {
                 if let Err(err) = handle
                     .index_written_segment(&id, &result, &offsets, &checkpoints, &unsealed)
                     .await
                 {
                     tracing::error!(id, error = %err, "trailing WAL index failed");
+                    return;
                 }
+                if let Err(err) = Buffers::segment_cache_register_from_write(&cfg, &result) {
+                    tracing::error!(
+                        id,
+                        error = %err,
+                        "planner register after trailing index failed"
+                    );
+                    return;
+                }
+                Buffers::wake_compactor();
             });
         }
-        Self::segment_cache_register_from_write(config, &write_result)
-            .map_err(|err| ArrowError::ExternalError(Box::new(err)))?;
-        Self::wake_compactor();
         if is_s3_wal(config) {
             log_wal_s3_memory_obs("after_persist_register");
         }
@@ -1550,6 +1558,7 @@ impl Buffers {
                 tracing::error!(error = %err, "trailing WAL index before compact drain failed");
                 return false;
             }
+            Self::hydrate_from_catalog(&handle, config);
         }
         let tx = {
             let mut guard = match COMPACTOR_COMMAND_TX.lock() {
@@ -6004,12 +6013,49 @@ mod compact_drain_index_tests {
         let index_at = body
             .find("index_unindexed_payloads")
             .expect("compact drain must index trailing payloads");
+        let hydrate_at = body
+            .find("hydrate_from_catalog")
+            .expect("compact drain must refresh the planner from the catalog");
         let compact_at = body
             .find("CompactorCommand::DrainAndStop")
             .expect("DrainAndStop");
         assert!(
-            index_at < compact_at,
-            "L6: indexer must accept payloads before compact drain"
+            index_at < hydrate_at && hydrate_at < compact_at,
+            "L6: indexer then planner hydrate before compact drain"
+        );
+    }
+
+    #[test]
+    fn persist_wakes_compactor_only_after_trailing_index() {
+        let src = include_str!("ingest_buffer.rs");
+        let start = src
+            .find("async fn persist_snapshot_to_wal")
+            .expect("persist_snapshot_to_wal");
+        let body = src[start..]
+            .split("async fn flush_live_segment_to_wal")
+            .next()
+            .expect("persist_snapshot body");
+        let spawn = body.find("tokio::spawn").expect("trailing index spawn");
+        let spawn_body = &body[spawn..];
+        let index_at = spawn_body
+            .find("index_written_segment")
+            .expect("spawn indexes");
+        let register_at = spawn_body
+            .find("segment_cache_register_from_write")
+            .expect("spawn registers planner");
+        let wake_at = spawn_body.find("wake_compactor").expect("spawn wakes");
+        assert!(
+            index_at < register_at && register_at < wake_at,
+            "L6: catalog then planner then compact wake"
+        );
+        let before_spawn = &body[..spawn];
+        assert!(
+            !before_spawn.contains("wake_compactor"),
+            "ACK persist must not wake compact before catalog"
+        );
+        assert!(
+            !before_spawn.contains("segment_cache_register_from_write"),
+            "ACK persist must not planner-register at seq 0"
         );
     }
 }
