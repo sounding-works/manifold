@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use crate::helpers::offsets::{OffsetTypes, OffsetValue};
 use mfd_identity::{decide_wal_publish, OffsetPublishError, PublishAction, PublishMode};
 use mfd_wal_catalog::{CatalogFence, KvOp, ManifoldStore, StoreFamily};
-use zerocopy::{byteorder::U64, AsBytes, LayoutVerified};
+use zerocopy::byteorder::U64;
 
 pub trait ResumeOverlay: Send + Sync {
     fn get_bytes(&self, sk: &str) -> Result<Option<Vec<u8>>, String>;
@@ -313,38 +313,46 @@ impl ResumeOverlay for Arc<dyn ResumeOverlay> {
     }
 }
 
+pub fn offset_value_from_overlay_bytes(bytes: &[u8]) -> Result<OffsetValue, String> {
+    let (filesize, cursor, closed) =
+        decode_overlay_offset(bytes).ok_or_else(|| "offset bytes do not fit schema".to_string())?;
+    Ok(OffsetValue {
+        filesize: U64::new(filesize),
+        line: U64::new(cursor.as_pos().unwrap_or(0)),
+        closed: U64::new(closed),
+    })
+}
+
 pub fn apply_offset_field(
     existing: Option<Vec<u8>>,
     offset_type: OffsetTypes,
     offset: u64,
     position_max: bool,
 ) -> Result<Vec<u8>, String> {
-    let mut backing = existing.unwrap_or_else(|| {
-        OffsetValue {
-            filesize: U64::new(0),
-            line: U64::new(0),
-            closed: U64::new(0),
-        }
-        .as_bytes()
-        .to_vec()
-    });
-    let layout: LayoutVerified<&mut [u8], OffsetValue> =
-        LayoutVerified::new_unaligned(backing.as_mut_slice())
-            .ok_or_else(|| "offset bytes do not fit schema".to_string())?;
-    let value: &mut OffsetValue = layout.into_mut();
+    let (mut filesize, mut cursor, mut closed) = match existing.as_deref() {
+        Some(bytes) => decode_overlay_offset(bytes)
+            .ok_or_else(|| "offset bytes do not fit schema".to_string())?,
+        None => (0, mfd_wal_catalog::OffsetCursor::Pos(0), 0),
+    };
     match offset_type {
-        OffsetTypes::Filesize => value.filesize = U64::new(offset),
+        OffsetTypes::Filesize => filesize = offset,
         OffsetTypes::Position => {
-            let current = value.line.get();
-            value.line = U64::new(if position_max {
+            let current = cursor.as_pos().unwrap_or(0);
+            cursor = mfd_wal_catalog::OffsetCursor::Pos(if position_max {
                 current.max(offset)
             } else {
                 offset
             });
         }
-        OffsetTypes::Closed => value.closed = U64::new(offset),
+        OffsetTypes::Closed => closed = offset,
     }
-    Ok(backing)
+    Ok(committed_offset_bytes(&mfd_wal_catalog::CommittedOffset {
+        namespace: String::new(),
+        partition: String::new(),
+        filesize,
+        cursor,
+        closed,
+    }))
 }
 
 #[cfg(test)]
@@ -437,6 +445,24 @@ mod tests {
         let err =
             apply_offset_field(Some(vec![1, 2, 3]), OffsetTypes::Closed, 1, false).unwrap_err();
         assert_eq!(err, "offset bytes do not fit schema");
+    }
+
+    #[test]
+    fn apply_offset_field_updates_bincode_overlay() {
+        let stored = committed_offset_bytes(&mfd_wal_catalog::CommittedOffset {
+            namespace: "ns".into(),
+            partition: "p".into(),
+            filesize: 10,
+            cursor: mfd_wal_catalog::OffsetCursor::Pos(3),
+            closed: 0,
+        });
+        let next = apply_offset_field(Some(stored), OffsetTypes::Position, 9, true).unwrap();
+        let (filesize, cursor, closed) = decode_overlay_offset(&next).expect("bincode overlay");
+        assert_eq!(filesize, 10);
+        assert_eq!(cursor, mfd_wal_catalog::OffsetCursor::Pos(9));
+        assert_eq!(closed, 0);
+        let value = offset_value_from_overlay_bytes(&next).unwrap();
+        assert_eq!(value.line.get(), 9);
     }
 
     #[test]

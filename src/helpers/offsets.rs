@@ -3,14 +3,16 @@ use std::sync::Arc;
 use Result;
 
 use crate::helpers::configuration::Config;
-use crate::helpers::resume_overlay::{ResumeOverlay, StoreResumeOverlay};
+use crate::helpers::resume_overlay::{
+    offset_value_from_overlay_bytes, ResumeOverlay, StoreResumeOverlay,
+};
 use crate::plugins::cdc::CheckpointEnvelope;
 use mfd_wal_catalog::ManifoldStoreRead;
 use serde_derive::{Deserialize, Serialize};
 use thiserror::Error;
 use {
     byteorder::LittleEndian,
-    zerocopy::{byteorder::U64, AsBytes, FromBytes, LayoutVerified, Unaligned},
+    zerocopy::{byteorder::U64, AsBytes, FromBytes, Unaligned},
 };
 
 // We use `BigEndian` for key types because
@@ -444,18 +446,12 @@ impl Offsets {
 
     /// Read the durable offset tuple for a partition with a single store lookup.
     pub fn snapshot_value(&self, key: &OffsetKey) -> Result<Option<OffsetValue>, OffsetsError> {
-        let Some(mut backing_bytes) = self.try_get(key)? else {
+        let Some(backing_bytes) = self.try_get(key)? else {
             return Ok(None);
         };
-        let layout: LayoutVerified<&mut [u8], OffsetValue> =
-            LayoutVerified::new_unaligned(&mut *backing_bytes)
-                .ok_or_else(|| OffsetsError::Store("offset bytes do not fit schema".into()))?;
-        let value: &OffsetValue = layout.into_ref();
-        Ok(Some(OffsetValue {
-            filesize: value.filesize,
-            line: value.line,
-            closed: value.closed,
-        }))
+        offset_value_from_overlay_bytes(&backing_bytes)
+            .map(Some)
+            .map_err(OffsetsError::Store)
     }
 
     pub fn iter_local_offsets(&self) -> Vec<(OffsetKey, OffsetValue)> {
@@ -482,27 +478,13 @@ impl Offsets {
             if key.starts_with("cdc_checkpoint:") || key.ends_with("-latest") {
                 continue;
             }
-            if value.len() != 24 {
-                continue;
-            }
             let Some((namespace, partition)) = key.rsplit_once('-') else {
                 continue;
             };
-            let mut backing = value.to_vec();
-            let Some(layout) =
-                LayoutVerified::<&mut [u8], OffsetValue>::new_unaligned(&mut backing)
-            else {
+            let Ok(parsed) = offset_value_from_overlay_bytes(&value) else {
                 continue;
             };
-            let value: &OffsetValue = layout.into_ref();
-            out.push((
-                OffsetKey::new(namespace, partition),
-                OffsetValue {
-                    filesize: value.filesize,
-                    line: value.line,
-                    closed: value.closed,
-                },
-            ));
+            out.push((OffsetKey::new(namespace, partition), parsed));
         }
         out
     }
@@ -570,12 +552,8 @@ impl Offsets {
 
         let resp = match self.try_get(key)? {
             Some(existing) => {
-                let mut backing_bytes = existing;
-                let layout: LayoutVerified<&mut [u8], OffsetValue> =
-                    LayoutVerified::new_unaligned(&mut *backing_bytes).ok_or_else(|| {
-                        OffsetsError::Store("offset bytes do not fit schema".into())
-                    })?;
-                let value: &mut OffsetValue = layout.into_mut();
+                let value =
+                    offset_value_from_overlay_bytes(&existing).map_err(OffsetsError::Store)?;
 
                 let mut matched = false;
 
