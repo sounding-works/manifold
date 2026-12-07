@@ -24,9 +24,12 @@ class SeedError(RuntimeError):
 
 
 def line_overhead(row_count: int = ROW_COUNT) -> int:
+    # Size against the shortest id. Longer ids only add bytes, so the object
+    # stays at or above TARGET_BYTES instead of undershooting on 1..9999.
+    del row_count
     return len(
         json.dumps(
-            {"id": row_count, "event_type": EVENT_TYPE, "pad": ""},
+            {"id": 1, "event_type": EVENT_TYPE, "pad": ""},
             separators=(",", ":"),
         )
         + "\n"

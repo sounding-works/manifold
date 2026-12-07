@@ -52,6 +52,16 @@ class SeedLargeObjectR2Tests(unittest.TestCase):
             self.assertEqual(json.loads(lines[0])["id"], 1)
             self.assertEqual(json.loads(lines[-1])["id"], 4)
 
+    def test_write_jsonl_meets_target_when_ids_have_different_widths(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "events.jsonl"
+            written = seed.write_jsonl(path, 100, 50_000)
+            self.assertGreaterEqual(written, 50_000)
+            lines = path.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(lines), 100)
+            self.assertEqual(json.loads(lines[0])["id"], 1)
+            self.assertEqual(json.loads(lines[-1])["id"], 100)
+
     def test_seed_does_not_shell_out_to_aws_cli(self) -> None:
         source = MODULE_PATH.read_text(encoding="utf-8")
         self.assertNotIn('"aws"', source)
