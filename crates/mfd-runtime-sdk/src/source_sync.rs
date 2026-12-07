@@ -12,7 +12,7 @@ use mfd_core::plugins::source_sync::{
     SourceSyncContext,
 };
 use mfd_core::runtime_plugins::protocol::{
-    HostOffsetFrame, PluginDataFrame, PluginOffsetFrame, RuntimeCheckpointUpdate,
+    HostOffsetFrame, OffsetCursor, PluginDataFrame, PluginOffsetFrame, RuntimeCheckpointUpdate,
     RuntimeExecutionMode, RuntimeIngestAck, RuntimeOffsetMaterializationHint,
     RuntimeOffsetValidationEntry, RuntimeRawIngestBatch, RuntimeSessionHello,
     RUNTIME_PROTOCOL_VERSION, SKIPPR_RUNTIME_OFFSET_ADDR_ENV, SKIPPR_RUNTIME_SESSION_TOKEN_ENV,
@@ -46,10 +46,10 @@ fn split_raw_ingest_batch_with_limit(
     limit: usize,
 ) -> Vec<RuntimeRawIngestBatch> {
     // Opt-in: whole-object file payloads (no CDC, no existing position).
-    // Postgres LSN / OTLP already set offset_pos and must keep auto-Closed.
+    // Postgres LSN / OTLP already set offset_cursor and must keep auto-Closed.
     if batch.data.len() <= limit
         || batch.cdc_rows.is_some()
-        || batch.offset_pos.is_some()
+        || batch.offset_cursor.is_some()
         || !batch.seal
     {
         return vec![batch];
@@ -82,7 +82,7 @@ fn split_raw_ingest_batch_with_limit(
             offset_key: original_key.clone(),
             data: slice,
             bytes,
-            offset_pos: Some(end as u64),
+            offset_cursor: Some(OffsetCursor::Pos(end as u64)),
             source_uri: source_uri.clone(),
             namespace: namespace.clone(),
             cdc_rows: None,
@@ -456,7 +456,7 @@ impl SourceSyncContext for RuntimeSourceSyncContext {
                         offset_key: batch.offset_key,
                         data: batch.data,
                         bytes: batch.bytes,
-                        offset_pos: batch.offset_pos,
+                        offset_cursor: batch.offset_pos.map(OffsetCursor::Pos),
                         source_uri: batch.source_uri,
                         namespace: batch.namespace,
                         cdc_rows: batch.cdc_rows,
@@ -901,7 +901,7 @@ mod tests {
             offset_key: mfd_core::helpers::offsets::OffsetKey::new("bucket", partition),
             data,
             bytes,
-            offset_pos: None,
+            offset_cursor: None,
             source_uri: format!("s3://bucket/{partition}"),
             namespace: None,
             cdc_rows: None,
@@ -921,12 +921,16 @@ mod tests {
         for piece in &pieces[..pieces.len() - 1] {
             assert_eq!(piece.offset_key.partition, "obj.jsonl");
             assert!(!piece.seal);
-            let end = piece.offset_pos.expect("chunk stamps exclusive end");
+            let end = piece
+                .offset_cursor
+                .as_ref()
+                .and_then(|c| c.as_pos())
+                .expect("chunk stamps exclusive end");
             assert!(end > prev_end);
             prev_end = end;
         }
         assert_eq!(
-            last.offset_pos,
+            last.offset_cursor.as_ref().and_then(|c| c.as_pos()),
             Some(b"{\"a\":1}\n{\"b\":2}\n{\"c\":3}\n".len() as u64)
         );
         let joined: Vec<u8> = pieces.iter().flat_map(|p| p.data.iter().copied()).collect();
@@ -939,7 +943,7 @@ mod tests {
         cdc.cdc_rows = Some(Vec::new());
         assert_eq!(split_raw_ingest_batch_with_limit(cdc, 10).len(), 1);
         let mut positioned = raw_jsonl_batch("obj.jsonl", "{\"a\":1}\n{\"b\":2}\n{\"c\":3}\n");
-        positioned.offset_pos = Some(9);
+        positioned.offset_cursor = Some(OffsetCursor::Pos(9));
         assert_eq!(split_raw_ingest_batch_with_limit(positioned, 10).len(), 1);
     }
 

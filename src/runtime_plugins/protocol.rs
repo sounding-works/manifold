@@ -20,6 +20,7 @@ use crate::plugins::{AlterSupport, SinkWriteOutcome};
 pub use crate::serdes::output_format::ObjectBody;
 use crate::serdes::output_format::OutputFormat;
 use crate::sink_apply_identity::SinkApplyEnvelopeV2;
+pub use mfd_wal_catalog::OffsetCursor;
 use serde::{Deserialize, Serialize};
 
 // This is the in-process runtime plugin IPC contract. It is deliberately
@@ -37,7 +38,8 @@ use serde::{Deserialize, Serialize};
 // Protocol 22: PipelineType is a bincode u32 (YAML/JSON stay lowercase names).
 // 18.3.1 keeps protocol 22 and rejects trailing frame bytes so a too-long
 // payload cannot steal the next length prefix (EU Staging COPY desync).
-// Protocol 32: RuntimeRawIngestBatch.seal — WAL Closed only when seal is true
+// Protocol 32: RuntimeRawIngestBatch.offset_cursor is the only wire cursor
+// (RFC 0001). RuntimeRawIngestBatch.seal — WAL Closed only when seal is true
 // so file/object chunks persist position and stay open until the last chunk.
 // Bump every plugin crate patch when this constant changes so catalog paths
 // stay immutable.
@@ -511,7 +513,7 @@ pub struct RuntimeRawIngestBatch {
     /// Always present on the bincode wire (use `None` when unset). Do not use
     /// `skip_serializing_if` here — bincode + serde will not apply defaults for omitted fields.
     #[serde(default)]
-    pub offset_pos: Option<u64>,
+    pub offset_cursor: Option<OffsetCursor>,
     pub source_uri: String,
     pub namespace: Option<String>,
     pub cdc_rows: Option<Vec<crate::plugins::cdc::WalRowMeta>>,
@@ -1206,7 +1208,7 @@ mod tests {
     }
 
     #[test]
-    fn source_payload_batch_none_offset_pos_roundtrips() {
+    fn source_payload_batch_none_offset_cursor_roundtrips() {
         use crate::helpers::offsets::OffsetKey;
 
         let frame = PluginDataFrame::SourcePayloadBatches {
@@ -1215,7 +1217,7 @@ mod tests {
                 offset_key: OffsetKey::new("orders", "partition-1"),
                 data: "{}\n".into(),
                 bytes: 3,
-                offset_pos: None,
+                offset_cursor: None,
                 source_uri: "mysql://localhost/orders".into(),
                 namespace: Some("mysql.orders".into()),
                 cdc_rows: None,
@@ -1230,7 +1232,7 @@ mod tests {
             panic!("expected SourcePayloadBatches frame");
         };
         assert_eq!(request_id, 42);
-        assert_eq!(tasks[0][0].offset_pos, None);
+        assert_eq!(tasks[0][0].offset_cursor, None);
         assert_eq!(tasks[0][0].seal, true);
         assert_eq!(tasks[0][0].source_uri, "mysql://localhost/orders");
     }

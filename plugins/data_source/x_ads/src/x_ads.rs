@@ -222,7 +222,7 @@ impl DataSourceXAdsPlugin {
                 offset_key: OffsetKey::new(s.namespace, offset),
                 data: payload.into(),
                 bytes,
-                offset_pos: None,
+                offset_cursor: None,
                 source_uri: format!("x-ads://{}", self.account_id),
                 namespace: Some(s.namespace.to_string()),
                 cdc_rows: None,

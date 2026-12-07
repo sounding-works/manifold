@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 
 const LANDED: &[&str] = &[
-    "a_crash_before_catalog_drops_ingest",
+    "a_crash_before_catalog_recovers_payload",
     "a_crash_after_catalog_republishes_offsets",
     "a_deadletter_unreadable_json_does_not_advance_offset",
     "c_crash_before_catalog_commit",

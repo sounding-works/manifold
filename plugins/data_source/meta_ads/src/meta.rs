@@ -340,7 +340,7 @@ impl DataSourceMetaAdsPlugin {
                 offset_key,
                 data: payload.into(),
                 bytes,
-                offset_pos: None,
+                offset_cursor: None,
                 source_uri: format!("meta-ads://act_{}/insights", self.ad_account_id),
                 namespace: Some(stream.namespace.to_string()),
                 cdc_rows: None,

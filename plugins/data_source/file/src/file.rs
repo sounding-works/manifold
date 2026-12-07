@@ -120,7 +120,7 @@ where
         },
         data,
         bytes,
-        offset_pos: None,
+        offset_cursor: None,
         source_uri: String::new(),
         namespace: None,
         cdc_rows: None,

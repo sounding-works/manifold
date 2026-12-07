@@ -1377,12 +1377,21 @@ impl Buffers {
                 ),
             );
         }
-        if Config::debug_enabled() || Config::log_wal_enabled() {
-            info!("WAL persist catalog committed id={}", snapshot_id);
-            append_wal_debug_trace(
-                config,
-                &format!("persist_catalog_committed id={}", snapshot_id),
-            );
+        if let Some(handle) = crate::buffer::wal_store::ingest_wal_handle() {
+            let id = snapshot_id.clone();
+            let offsets = snapshot.offsets.clone();
+            let checkpoints: std::collections::HashMap<_, _> =
+                snapshot.checkpoint_updates.iter().cloned().collect();
+            let unsealed = snapshot.offset_unsealed.clone();
+            let result = write_result.clone();
+            tokio::spawn(async move {
+                if let Err(err) = handle
+                    .index_written_segment(&id, &result, &offsets, &checkpoints, &unsealed)
+                    .await
+                {
+                    tracing::error!(id, error = %err, "trailing WAL index failed");
+                }
+            });
         }
         Self::segment_cache_register_from_write(config, &write_result)
             .map_err(|err| ArrowError::ExternalError(Box::new(err)))?;
@@ -5328,7 +5337,7 @@ mod tests_wal_commit {
             .build()
             .unwrap();
         runtime
-            .block_on(handle.persist_segment(
+            .block_on(handle.persist_indexed_for_test(
                 segment_id,
                 &HashMap::new(),
                 &batches,
@@ -5474,7 +5483,7 @@ mod tests_wal_commit {
             .build()
             .unwrap();
         runtime
-            .block_on(handle.persist_segment(
+            .block_on(handle.persist_indexed_for_test(
                 "hydrate-seg",
                 &HashMap::new(),
                 &batches,
@@ -5529,7 +5538,7 @@ mod tests_wal_commit {
             .build()
             .unwrap();
         runtime
-            .block_on(handle.persist_segment(
+            .block_on(handle.persist_indexed_for_test(
                 "leftoverseg",
                 &HashMap::new(),
                 &batches,
@@ -5621,7 +5630,7 @@ mod tests_wal_commit {
             .build()
             .unwrap();
         let persisted = runtime
-            .block_on(handle.persist_segment(
+            .block_on(handle.persist_indexed_for_test(
                 "rewriteseg",
                 &HashMap::new(),
                 &batches,

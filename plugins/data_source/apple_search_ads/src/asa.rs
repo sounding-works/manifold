@@ -354,7 +354,7 @@ impl DataSourceAppleSearchAdsPlugin {
                 offset_key,
                 data: payload.into(),
                 bytes,
-                offset_pos: None,
+                offset_cursor: None,
                 source_uri: format!(
                     "apple-search-ads://org/{}/reports",
                     self.config.org_id.trim()

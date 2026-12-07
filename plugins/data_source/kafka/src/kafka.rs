@@ -284,7 +284,7 @@ impl DataSource for DataSourceKafkaPlugin {
                         offset_key,
                         data,
                         bytes,
-                        offset_pos: None,
+                        offset_cursor: None,
                         source_uri: format!(
                             "kafka://{}/{}",
                             self.config.brokers, self.config.topic

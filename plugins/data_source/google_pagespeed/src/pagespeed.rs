@@ -112,7 +112,7 @@ impl DataSourceGooglePageSpeedPlugin {
                 offset_key: OffsetKey::new(namespace, run_date.to_string()),
                 data: payload.into(),
                 bytes,
-                offset_pos: None,
+                offset_cursor: None,
                 source_uri: format!("google-pagespeed://{}", self.config.site),
                 namespace: Some(namespace.to_string()),
                 cdc_rows: None,

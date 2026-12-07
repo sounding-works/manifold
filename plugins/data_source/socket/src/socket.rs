@@ -110,7 +110,7 @@ impl DataSourceSocketPlugin {
                 offset_key,
                 data: buffer,
                 bytes,
-                offset_pos: None,
+                offset_cursor: None,
                 source_uri: format!("socket://{}:{}", self.config.mode, self.config.address),
                 namespace: Some(namespace),
                 cdc_rows: None,

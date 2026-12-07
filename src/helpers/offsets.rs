@@ -409,7 +409,7 @@ impl Offsets {
                 namespace: key.namespace.clone(),
                 partition: key.partition.clone(),
                 filesize,
-                position,
+                cursor: mfd_wal_catalog::OffsetCursor::Pos(position),
                 closed,
             },
         );

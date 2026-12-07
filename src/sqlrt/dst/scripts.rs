@@ -81,15 +81,15 @@ pub fn all_scripts() -> Vec<Script> {
             expect_sum: None,
         },
         Script {
-            name: "a_crash_before_catalog_drops_ingest",
+            name: "a_crash_before_catalog_recovers_payload",
             ops: vec![
                 Op::Failpoint(FailpointName::BeforeCatalogCommit),
-                Op::IngestWal(wal(1, "lost", 1, Insert, 1, 1)),
+                Op::IngestWal(wal(1, "kept", 1, Insert, 1, 1)),
                 Op::Reopen,
             ],
-            expect: BTreeMap::new(),
-            expect_drained: Some(true),
-            expect_offsets: Some(0),
+            expect: expect(&[(1, "kept", 1)]),
+            expect_drained: Some(false),
+            expect_offsets: Some(1),
             expect_count: None,
             expect_sum: None,
         },
@@ -584,18 +584,18 @@ pub fn all_scripts() -> Vec<Script> {
             expect_sum: Some(3),
         },
         Script {
-            name: "i_crash_before_commit_offset_unchanged",
+            name: "i_crash_before_catalog_recovers_second",
             ops: vec![
                 Op::IngestWal(wal(1, "first", 1, Insert, 1, 1)),
                 Op::Failpoint(FailpointName::BeforeCatalogCommit),
                 Op::IngestWal(wal(2, "second", 2, Insert, 1, 2)),
                 Op::Reopen,
             ],
-            expect: expect(&[(1, "first", 1)]),
-            expect_offsets: Some(1),
+            expect: expect(&[(1, "first", 1), (2, "second", 2)]),
+            expect_offsets: Some(2),
             expect_drained: None,
-            expect_count: Some(1),
-            expect_sum: Some(1),
+            expect_count: Some(2),
+            expect_sum: Some(3),
         },
         Script {
             name: "a_data_dir_min_free_pause_resume",
@@ -694,14 +694,14 @@ pub fn all_scripts() -> Vec<Script> {
             name: "c_crash_before_catalog_commit",
             ops: vec![
                 Op::Failpoint(FailpointName::BeforeCatalogCommit),
-                Op::IngestWal(wal(1, "lost", 1, Insert, 1, 1)),
+                Op::IngestWal(wal(1, "kept", 1, Insert, 1, 1)),
                 Op::Reopen,
             ],
-            expect: BTreeMap::new(),
-            expect_drained: Some(true),
-            expect_offsets: Some(0),
-            expect_count: Some(0),
-            expect_sum: Some(0),
+            expect: expect(&[(1, "kept", 1)]),
+            expect_drained: Some(false),
+            expect_offsets: Some(1),
+            expect_count: Some(1),
+            expect_sum: Some(1),
         },
         Script {
             name: "c_before_compaction_sink",
@@ -1100,7 +1100,7 @@ pub const REQUIRED_PLAN_SCRIPTS: &[&str] = &[
     "a_quarantine_dir_without_handle",
     "a_payload_unreadable",
     "a_duplicate_payload_sha_does_not_rewrite",
-    "a_crash_before_catalog_drops_ingest",
+    "a_crash_before_catalog_recovers_payload",
     "a_crash_after_catalog_republishes_offsets",
     "a_armed_after_catalog_ingest_skips_overlay",
     "a_after_catalog_failpoint_does_not_rewind_prior_overlay",
@@ -1315,7 +1315,7 @@ pub const REQUIRED_PLAN_SCRIPTS: &[&str] = &[
     "h_illegal_sql",
     "h_lake_only_env_is_deleted",
     "h_release_pin_sees_post_compact_wal",
-    "i_crash_before_commit_offset_unchanged",
+    "i_crash_before_catalog_recovers_second",
     "i_apply_pending_then_persist",
     "i_exclusive_writer_open_fail_closed",
     "i_stale_catalog_fence_rejected",
@@ -1460,13 +1460,13 @@ fn dst1_retired_ingest_offset_publish_is_noop() {
 }
 
 #[test]
-fn world_failpoint_before_catalog_leaves_no_segment() {
+fn world_failpoint_before_catalog_acks_payload_without_catalog() {
     let world = run(&[
         Op::Failpoint(FailpointName::BeforeCatalogCommit),
-        Op::IngestWal(wal(1, "lost", 1, MutationKind::Insert, 1, 1)),
+        Op::IngestWal(wal(1, "kept", 1, MutationKind::Insert, 1, 1)),
     ]);
     assert!(catalog_segments(&world).is_empty());
-    assert!(world.payloads.is_empty());
+    assert_eq!(world.payloads.len(), 1);
 }
 
 #[test]

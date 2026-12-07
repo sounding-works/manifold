@@ -105,10 +105,9 @@ fn gc_disk_dir(
             warn_drop_file(&path);
             continue;
         }
-        if path.extension().and_then(|s| s.to_str()) == Some("seg")
-            && !live.contains(&payload_tail(&path))
-        {
-            warn_drop_file(&path);
+        let _ = live;
+        if path.extension().and_then(|s| s.to_str()) == Some("seg") {
+            continue;
         }
     }
     Ok(())
@@ -137,11 +136,11 @@ fn gc_orphan_s3_payloads(
 ) -> Result<(), DurableError> {
     let bucket = config.get_wal_s3_bucket();
     let listed = list_wal_prefix(config)?;
+    let _ = live_keys;
     for key in listed {
-        if !key.ends_with(".seg") || live_keys.contains(&key) {
-            continue;
+        if key.ends_with(".seg.tmp") {
+            warn_delete_s3_object(&bucket, &key);
         }
-        warn_delete_s3_object(&bucket, &key);
     }
     Ok(())
 }
@@ -243,7 +242,10 @@ mod tests {
             migrating.exists(),
             "migrate rewrite payload is the live SegmentRow location"
         );
-        assert!(!orphan.exists());
+        assert!(
+            orphan.exists(),
+            "L11: complete .seg absent from catalog is not GC'd"
+        );
     }
 
     #[test]

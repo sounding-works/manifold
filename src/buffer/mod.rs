@@ -11,6 +11,7 @@ pub mod segment_file;
 pub mod sink_conflict;
 pub mod wal_gc;
 pub mod wal_handle;
+pub mod wal_index;
 pub mod wal_object_store;
 pub mod wal_persist;
 pub mod wal_reader;

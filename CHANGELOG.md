@@ -11,6 +11,7 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
+- RFC 0001: plugin ACK is durable WAL payload at `SegmentId={session_token}-{request_id}`. Catalog/offsets trail on the Store writer. `OffsetCursor::{Pos, Token}` is the record cursor. Runtime protocol 32 (`offset_cursor`). Complete unindexed `.seg` is not GC'd.
 - RFC 0003: leftover `{DATA_DIR}/db`, WAL file-catalog (`mutation.log`, `.seg.commit`, `wal#slice#`), and empty-schema `metadata.json` fail closed. Ingest is Exact Arrow only. SEGF reads v4 / copy codec 2 only. `mfd.store.type` is `fjall`; `type: sled` and `store.name` are load errors. `mfd-lease` is `mfd-identity`.
 - CDC is one plugin-to-sink construction: `OrderToken` / `EventId` / `IngestBatchId` newtypes, `WalRowMeta::new` write and `CdcEvent::from_wal` read, and one P5 Arrow spelling (`_mfd_cdc_mutation` Int32, `_mfd_cdc_order` Binary, `_mfd_cdc_seq`/`_mfd_cdc_row` Int64, `_mfd_cdc_ord` Int32). Query, Iceberg, and warehouse stage share that spelling.
 - The Iceberg warehouse plugin is **`ManifoldLake`** (was SkipprLake).

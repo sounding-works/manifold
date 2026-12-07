@@ -311,7 +311,7 @@ impl DataSourceRevolutBusinessPlugin {
                 offset_key,
                 data: payload.into(),
                 bytes,
-                offset_pos: None,
+                offset_cursor: None,
                 source_uri: format!("revolut://{}/{}", self.connection_id, namespace),
                 namespace: Some(namespace.to_string()),
                 cdc_rows: None,

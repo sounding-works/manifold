@@ -1,6 +1,6 @@
 use crate::buffer::segment_file::{PartitionKey, SegmentFileMetadata, WalPayload};
 use crate::buffer::wal_handle::{self, PipelineWalHandle};
-use crate::buffer::wal_object_store::{parse_s3_prefix, S3WalObjectStore};
+use crate::buffer::wal_object_store::S3WalObjectStore;
 use crate::buffer::wal_persist::{persist_error_from_io, persist_snapshot_pair};
 use crate::buffer::wal_reader::{install_query_reader, wal_reader_for, WalCatalogReader};
 use crate::helpers::configuration::Config;
@@ -12,11 +12,13 @@ use std::sync::Arc;
 use std::time::SystemTime;
 use tokio::runtime::Handle;
 
+#[derive(Clone, Debug)]
 pub enum SegmentWriteLocation {
     Disk { path: PathBuf },
     S3 { key: String, bucket: String },
 }
 
+#[derive(Clone, Debug)]
 pub struct SegmentWriteResult {
     pub meta: SegmentFileMetadata,
     pub total_rows: u64,
@@ -106,57 +108,13 @@ pub async fn persist_snapshot(
         .ok_or_else(|| io::Error::other("WAL write requires an installed catalog handle"))?;
     match config.get_wal_storage() {
         WalStorage::S3 => {
-            let encoded = crate::buffer::segment_file::encode_snapshot(
-                offsets,
-                batches,
-                partitions_meta,
-                part_meta_blobs,
-                created_at,
-            )?;
-            let id = mfd_identity::SegmentId::new(snapshot_id)
-                .map_err(|err| io::Error::other(err.to_string()))?;
-            let existing = handle
-                .catalog()
-                .get(&mfd_wal_catalog::CatalogKey::Segment(id))
-                .map_err(|err| io::Error::other(err.to_string()))?;
-            if let Some(mfd_wal_catalog::CatalogRow::Segment(row)) = existing {
-                if row.payload_sha256 != encoded.sha256 {
-                    return Err(io::Error::other(
-                        "segment_id reuse with different payload sha",
-                    ));
-                }
-                let mfd_wal_catalog::PayloadLocation::S3 { bucket, key } = row.location else {
-                    return Err(io::Error::other(
-                        "S3 persist found a disk catalog row for the same segment_id",
-                    ));
-                };
-                let encoded = crate::buffer::segment_file::EncodedSnapshot {
-                    bytes: Vec::new(),
-                    sha256: encoded.sha256,
-                    meta: encoded.meta,
-                    total_rows: encoded.total_rows,
-                };
-                return handle
-                    .persist_s3_segment(
-                        snapshot_id,
-                        &encoded,
-                        &bucket,
-                        &key,
-                        offsets,
-                        checkpoint_updates,
-                        unsealed,
-                    )
-                    .await
-                    .map_err(|err| io::Error::other(err.to_string()));
-            }
+            let _ = (handle, checkpoint_updates, unsealed);
             let client = crate::helpers::s3::get_s3_client().await;
             let bucket = config.get_wal_s3_bucket();
             let base = config.get_wal_s3_prefix();
             let prefix_url = format!("s3://{}/{}", bucket, base.trim_start_matches('/'));
-            let (bucket, _) = parse_s3_prefix(&prefix_url)?;
-            let store = S3WalObjectStore::new(client, bucket.clone());
-            let payload = persist_snapshot_pair(
-                &store,
+            persist_snapshot_pair(
+                &S3WalObjectStore::new(client, bucket),
                 &prefix_url,
                 snapshot_id,
                 offsets,
@@ -166,30 +124,7 @@ pub async fn persist_snapshot(
                 created_at,
             )
             .await
-            .map_err(|err| persist_error_from_io(err, snapshot_id))?;
-            let crate::buffer::wal_store::SegmentWriteLocation::S3 { key, bucket } =
-                &payload.location
-            else {
-                return Err(io::Error::other("S3 persist returned a non-S3 location"));
-            };
-            let encoded = crate::buffer::segment_file::EncodedSnapshot {
-                bytes: Vec::new(),
-                sha256: payload.sha256,
-                meta: payload.meta.clone(),
-                total_rows: payload.total_rows,
-            };
-            handle
-                .persist_s3_segment(
-                    snapshot_id,
-                    &encoded,
-                    bucket,
-                    key,
-                    offsets,
-                    checkpoint_updates,
-                    unsealed,
-                )
-                .await
-                .map_err(|err| io::Error::other(err.to_string()))
+            .map_err(|err| persist_error_from_io(err, snapshot_id))
         }
         WalStorage::Disk => handle
             .persist_segment_unsealed(
@@ -266,7 +201,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn persist_snapshot_s3_checks_catalog_before_put() {
+    fn persist_snapshot_s3_puts_without_catalog() {
         let src = include_str!("wal_store.rs");
         let start = src
             .find("pub async fn persist_snapshot")
@@ -275,9 +210,11 @@ mod tests {
             .split("pub fn ensure_disk_wal_handle")
             .next()
             .expect("persist_snapshot body");
-        let catalog_at = body.find("CatalogKey::Segment").expect("catalog get");
-        let put_at = body.find("persist_snapshot_pair").expect("S3 PUT path");
-        assert!(catalog_at < put_at);
+        assert!(
+            !body.contains("CatalogKey::Segment"),
+            "ACK persist is payload PUT; catalog index trails"
+        );
+        assert!(body.contains("persist_snapshot_pair"));
         assert!(body.contains("created_at"));
     }
 

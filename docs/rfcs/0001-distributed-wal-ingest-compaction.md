@@ -1,6 +1,6 @@
 # RFC 0001: Distributed WAL ingestion and compaction
 
-- **Status:** Draft
+- **Status:** Implemented
 - **Date:** 2026-12-05
 - **Scope:** every live WAL × Manifold Store backend on `main` (not a new SKU with a second catalog)
 - **Amends:** [Manifold Store KV](../docs/maintainers/manifold-store-kv.md) — catalog-before-ACK and “query pin is Store-fresh” only. Single-writer Store, no remote Store, no `leases` family, no clustered WAL stay.

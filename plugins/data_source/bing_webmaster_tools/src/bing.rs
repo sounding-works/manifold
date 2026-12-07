@@ -314,7 +314,7 @@ impl DataSourceBingWebmasterToolsPlugin {
                 offset_key,
                 data: payload.into(),
                 bytes,
-                offset_pos: None,
+                offset_cursor: None,
                 source_uri: format!(
                     "bing-webmaster://{}/{}",
                     self.config.normalized_site_url(),

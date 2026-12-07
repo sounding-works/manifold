@@ -39,19 +39,31 @@ pub trait ResumeOverlay: Send + Sync {
 }
 
 pub fn committed_offset_bytes(offset: &mfd_wal_catalog::CommittedOffset) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(24);
-    bytes.extend_from_slice(&offset.filesize.to_le_bytes());
-    bytes.extend_from_slice(&offset.position.to_le_bytes());
-    bytes.extend_from_slice(&offset.closed.to_le_bytes());
-    bytes
+    bincode::serialize(&(offset.filesize, offset.cursor.clone(), offset.closed))
+        .expect("CommittedOffset overlay encodes")
+}
+
+pub fn decode_overlay_offset(bytes: &[u8]) -> Option<(u64, mfd_wal_catalog::OffsetCursor, u64)> {
+    if let Ok(decoded) = bincode::deserialize::<(u64, mfd_wal_catalog::OffsetCursor, u64)>(bytes) {
+        return Some(decoded);
+    }
+    if bytes.len() == 24 {
+        let filesize = u64::from_le_bytes(bytes[0..8].try_into().ok()?);
+        let position = u64::from_le_bytes(bytes[8..16].try_into().ok()?);
+        let closed = u64::from_le_bytes(bytes[16..24].try_into().ok()?);
+        return Some((
+            filesize,
+            mfd_wal_catalog::OffsetCursor::Pos(position),
+            closed,
+        ));
+    }
+    None
 }
 
 pub fn filesize_from_offset_bytes(bytes: &[u8]) -> u64 {
-    if bytes.len() == 24 {
-        u64::from_le_bytes(bytes[0..8].try_into().unwrap())
-    } else {
-        0
-    }
+    decode_overlay_offset(bytes)
+        .map(|(filesize, _, _)| filesize)
+        .unwrap_or(0)
 }
 
 pub fn publish_committed(
@@ -369,14 +381,15 @@ mod tests {
                     namespace: "ns".into(),
                     partition: "p".into(),
                     filesize: 0,
-                    position: 9,
+                    cursor: mfd_wal_catalog::OffsetCursor::Pos(9),
                     closed: 1,
                 }],
                 &[],
             )
             .unwrap();
         let live = store.get_offset("ns", "p").unwrap().expect("overlay");
-        assert_eq!(&live[8..16], &9u64.to_le_bytes());
+        let (_, cursor, _) = decode_overlay_offset(&live).expect("typed overlay");
+        assert_eq!(cursor, mfd_wal_catalog::OffsetCursor::Pos(9));
         let family = kv
             .query_prefix(StoreFamily::Offsets.prefix(), None, usize::MAX)
             .unwrap();
@@ -394,7 +407,7 @@ mod tests {
             namespace: "ns".into(),
             partition: "p".into(),
             filesize: 42,
-            position: 9,
+            cursor: mfd_wal_catalog::OffsetCursor::Pos(9),
             closed: 1,
         });
         assert_eq!(filesize_from_offset_bytes(&bytes), 42);
