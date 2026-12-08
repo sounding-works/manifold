@@ -17,7 +17,6 @@ use arrow::array::{
     Int64Builder, Int8Builder, ListBuilder, NullBuilder, RecordBatch, StringBuilder, StructBuilder,
     Time64MicrosecondBuilder, TimestampMillisecondBuilder,
 };
-use arrow::compute::concat_batches;
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use arrow::error::ArrowError;
 use serde_json::Value;
@@ -530,7 +529,7 @@ fn prepare_column_cell(
                 .map(|resolved| resolved.value)
                 .map_err(|_| ExactArrowFallbackReason::DateParseFailed)
         }
-        _ => Ok(value.clone()),
+        _ => coerce_with_fast_path(col, value, flatten),
     }
 }
 
@@ -774,85 +773,29 @@ fn resolve_column_value<'a>(
     }
 }
 
-/// Ceiling on 1-row batches held before concat. Encode is isolated per row so a
-/// TypeMismatch cannot uneven accumulating builders; concat is the batch SoT.
-const ENCODED_ROW_CHUNK: usize = 1024;
-
 /// Partition-local exact Arrow accumulator keyed by ingest partition hash.
 ///
-/// Each source row is encoded on a scratch builder and finished to a 1-row
-/// batch before it joins this partition. A TypeMismatch mid-row cannot leave
-/// the accumulating batch with uneven column lengths.
+/// Prepare every dest cell through fast-path helpers before any builder write.
+/// A TypeMismatch then happens before column lengths change, so accumulating
+/// builders stay even. Direct builders are the throughput SoT (typed append,
+/// not JSON → Arrow JSON decoder).
 pub struct ExactArrowPartition {
     pub plan: Arc<ExactArrowPlan>,
-    chunks: Vec<RecordBatch>,
-    pending: Vec<RecordBatch>,
+    pub builders: ExactArrowBuilders,
 }
 
 impl ExactArrowPartition {
-    fn new(plan: Arc<ExactArrowPlan>, first: RecordBatch) -> Self {
-        Self {
-            plan,
-            chunks: Vec::new(),
-            pending: vec![first],
-        }
-    }
-
     pub fn is_empty(&self) -> bool {
-        self.chunks.is_empty() && self.pending.is_empty()
+        self.builders.is_empty()
     }
 
     pub fn len(&self) -> usize {
-        self.chunks
-            .iter()
-            .chain(self.pending.iter())
-            .map(|batch| batch.num_rows())
-            .sum()
+        self.builders.len()
     }
 
-    fn push_row(&mut self, row: RecordBatch) -> Result<(), ArrowError> {
-        self.pending.push(row);
-        if self.pending.len() >= ENCODED_ROW_CHUNK {
-            self.flush_pending()?;
-        }
-        Ok(())
+    pub fn finish(self) -> Result<RecordBatch, ArrowError> {
+        self.builders.finish()
     }
-
-    fn flush_pending(&mut self) -> Result<(), ArrowError> {
-        if self.pending.is_empty() {
-            return Ok(());
-        }
-        let schema = self.pending[0].schema();
-        let batch = concat_batches(&schema, &self.pending)?;
-        self.chunks.push(batch);
-        self.pending.clear();
-        Ok(())
-    }
-
-    pub fn finish(mut self) -> Result<Option<RecordBatch>, ArrowError> {
-        self.flush_pending()?;
-        match self.chunks.len() {
-            0 => Ok(None),
-            1 => Ok(self.chunks.pop()),
-            _ => {
-                let schema = self.chunks[0].schema();
-                Ok(Some(concat_batches(&schema, &self.chunks)?))
-            }
-        }
-    }
-}
-
-fn encode_row(
-    plan: &ExactArrowPlan,
-    source: &Value,
-    unknown: UnknownJsonKeys,
-) -> Result<RecordBatch, ExactArrowFallbackReason> {
-    let mut scratch =
-        ExactArrowBuilders::new(plan, 1).map_err(|_| ExactArrowFallbackReason::BuilderError)?;
-    try_append_row(plan, source, unknown, &mut scratch)?;
-    scratch
-        .finish()
-        .map_err(|_| ExactArrowFallbackReason::BuilderError)
 }
 
 pub fn append_row_to_exact_partition<K>(
@@ -861,20 +804,20 @@ pub fn append_row_to_exact_partition<K>(
     plan: Arc<ExactArrowPlan>,
     source: &Value,
     unknown: UnknownJsonKeys,
-    _capacity_hint: usize,
+    capacity_hint: usize,
 ) -> Result<(), ExactArrowFallbackReason>
 where
     K: std::hash::Hash + Eq + Clone,
 {
-    let row = encode_row(plan.as_ref(), source, unknown)?;
     if let Some(entry) = partitions.get_mut(key) {
         debug_assert!(Arc::ptr_eq(&entry.plan.schema, &plan.schema));
-        entry
-            .push_row(row)
-            .map_err(|_| ExactArrowFallbackReason::BuilderError)?;
-        return Ok(());
+        return try_append_row(&plan, source, unknown, &mut entry.builders);
     }
-    partitions.insert(key.clone(), ExactArrowPartition::new(plan, row));
+
+    let mut builders = ExactArrowBuilders::new(plan.as_ref(), capacity_hint)
+        .map_err(|_| ExactArrowFallbackReason::BuilderError)?;
+    try_append_row(plan.as_ref(), source, unknown, &mut builders)?;
+    partitions.insert(key.clone(), ExactArrowPartition { plan, builders });
     Ok(())
 }
 
@@ -1223,8 +1166,7 @@ mod tests {
             .remove(&0)
             .expect("partition")
             .finish()
-            .expect("concat")
-            .expect("rows");
+            .expect("batch");
         assert_eq!(batch.num_rows(), 2, "bad row must not uneven the batch");
     }
 
@@ -1339,8 +1281,7 @@ mod tests {
             .remove(&0)
             .expect("partition")
             .finish()
-            .expect("concat")
-            .expect("rows");
+            .expect("batch");
         assert_eq!(batch.num_rows(), 3);
     }
 
@@ -2076,5 +2017,111 @@ mod tests {
             .unwrap()
             .fields
             .contains_key("extra"));
+    }
+
+    fn median_ms(mut samples: Vec<std::time::Duration>) -> f64 {
+        samples.sort();
+        samples[samples.len() / 2].as_secs_f64() * 1_000.0
+    }
+
+    /// Motive: skip `fast_path_ingest` JSON + Arrow JSON decoder on the WAL encode.
+    /// Exact Arrow appends typed builders. Production is accumulating builders after prepare.
+    #[test]
+    #[ignore = "benchmark; cargo test -p mfd --release --lib bench_exact_arrow_vs_fast_path -- --ignored --nocapture"]
+    fn bench_exact_arrow_vs_fast_path_arrow_json() {
+        use crate::ingest::benchmark_harness::{
+            generate_row, metadata_for_fixture, BenchmarkFixture,
+        };
+        use std::time::Instant;
+
+        const N: usize = 20_000;
+        const RUNS: usize = 5;
+        let fixture = BenchmarkFixture::WatFlatExact;
+        let fields = metadata_for_fixture(fixture);
+        let namespace = fixture.namespace();
+        install_template(namespace, &fields);
+        let schema = schema_for_fields(namespace, &fields);
+        let plan = Arc::new(
+            plan_for_namespace(&fields, false, schema.clone()).expect("WAT dest must Exact Arrow"),
+        );
+        let dest = identity_output(&fields);
+        let rows: Vec<Value> = (0..N).map(|i| generate_row(fixture, i)).collect();
+
+        let production = || {
+            let mut partitions: HashMap<u8, ExactArrowPartition> = HashMap::new();
+            for row in &rows {
+                append_row_to_exact_partition(
+                    &mut partitions,
+                    &0,
+                    Arc::clone(&plan),
+                    row,
+                    UnknownJsonKeys::Miss,
+                    N,
+                )
+                .expect("production Exact Arrow");
+            }
+            partitions
+                .remove(&0)
+                .expect("partition")
+                .finish()
+                .expect("batch")
+        };
+        let accumulating = || {
+            let mut builders = ExactArrowBuilders::new(plan.as_ref(), N).expect("builders");
+            for row in &rows {
+                try_append_row(plan.as_ref(), row, UnknownJsonKeys::Miss, &mut builders)
+                    .expect("accumulating Exact Arrow");
+            }
+            builders.finish().expect("batch")
+        };
+        let legacy_json_arrow = || {
+            let mut values = Vec::with_capacity(N);
+            for row in &rows {
+                values.push(
+                    fast_path_ingest(&Config::new(), row, &fields, namespace, false, &dest)
+                        .expect("fast_path JSON"),
+                );
+            }
+            let refs: Vec<&Value> = values.iter().collect();
+            let mut decoder = ArrowJsonReaderBuilder::new(schema.clone())
+                .build_decoder()
+                .unwrap();
+            decoder.serialize(&refs).unwrap();
+            decoder.flush().unwrap().expect("legacy batch")
+        };
+
+        let _ = production();
+        let _ = accumulating();
+        let _ = legacy_json_arrow();
+
+        let mut production_s = Vec::new();
+        let mut accumulating_s = Vec::new();
+        let mut legacy_s = Vec::new();
+        for _ in 0..RUNS {
+            let t = Instant::now();
+            assert_eq!(production().num_rows(), N);
+            production_s.push(t.elapsed());
+            let t = Instant::now();
+            assert_eq!(accumulating().num_rows(), N);
+            accumulating_s.push(t.elapsed());
+            let t = Instant::now();
+            assert_eq!(legacy_json_arrow().num_rows(), N);
+            legacy_s.push(t.elapsed());
+        }
+        let production_ms = median_ms(production_s);
+        let accumulating_ms = median_ms(accumulating_s);
+        let legacy_ms = median_ms(legacy_s);
+        let production_rps = N as f64 / (production_ms / 1_000.0);
+        let accumulating_rps = N as f64 / (accumulating_ms / 1_000.0);
+        let legacy_rps = N as f64 / (legacy_ms / 1_000.0);
+        println!(
+            "WAT {N} rows median of {RUNS}: production Exact Arrow {production_ms:.1}ms ({production_rps:.0} rows/s) accumulating builders {accumulating_ms:.1}ms ({accumulating_rps:.0} rows/s) fast_path+Arrow JSON {legacy_ms:.1}ms ({legacy_rps:.0} rows/s) production/legacy={:.2}x accumulating/legacy={:.2}x",
+            production_ms / legacy_ms,
+            accumulating_ms / legacy_ms
+        );
+        assert!(
+            production_ms < legacy_ms,
+            "Exact Arrow builders must beat fast_path JSON + Arrow JSON decoder: {production_ms}ms vs {legacy_ms}ms"
+        );
     }
 }

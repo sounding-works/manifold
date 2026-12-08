@@ -18,7 +18,7 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
-- Exact Arrow encodes each source row on a scratch builder and concatenates 1-row batches. A mid-row TypeMismatch cannot finish a RecordBatch with uneven column lengths. Dest List/Decimal/Struct plan 1:1 with `convert_mfd_to_arrow`.
+- Exact Arrow prepares every dest cell through fast-path helpers before any builder write, so a TypeMismatch cannot uneven accumulating columns. Dest List/Decimal/Struct plan 1:1 with `convert_mfd_to_arrow`. Typed builders stay the WAL encode (not JSON → Arrow JSON).
 - Dest flatten clones nested source JSON before Exact Arrow; slow-path evolution uses the nested clone so dest-fold names cannot DestNameCollision.
 - WAL catalog decode accepts leftover skipprd `position: u64` as `OffsetCursor::Pos`.
 - Runtime protocol 32: S3/file objects larger than the 256 MiB plugin↔host frame split on JSONL newlines with positional offsets. WAL Closed only on the last chunk (`seal`).

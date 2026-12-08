@@ -4594,8 +4594,7 @@ impl Ingest {
                 if !exact.is_empty() {
                     let finish_started = Instant::now();
                     match exact.finish() {
-                        Ok(Some(batch)) => batches.push(batch),
-                        Ok(None) => {}
+                        Ok(batch) => batches.push(batch),
                         Err(err) => {
                             warn!(
                                 "Exact Arrow finish failed for ns={}: {}",

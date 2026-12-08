@@ -245,20 +245,12 @@ fn e_exact_arrow_plans_from_published_dest() {
         "do not skip dest columns; plan is 1:1 with convert_mfd_to_arrow"
     );
     assert!(
-        prod.contains("fn encode_row"),
-        "each source row must finish on a scratch builder before it joins the partition"
+        prod.contains("_ => coerce_with_fast_path(col, value, flatten)"),
+        "prepare every dest scalar through fast-path helpers so append cannot TypeMismatch after a write"
     );
     assert!(
-        prod.contains("concat_batches"),
-        "partition finish concatenates encoded row batches, not accumulating ArrayBuilders"
-    );
-    assert!(
-        prod.contains("ENCODED_ROW_CHUNK"),
-        "1-row batches concat at a fixed ceiling, not an unbounded Vec"
-    );
-    assert!(
-        !prod.contains("try_append_row(&plan, source, unknown, &mut entry.builders)"),
-        "must not append into a shared partition builder; a later TypeMismatch unevens columns"
+        prod.contains("try_append_row(&plan, source, unknown, &mut entry.builders)"),
+        "typed ArrayBuilders are the Exact Arrow throughput path, not 1-row RecordBatch concat"
     );
 }
 
