@@ -34,6 +34,29 @@ def nested_flatten_record(index: int) -> dict[str, Any]:
     }
 
 
+def device_data_shaped_record(index: int) -> dict[str, Any]:
+    """Nested source JSON matching the EU device_data dest that missed Exact Arrow.
+
+    The throughput exact_arrow fixture is flat scalars only. This shape is the
+    List + Decimal + fractional ISO timestamp mix that finished with uneven
+    column lengths after a mid-row TypeMismatch.
+    """
+    posix = 1_760_949_514 + index
+    missing_arrays = index % 3 == 2
+    return {
+        "IMEI": 356129320194951 + index,
+        "backend_metadata": {
+            "received_time": f"2025-10-20T08:38:{35 + (index % 20):02d}.800447Z",
+        },
+        "gps": {
+            "datetime_posix_utc_seconds": posix,
+            **({} if missing_arrays else {"ehpes_m": [2.5, 2.4, 2.6]}),
+        },
+        "drum": {"vector_rpm_sd": "1.25" if index % 2 else 0.5},
+        "system": {"datetime_posix_utc_seconds": posix},
+    }
+
+
 def site_lookup_hit_record(index: int) -> dict[str, Any]:
     record = exact_arrow_record(index)
     record["device_id"] = "dev-1"
@@ -61,6 +84,7 @@ def _factory(kind: str):
         "exact_arrow_ts": exact_arrow_ts_record,
         "exact_arrow_merge": exact_arrow_merge_record,
         "nested_flatten": nested_flatten_record,
+        "device_data_shaped": device_data_shaped_record,
         "site_lookup": site_lookup_record,
         "site_lookup_hit": site_lookup_hit_record,
     }

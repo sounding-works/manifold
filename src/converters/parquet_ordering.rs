@@ -27,8 +27,28 @@ fn configured_order_fields(config: &Config) -> Vec<String> {
         .collect()
 }
 
+/// Dest-fold a YAML `batch_order_fields` token (nested source path or IMEI)
+/// onto dest Arrow names (`system_datetime_posix_utc_seconds`, `imei`).
+fn dest_order_candidates(configured: &str) -> Vec<String> {
+    let trimmed = configured.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let mut names = vec![trimmed.to_string()];
+    let flattened = trimmed.replace('.', "_");
+    if flattened != trimmed {
+        names.push(flattened.clone());
+    }
+    let lower = flattened.to_lowercase();
+    if !names.iter().any(|name| name == &lower) {
+        names.push(lower);
+    }
+    names
+}
+
 /// Resolve configured order fields against the output schema, returning only
 /// those that exist. Records which fields were ever matched globally.
+/// YAML names source fields; dest Arrow uses the flatten fold.
 pub fn resolve_effective_order_from_fields(
     schema: &SchemaRef,
     configured: &[String],
@@ -39,8 +59,11 @@ pub fn resolve_effective_order_from_fields(
     let schema_fields: HashSet<&str> = schema.fields().iter().map(|f| f.name().as_str()).collect();
     let mut effective = Vec::new();
     for name in configured {
-        if schema_fields.contains(name.as_str()) {
-            effective.push(name.clone());
+        if let Some(dest) = dest_order_candidates(name)
+            .into_iter()
+            .find(|candidate| schema_fields.contains(candidate.as_str()))
+        {
+            effective.push(dest);
             MATCHED_ORDER_FIELDS.insert(name.clone());
         }
     }
@@ -305,6 +328,20 @@ mod tests {
         ];
         let effective = resolve_effective_order_from_fields(&schema, &order);
         assert_eq!(effective, vec!["id", "name"]);
+    }
+
+    #[test]
+    fn batch_order_fields_dest_fold_nested_source_names() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("imei", DataType::Utf8, true),
+            Field::new("system_datetime_posix_utc_seconds", DataType::Int32, true),
+        ]));
+        let order = vec![
+            "IMEI".to_string(),
+            "system.datetime_posix_utc_seconds".to_string(),
+        ];
+        let effective = resolve_effective_order_from_fields(&schema, &order);
+        assert_eq!(effective, vec!["imei", "system_datetime_posix_utc_seconds"]);
     }
 
     #[test]

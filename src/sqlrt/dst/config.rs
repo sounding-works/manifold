@@ -1,5 +1,6 @@
 use crate::helpers::configuration::{
-    query_namespace_business_keys, CdcPipelineConfig, Config, Pipeline, Transform,
+    query_namespace_business_keys, CdcPipelineConfig, Config, Output, OutputComputeItem, Pipeline,
+    Transform,
 };
 use crate::pipeline_type::PipelineType;
 use crate::plugins::cdc::{
@@ -35,19 +36,18 @@ fn g_copy_cannot_set_sql_compute() {
     let mut config = Config::new();
     let mut pipeline = Pipeline::default();
     pipeline.r#type = Some(PipelineType::Copy);
-    pipeline.transform = Some(Transform {
-        compute: Some(vec![crate::helpers::configuration::ComputeItem::Sql {
+    pipeline.output = Some(Output {
+        compute: Some(vec![OutputComputeItem::Sql {
             name: "p.totals".into(),
             value: "CREATE TABLE p.totals AS SELECT customer_id, SUM(amount) AS invoice_total FROM p.orders GROUP BY customer_id".into(),
         }]),
-        ..Default::default()
     });
     config.pipelines.insert("p".into(), pipeline);
     let violations = config.bind_pipeline("p").get_config_dependency_violations();
     assert!(
         violations
             .iter()
-            .any(|v| v.contains("type: copy cannot set transform.compute sql or sdl")),
+            .any(|v| v.contains("type: copy cannot set output.compute")),
         "{violations:?}"
     );
 }

@@ -3,8 +3,8 @@
 
 use std::collections::BTreeMap;
 
-use serde::{Deserialize, Serialize};
 use mfd_wal_catalog::{CatalogFence, KvOp, ManifoldStore, ManifoldStoreRead, StoreFamily};
+use serde::{Deserialize, Serialize};
 
 use crate::migration::journal::JournalKey;
 

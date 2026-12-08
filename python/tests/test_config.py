@@ -23,8 +23,9 @@ from mfd import (
     Pipeline,
     S3Storage,
     ComputeItemPy,
-    ComputeItemSql,
     PipelineType,
+    Output,
+    OutputComputeItemSql,
     Transform,
 )
 
@@ -48,6 +49,10 @@ def test_removed_names_are_gone():
         "storage_mode",
         "TransformOp",
         "TransformAggregate",
+        "ComputeItemSql",
+        "ComputeItemSdl",
+        "StreamComputeItemSql",
+        "StreamComputeItemSdl",
     ]:
         assert not hasattr(mfd, name), name
     for field in ["reset_offsets", "reset_metadata", "buffer_disk_threshold_bytes"]:
@@ -402,24 +407,24 @@ def test_pipeline_transform_is_typed():
     assert "flatten_events: true" in cfg.to_yaml()
 
 
-def test_pipeline_transform_compute():
+def test_pipeline_output_compute():
     cfg = Config()
     src = cfg.data_source("src", _s3())
     cfg.pipeline(
         "p",
         Pipeline(
             data_source=src,
-            transform=Transform(
+            output=Output(
                 compute=[
-                    ComputeItemSql(
+                    OutputComputeItemSql(
                         name="p.customer_totals",
                         value="CREATE TABLE p.customer_totals AS SELECT customer_id, SUM(amount) AS invoice_total FROM p.orders GROUP BY customer_id",
                     ),
-                    ComputeItemSql(
+                    OutputComputeItemSql(
                         name="p.positive",
                         value="CREATE VIEW p.positive AS SELECT * FROM p.orders WHERE amount > 0",
                     ),
-                    ComputeItemSql(
+                    OutputComputeItemSql(
                         name="p.doubled",
                         value="CREATE VIEW p.doubled AS SELECT *, amount * 2 AS doubled FROM p.orders",
                     ),
@@ -428,6 +433,7 @@ def test_pipeline_transform_compute():
         ),
     )
     yaml = cfg.to_yaml()
+    assert "output:" in yaml
     assert "compute:" in yaml
     assert "CREATE TABLE" in yaml
     assert "customer_totals" in yaml

@@ -58,15 +58,12 @@ struct WorkerResult {
 }
 
 pub fn has_py(config: &Config) -> bool {
-    config
-        .get_transform_compute()
-        .iter()
-        .any(ComputeItem::is_py)
+    !config.get_transform_compute().is_empty()
 }
 
 pub fn py_loads(config: &Config) -> Result<Vec<PyLoad>, String> {
     let items = config.get_transform_compute();
-    if !items.iter().any(ComputeItem::is_py) {
+    if items.is_empty() {
         return Ok(Vec::new());
     }
     let dir = config
@@ -79,10 +76,7 @@ pub fn py_loads(config: &Config) -> Result<Vec<PyLoad>, String> {
             name,
             path,
             handler,
-        } = item
-        else {
-            continue;
-        };
+        } = item;
         let mut load = admit_item(dir, &path, &handler)?;
         load.name = name;
         loads.push(load);

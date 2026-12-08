@@ -90,6 +90,7 @@ jobs:
           - duckdb-json-array
           - duckdb-insert-values
           - ingest-slow-flatten-duckdb
+          - ingest-device-data-shaped-duckdb
           - ingest-sql-compose-duckdb
           - ingest-sql-filter-duckdb
           - ingest-sql-derive-duckdb

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use mfd_wal_catalog::{CatalogFence, KvOp, ManifoldStore, ManifoldStoreRead, StoreFamily};
 
 use crate::discover::PipelineMetadata;
-use crate::helpers::configuration::{ComputeItem, Config, SdlDerive, SdlDoc, SdlMeasure};
+use crate::helpers::configuration::{Config, DeclaredCompute, SdlDerive, SdlDoc, SdlMeasure};
 use crate::helpers::offsets::Offsets;
 use crate::sqlrt::parser::Statement;
 
@@ -24,7 +24,7 @@ pub enum ComputeApplyError {
     #[error("CREATE / DROP compute requires a writer Manifold Store (same as ALTER TABLE)")]
     NeedsWriter,
     #[error(
-        "type: copy cannot set transform.compute sql or sdl; only type: py (path + handler) is allowed"
+        "type: copy cannot set output.compute; only transform.compute type: py (path + handler) is allowed"
     )]
     CopyPipeline,
 }
@@ -268,7 +268,7 @@ pub fn admit_config(
     let pipeline = config.get_pipeline_name();
     let key = journal::journal_key(&workspace, &pipeline)?;
     let mut log = journal::load(store, &key)?;
-    let items = config.get_transform_compute();
+    let items = config.get_declared_compute();
     if items.is_empty() {
         return Ok(log);
     }
@@ -307,7 +307,7 @@ pub fn admit_config(
 fn bind_config_items(
     config: &Config,
     metadata: &PipelineMetadata,
-    items: &[ComputeItem],
+    items: &[DeclaredCompute],
     log: &ComputeLog,
 ) -> Result<Vec<ComputeKind>, ComputeApplyError> {
     let pipeline = config.get_pipeline_name();
@@ -348,7 +348,7 @@ fn bind_config_items(
 fn bind_item(
     config: &Config,
     catalog: &BindCatalog,
-    item: &ComputeItem,
+    item: &DeclaredCompute,
 ) -> Result<ComputeKind, ComputeApplyError> {
     let pipeline = config.get_pipeline_name();
     let name = Fqn::parse_item(&pipeline, item.name())?;
@@ -358,13 +358,13 @@ fn bind_item(
         ));
     }
     match item {
-        ComputeItem::Sql { value, .. } => bind_sql_item(config, catalog, name, value),
-        ComputeItem::Sdl { value, .. } => {
+        DeclaredCompute::Sql { value, .. } => bind_sql_item(config, catalog, name, value),
+        DeclaredCompute::Sdl { value, .. } => {
             let unbound = sdl_to_unbound(&pipeline, &name, value)?;
             bind_statement(catalog, unbound)
                 .map_err(|err| ComputeApplyError::Message(err.to_string()))
         }
-        ComputeItem::Py { path, handler, .. } => {
+        DeclaredCompute::Py { path, handler, .. } => {
             let dir = config.config_dir.as_deref().ok_or_else(|| {
                 ComputeApplyError::Message("python compute path requires mfd.yml".into())
             })?;
@@ -405,12 +405,12 @@ fn bind_sql_item(
                 }
                 Statement::DropCompute { .. } | Statement::AlterCompute { .. } => {
                     Err(ComputeApplyError::Message(
-                        "DROP / ALTER in transform.compute is not a skin; ALTER COMPUTE to migrate"
+                        "DROP / ALTER in output.compute is not a skin; ALTER COMPUTE to migrate"
                             .into(),
                     ))
                 }
                 other => Err(ComputeApplyError::Message(format!(
-                    "transform.compute sql does not accept {other:?}"
+                    "output.compute sql does not accept {other:?}"
                 ))),
             };
         }
