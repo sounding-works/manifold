@@ -4225,6 +4225,10 @@ impl Ingest {
                                 &mut metadata_versions,
                             );
 
+                            // Nested source JSON is the only schema SoT. Dest flatten
+                            // is a copy for exact Arrow; slow-path evolution must not
+                            // reparse dest names as new source fields (DestNameCollision).
+                            let nested_source_json = record.clone();
                             if flatten {
                                 if let Ok(dest) = metadata_snapshot.output(skpr_namespace) {
                                     apply_exact_arrow_flatten(&mut record, dest.fields.as_ref());
@@ -4318,7 +4322,7 @@ impl Ingest {
                                 continue;
                             }
 
-                            let source = SourceRecord::new(record.clone());
+                            let source = SourceRecord::new(nested_source_json);
                             let fast_started = Instant::now();
                             let fast_msg = match metadata_snapshot.metadata.get(skpr_namespace) {
                                 Some(metadata) => match metadata_snapshot.output(skpr_namespace) {
@@ -4587,10 +4591,11 @@ impl Ingest {
                 batches.extend(existing);
             }
             if let Some(exact) = exact_partitions.remove(k) {
-                if !exact.builders.is_empty() {
+                if !exact.is_empty() {
                     let finish_started = Instant::now();
-                    match exact.builders.finish() {
-                        Ok(batch) => batches.push(batch),
+                    match exact.finish() {
+                        Ok(Some(batch)) => batches.push(batch),
+                        Ok(None) => {}
                         Err(err) => {
                             warn!(
                                 "Exact Arrow finish failed for ns={}: {}",
@@ -5996,6 +6001,34 @@ mod transform_inject_fields_tests {
             false,
         );
         assert_eq!(got, Some(1_700_000_100));
+    }
+
+    #[test]
+    fn dest_flatten_must_not_feed_slow_ingest() {
+        let src = include_str!("ingest_work.rs");
+        let body = src
+            .split("refresh_metadata_snapshot_for_namespace(")
+            .nth(2)
+            .expect("json ingest refresh before exact flatten")
+            .split("let mut used_exact_arrow = false;")
+            .next()
+            .expect("used_exact_arrow");
+        assert!(
+            body.contains("let nested_source_json = record.clone();"),
+            "keep nested source JSON before dest flatten"
+        );
+        assert!(
+            src.contains("SourceRecord::new(nested_source_json)"),
+            "slow-path evolution must use nested source JSON, not dest names"
+        );
+        let prod = src
+            .split("#[cfg(test)]")
+            .next()
+            .expect("production ingest_work");
+        assert!(
+            !prod.contains("let source = SourceRecord::new(record.clone());"),
+            "must not evolve dest-flattened JSON as source"
+        );
     }
 
     #[test]

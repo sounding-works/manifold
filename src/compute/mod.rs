@@ -1,5 +1,5 @@
 //! Bound compute IR. Declared compute is a [`ComputeKind`] in the Manifold Store journal.
-//! YAML and Python `transform.compute` serialize that IR.
+//! YAML and Python `transform.compute` (`type: py`) and `output.compute` (`type: sql` / `type: sdl`) serialize that IR.
 
 use std::time::Duration;
 

@@ -256,7 +256,7 @@ pub struct Transform {
     /// Watermark delay parsed at the edge to Duration (`5 minutes`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub watermark_delay: Option<String>,
-    /// Declared compute. SQL/SDL items are `{name, type, value}`. `type: py` is `{name, path, handler}`. Journaled as `ComputeKind`.
+    /// Source JSON `type: py` map. YAML `{name, type: py, path, handler}`. SQL/SDL belong under `output.compute`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compute: Option<Vec<ComputeItem>>,
     /// Time-partition granularity: `year`, `month`, `day`, `hour`, or `minute`. Requires `batch_time_fields`.
@@ -305,7 +305,7 @@ pub struct Transform {
         skip_serializing_if = "Option::is_none"
     )]
     pub enable_unicode_parsing: Option<bool>,
-    /// Sort columns inside each Parquet file for predicate pruning. Comma-separated output names.
+    /// Sort columns inside each Parquet file for predicate pruning. Comma-separated source names (dest-folded onto Arrow).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub batch_order_fields: Option<String>,
     /// Static field names and JSON values merged onto each source record before ingest.
@@ -313,14 +313,19 @@ pub struct Transform {
     pub inject_fields: Option<BTreeMap<String, Value>>,
 }
 
-/// One `transform.compute` list item. `type` is the authoring lane (`sql`, `sdl`, or `py`).
+/// Dest-field SQL/SDL after flatten. Sibling of `transform`. YAML key `output`.
+#[derive(Debug, Deserialize, Serialize, Clone, Default, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Output {
+    /// Declared dest compute. SQL/SDL items are `{name, type, value}`. Journaled as `ComputeKind`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compute: Option<Vec<OutputComputeItem>>,
+}
+
+/// One `transform.compute` item. Source JSON map. YAML `{name, type: py, path, handler}`.
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ComputeItem {
-    /// SQL lane. YAML `{name, type: sql, value}`.
-    Sql { name: String, value: String },
-    /// SDL lane. YAML `{name, type: sdl, value}`.
-    Sdl { name: String, value: SdlDoc },
     /// Python lane. YAML `{name, type: py, path, handler}`. Inline `value` is an unknown field.
     Py {
         name: String,
@@ -332,12 +337,81 @@ pub enum ComputeItem {
 impl ComputeItem {
     pub fn name(&self) -> &str {
         match self {
+            Self::Py { name, .. } => name,
+        }
+    }
+}
+
+/// One `output.compute` item. Dest Arrow FieldIds. YAML `{name, type: sql|sdl, value}`.
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum OutputComputeItem {
+    /// SQL lane. YAML `{name, type: sql, value}`.
+    Sql { name: String, value: String },
+    /// SDL lane. YAML `{name, type: sdl, value}`.
+    Sdl { name: String, value: SdlDoc },
+}
+
+impl OutputComputeItem {
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Sql { name, .. } | Self::Sdl { name, .. } => name,
+        }
+    }
+}
+
+/// Combined declared compute. Not YAML; fold of `transform.compute` (py) and `output.compute` (sql/sdl).
+#[derive(Debug, Clone, PartialEq)]
+pub enum DeclaredCompute {
+    Sql {
+        name: String,
+        value: String,
+    },
+    Sdl {
+        name: String,
+        value: SdlDoc,
+    },
+    Py {
+        name: String,
+        path: String,
+        handler: String,
+    },
+}
+
+impl DeclaredCompute {
+    pub fn name(&self) -> &str {
+        match self {
             Self::Sql { name, .. } | Self::Sdl { name, .. } | Self::Py { name, .. } => name,
         }
     }
 
     pub fn is_py(&self) -> bool {
         matches!(self, Self::Py { .. })
+    }
+}
+
+impl From<ComputeItem> for DeclaredCompute {
+    fn from(item: ComputeItem) -> Self {
+        match item {
+            ComputeItem::Py {
+                name,
+                path,
+                handler,
+            } => Self::Py {
+                name,
+                path,
+                handler,
+            },
+        }
+    }
+}
+
+impl From<OutputComputeItem> for DeclaredCompute {
+    fn from(item: OutputComputeItem) -> Self {
+        match item {
+            OutputComputeItem::Sql { name, value } => Self::Sql { name, value },
+            OutputComputeItem::Sdl { name, value } => Self::Sdl { name, value },
+        }
     }
 }
 
@@ -522,8 +596,12 @@ pub struct Pipeline {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data_dir: Option<String>,
     /// How records are namespaced, partitioned, flattened, and ordered before the sink.
+    /// Field names here are source names (including `type: py`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transform: Option<Transform>,
+    /// Dest-field SQL/SDL compute after flatten. Sibling of `transform`. YAML key `output`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<Output>,
     /// Source this pipeline reads. Required. A `DataSourceRef` from this config.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data_source: Option<String>,
@@ -1482,6 +1560,17 @@ impl Config {
     }
 
     fn copy_pipeline_violations(pipeline: &Pipeline) -> Option<String> {
+        if pipeline
+            .output
+            .as_ref()
+            .and_then(|output| output.compute.as_ref())
+            .is_some_and(|items| !items.is_empty())
+        {
+            return Some(
+                "type: copy cannot set output.compute; only transform.compute type: py (path + handler) is allowed"
+                    .into(),
+            );
+        }
         let Some(transform) = pipeline.transform.as_ref() else {
             return None;
         };
@@ -1501,16 +1590,6 @@ impl Config {
             .is_some_and(|fields| !fields.trim().is_empty())
         {
             return Some("type: copy cannot set transform.batch_order_fields".into());
-        }
-        if transform
-            .compute
-            .as_ref()
-            .is_some_and(|items| items.iter().any(|item| !item.is_py()))
-        {
-            return Some(
-                "type: copy cannot set transform.compute sql or sdl; only type: py (path + handler) is allowed"
-                    .into(),
-            );
         }
         None
     }
@@ -1633,8 +1712,30 @@ impl Config {
         self.get_transform_config().compute.unwrap_or_default()
     }
 
+    pub fn get_output_compute(&self) -> Vec<OutputComputeItem> {
+        self.get_pipeline_config()
+            .output
+            .as_ref()
+            .and_then(|output| output.compute.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn get_declared_compute(&self) -> Vec<DeclaredCompute> {
+        let mut items: Vec<DeclaredCompute> = self
+            .get_transform_compute()
+            .into_iter()
+            .map(DeclaredCompute::from)
+            .collect();
+        items.extend(
+            self.get_output_compute()
+                .into_iter()
+                .map(DeclaredCompute::from),
+        );
+        items
+    }
+
     pub fn transform_compute_configured(&self) -> bool {
-        !self.get_transform_compute().is_empty()
+        !self.get_declared_compute().is_empty()
     }
 
     /// Lowercase granularity name, or empty when unset. YAML is typed; the
@@ -1978,7 +2079,7 @@ impl Config {
         Self::validate_env_u64(self, "STATS_FLUSH_SECONDS", &mut violations);
         Self::validate_env_u8(self, "STATS_HLL_PRECISION", &mut violations);
 
-        if self.get_transform_compute().iter().any(ComputeItem::is_py) {
+        if !self.get_transform_compute().is_empty() {
             if let Err(err) = crate::compute::py_loads(self) {
                 violations.push(err);
             }
@@ -2455,36 +2556,51 @@ impl Config {
             }
         }
 
-        let local = crate::adapters::storage::LocalDiskStorageAdapter::new(&self.get_data_dir());
-        let leftover_local = match local.head_etag(&leftover_json).await {
-            Ok(etag) => etag.is_some(),
+        let (store, fence) = match crate::helpers::offsets::store_for_config(self) {
+            Ok(pair) => pair,
             Err(e) => {
-                error!("Failed to probe leftover metadata.json: {e}");
+                error!("Failed to open Manifold Store for schema import: {e}");
                 std::process::exit(1);
             }
         };
-        let leftover_remote = if self.get_mfd_s3_bucket().trim().is_empty() {
-            false
+
+        let local = crate::adapters::storage::LocalDiskStorageAdapter::new(&self.get_data_dir());
+        let local_bytes = match local.get_bytes_opt(&leftover_json).await {
+            Ok(v) => v,
+            Err(e) => {
+                error!("Failed to fetch local metadata.json: {e}");
+                std::process::exit(1);
+            }
+        };
+        let remote_bytes = if self.get_mfd_s3_bucket().trim().is_empty() {
+            None
         } else {
             let s3 = crate::adapters::storage::S3StorageAdapter::new(self.get_mfd_s3_bucket());
-            match s3.head_etag(&leftover_json).await {
-                Ok(etag) => etag.is_some(),
+            match s3.get_bytes_opt(&leftover_json).await {
+                Ok(v) => v,
                 Err(e) => {
-                    error!("Failed to probe leftover metadata.json: {e}");
+                    error!("Failed to fetch S3 metadata.json: {e}");
                     std::process::exit(1);
                 }
             }
         };
-        let leftover_exists = leftover_local || leftover_remote;
-        if let Err(e) = crate::helpers::schema_store::reject_leftover_metadata_json(
-            true,
-            leftover_exists,
-            &leftover_json,
+        match crate::helpers::schema_store::import_metadata_json_if_needed(
+            store.as_ref(),
+            fence,
+            &pipeline,
+            local_bytes.as_deref(),
+            remote_bytes.as_deref(),
         ) {
-            error!("{e}");
-            std::process::exit(1);
+            Ok(Some(mut pipeline_metadata)) => {
+                self.inject_flatten_flag(&mut pipeline_metadata);
+                Ok(pipeline_metadata)
+            }
+            Ok(None) => Err(false),
+            Err(e) => {
+                error!("Failed to import metadata.json: {e}");
+                std::process::exit(1);
+            }
         }
-        Err(false)
     }
 
     fn pipeline_metadata_object_path(
@@ -2935,11 +3051,9 @@ pipelines:
     }
 
     #[test]
-    fn transform_compute_parses_sql_and_sdl() {
-        let transform: Transform = serde_yaml::from_str(
+    fn output_compute_parses_sql_and_sdl() {
+        let output: Output = serde_yaml::from_str(
             r#"
-event_time: created_at
-watermark_delay: 5 minutes
 compute:
   - name: invoices.customer_totals
     type: sql
@@ -2957,16 +3071,50 @@ compute:
 "#,
         )
         .unwrap();
-        assert_eq!(transform.event_time.as_deref(), Some("created_at"));
-        assert_eq!(transform.watermark_delay.as_deref(), Some("5 minutes"));
-        let items = transform.compute.as_ref().unwrap();
+        let items = output.compute.as_ref().unwrap();
         assert_eq!(items[0].name(), "invoices.customer_totals");
         match &items[1] {
-            ComputeItem::Sdl { value, .. } => {
+            OutputComputeItem::Sdl { value, .. } => {
                 assert!(matches!(value, SdlDoc::Stateless { .. }));
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn pipeline_stream_key_is_unknown_field() {
+        let err = serde_yaml::from_str::<Pipeline>(
+            "stream:\n  compute:\n    - name: t\n      type: sql\n      value: SELECT 1\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("unknown field `stream`"), "{err}");
+    }
+
+    #[test]
+    fn transform_compute_rejects_sql() {
+        let err = serde_yaml::from_str::<Transform>(
+            "compute:\n  - name: invoices.customer_totals\n    type: sql\n    value: SELECT 1\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("unknown variant") || err.contains("unknown field"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn output_compute_rejects_py() {
+        let err = serde_yaml::from_str::<Output>(
+            "compute:\n  - name: enrich\n    type: py\n    path: enrich.py\n    handler: transform\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("unknown variant") || err.contains("unknown field"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -2979,7 +3127,7 @@ compute:
 
     #[test]
     fn compute_item_and_sdl_deny_unknown_fields() {
-        let item = serde_yaml::from_str::<ComputeItem>(
+        let item = serde_yaml::from_str::<OutputComputeItem>(
             "type: sql\nname: invoices.customer_totals\nvalue: SELECT 1\nkind: view\n",
         )
         .unwrap_err()
@@ -2998,12 +3146,11 @@ compute:
         let mut sql_config = Config::new();
         let mut sql_pipeline = Pipeline::default();
         sql_pipeline.r#type = Some(crate::pipeline_type::PipelineType::Copy);
-        sql_pipeline.transform = Some(Transform {
-            compute: Some(vec![ComputeItem::Sql {
+        sql_pipeline.output = Some(Output {
+            compute: Some(vec![OutputComputeItem::Sql {
                 name: "p.t".into(),
                 value: "CREATE TABLE p.t AS SELECT customer_id, SUM(amount) AS n FROM p.o GROUP BY customer_id".into(),
             }]),
-            ..Default::default()
         });
         sql_config.pipelines.insert("p".to_string(), sql_pipeline);
         let sql_violations = sql_config
@@ -3012,7 +3159,7 @@ compute:
         assert!(
             sql_violations
                 .iter()
-                .any(|v| v.contains("type: copy cannot set transform.compute sql or sdl")),
+                .any(|v| v.contains("type: copy cannot set output.compute")),
             "{sql_violations:?}"
         );
     }
@@ -3025,12 +3172,11 @@ compute:
         config.pipelines.insert("good".to_string(), good);
         let mut bad = Pipeline::default();
         bad.r#type = Some(crate::pipeline_type::PipelineType::Copy);
-        bad.transform = Some(Transform {
-            compute: Some(vec![ComputeItem::Sql {
+        bad.output = Some(Output {
+            compute: Some(vec![OutputComputeItem::Sql {
                 name: "p.t".into(),
                 value: "CREATE TABLE p.t AS SELECT 1".into(),
             }]),
-            ..Default::default()
         });
         config.pipelines.insert("bad".to_string(), bad);
 
@@ -3038,7 +3184,7 @@ compute:
         assert!(
             unbound
                 .iter()
-                .all(|v| !v.contains("type: copy cannot set transform.compute")),
+                .all(|v| !v.contains("type: copy cannot set output.compute")),
             "unbound must not fan out copy checks: {unbound:?}"
         );
 
@@ -3048,15 +3194,16 @@ compute:
         assert!(
             bound_bad
                 .iter()
-                .any(|v| v.contains("type: copy cannot set transform.compute sql or sdl")),
+                .any(|v| v.contains("type: copy cannot set output.compute")),
             "{bound_bad:?}"
         );
 
         let doctor = crate::doctor::run(&config, None);
         assert!(
-            doctor.checks.iter().any(|c| !c.ok
-                && c.message
-                    .contains("type: copy cannot set transform.compute")),
+            doctor
+                .checks
+                .iter()
+                .any(|c| !c.ok && c.message.contains("type: copy cannot set output.compute")),
             "{:?}",
             doctor.checks
         );
@@ -3158,18 +3305,14 @@ compute:
 "#,
         )
         .unwrap();
-        match &transform.compute.as_ref().unwrap()[0] {
-            ComputeItem::Py {
-                name,
-                path,
-                handler,
-            } => {
-                assert_eq!(name, "enrich");
-                assert_eq!(path, "transforms/enrich.py");
-                assert_eq!(handler, "transform");
-            }
-            other => panic!("{other:?}"),
-        }
+        let ComputeItem::Py {
+            name,
+            path,
+            handler,
+        } = &transform.compute.as_ref().unwrap()[0];
+        assert_eq!(name, "enrich");
+        assert_eq!(path, "transforms/enrich.py");
+        assert_eq!(handler, "transform");
     }
 
     #[test]

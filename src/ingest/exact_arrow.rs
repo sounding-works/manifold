@@ -1,28 +1,36 @@
-//! Direct Arrow builder path for flat, metadata-stable namespaces.
+//! Direct Arrow builder path. WAL schema is dest Arrow (`convert_mfd_to_arrow`).
 //!
 //! One SoT: published dest (`published_output_metadata` → `convert_mfd_to_arrow`).
-//! Exact Arrow WAL schema is that Arrow schema. Compact projects onto it.
-//! `PipelineMetadata::output` is the alter fold that published dest already uses;
-//! JSON flatten reads that nested tree. Do not flatten `output()` a second time.
+//! Plan columns are 1:1 with that schema, including List/Decimal/Struct/Time/Binary.
+//! JSON coerce uses fast-path helpers (`fast_set_value`, `match_scalar_value_optimized`,
+//! `fast_set_date`). Do not flatten `output()` a second time. Do not skip dest columns.
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use chrono::Timelike;
+
 use arrow::array::{
-    ArrayRef, BooleanBuilder, Float32Builder, Float64Builder, Int16Builder, Int32Builder,
-    Int64Builder, Int8Builder, RecordBatch, StringBuilder, TimestampMillisecondBuilder,
+    make_builder, ArrayBuilder, ArrayRef, BinaryBuilder, BooleanBuilder, Decimal128Builder,
+    FixedSizeBinaryBuilder, Float32Builder, Float64Builder, Int16Builder, Int32Builder,
+    Int64Builder, Int8Builder, ListBuilder, NullBuilder, RecordBatch, StringBuilder, StructBuilder,
+    Time64MicrosecondBuilder, TimestampMillisecondBuilder,
 };
+use arrow::compute::concat_batches;
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use arrow::error::ArrowError;
 use serde_json::Value;
 
+use crate::converters::mfd_arrow::mfd_decimal_i128_from_text;
 use crate::discover::{
     DateParserKind, ManifoldDataType, Metadata, OutputMetadata, PipelineMetadata,
 };
 use crate::helpers::configuration::Config;
 use crate::helpers::Helpers;
-use crate::ingest::fast_ingest::{fast_set_date, validate_required_fields};
+use crate::ingest::fast_ingest::{
+    fast_set_date, fast_set_value, match_scalar_value_optimized, validate_required_fields,
+};
 use crate::metrics::ingest_profile;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,8 +66,9 @@ pub struct ExactColumnSpec {
     pub date_candidate: Option<crate::discover::DateCandidate>,
     pub date_parser_kind: Option<DateParserKind>,
     pub timezone: bool,
-    /// Pre-built map for `fast_set_date` (date columns only).
-    pub date_parse_map: Option<Arc<HashMap<String, Metadata>>>,
+    /// Source metadata keyed by JSON field name for fast-path coerce.
+    pub coerce_map: Option<Arc<HashMap<String, Metadata>>>,
+    pub arrow_type: DataType,
 }
 
 #[derive(Debug, Clone)]
@@ -68,6 +77,7 @@ pub struct ExactArrowPlan {
     pub columns: Vec<ExactColumnSpec>,
     /// JSON keys Exact Arrow reads (out names after flatten, else source names).
     pub allowed_source_fields: HashSet<String>,
+    pub flatten: bool,
 }
 
 /// Unknown JSON keys on append: miss so evolution can add a field; ignore after
@@ -76,23 +86,6 @@ pub struct ExactArrowPlan {
 pub enum UnknownJsonKeys {
     Miss,
     Ignore,
-}
-
-fn scalar_type_supported(dt: &ManifoldDataType) -> bool {
-    matches!(
-        dt,
-        ManifoldDataType::String
-            | ManifoldDataType::Long
-            | ManifoldDataType::Integer
-            | ManifoldDataType::Short
-            | ManifoldDataType::Byte
-            | ManifoldDataType::Double
-            | ManifoldDataType::Float
-            | ManifoldDataType::Boolean
-            | ManifoldDataType::Timestamp
-            | ManifoldDataType::TimestampMilli
-            | ManifoldDataType::Date
-    )
 }
 
 fn published_out_name(meta: &OutputMetadata) -> &str {
@@ -118,35 +111,47 @@ fn source_meta_for_dest<'a>(
     field_id: i32,
     out_name: &str,
 ) -> Option<&'a Metadata> {
+    source_meta_for_dest_inner(fields, field_id, out_name, "")
+}
+
+fn source_meta_for_dest_inner<'a>(
+    fields: &'a HashMap<String, Metadata>,
+    field_id: i32,
+    out_name: &str,
+    prefix: &str,
+) -> Option<&'a Metadata> {
     for meta in fields.values() {
         if field_id != 0 && meta.field_id == field_id {
             return Some(meta);
         }
-        let name = if meta.out_field_name.is_empty() {
+        let leaf = if meta.out_field_name.is_empty() {
             meta.source_field_name.as_str()
         } else {
             meta.out_field_name.as_str()
         };
-        if name == out_name || meta.source_field_name == out_name {
+        let dest = if prefix.is_empty() {
+            leaf.to_string()
+        } else {
+            format!("{prefix}_{leaf}")
+        };
+        if dest == out_name || leaf == out_name || meta.source_field_name == out_name {
             return Some(meta);
         }
-        if let Some(found) = source_meta_for_dest(meta.fields.as_ref(), field_id, out_name) {
+        if let Some(found) =
+            source_meta_for_dest_inner(meta.fields.as_ref(), field_id, out_name, &dest)
+        {
             return Some(found);
         }
     }
     None
 }
 
-fn date_parse_map(
+fn coerce_map(
     source_fields: Option<&HashMap<String, Metadata>>,
     field_id: i32,
     out_name: &str,
     json_key: &str,
-    data_type: &ManifoldDataType,
 ) -> Option<Arc<HashMap<String, Metadata>>> {
-    if !matches!(data_type, ManifoldDataType::Date) {
-        return None;
-    }
     let meta = source_fields.and_then(|fields| source_meta_for_dest(fields, field_id, out_name))?;
     let mut field_map = HashMap::new();
     field_map.insert(json_key.to_string(), meta.clone());
@@ -176,10 +181,7 @@ pub fn plan_from_published(
         let Some(meta) = by_out.get(out_name) else {
             return None;
         };
-        if !meta.fields.is_empty() {
-            return None;
-        }
-        if !scalar_type_supported(&meta.determined_type) {
+        if meta.determined_type == ManifoldDataType::Unknown {
             return None;
         }
         let json_key = json_field_name(meta, flatten, out_name);
@@ -192,13 +194,8 @@ pub fn plan_from_published(
             date_candidate: None,
             date_parser_kind: None,
             timezone: false,
-            date_parse_map: date_parse_map(
-                source_fields,
-                meta.field_id(),
-                out_name,
-                &json_key,
-                &meta.determined_type,
-            ),
+            coerce_map: coerce_map(source_fields, meta.field_id(), out_name, &json_key),
+            arrow_type: field.data_type().clone(),
         });
     }
 
@@ -216,6 +213,7 @@ pub fn plan_from_published(
         schema,
         columns,
         allowed_source_fields,
+        flatten,
     })
 }
 
@@ -280,73 +278,9 @@ pub fn resolve_cached_exact_plan(
     Some(plan)
 }
 
-enum ColumnBuilder {
-    String(StringBuilder),
-    Int8(Int8Builder),
-    Int16(Int16Builder),
-    Int32(Int32Builder),
-    Int64(Int64Builder),
-    Float32(Float32Builder),
-    Float64(Float64Builder),
-    Boolean(BooleanBuilder),
-    Timestamp(TimestampMillisecondBuilder),
-}
-
-impl ColumnBuilder {
-    fn with_capacity(capacity: usize, data_type: &DataType) -> Result<Self, ArrowError> {
-        Ok(match data_type {
-            DataType::Utf8 => Self::String(StringBuilder::with_capacity(capacity, capacity * 16)),
-            DataType::Int8 => Self::Int8(Int8Builder::with_capacity(capacity)),
-            DataType::Int16 => Self::Int16(Int16Builder::with_capacity(capacity)),
-            DataType::Int32 => Self::Int32(Int32Builder::with_capacity(capacity)),
-            DataType::Int64 => Self::Int64(Int64Builder::with_capacity(capacity)),
-            DataType::Float32 => Self::Float32(Float32Builder::with_capacity(capacity)),
-            DataType::Float64 => Self::Float64(Float64Builder::with_capacity(capacity)),
-            DataType::Boolean => Self::Boolean(BooleanBuilder::with_capacity(capacity)),
-            DataType::Timestamp(TimeUnit::Millisecond, _) => {
-                Self::Timestamp(TimestampMillisecondBuilder::with_capacity(capacity))
-            }
-            other => {
-                return Err(ArrowError::NotYetImplemented(format!(
-                    "exact arrow unsupported arrow type {other:?}"
-                )));
-            }
-        })
-    }
-
-    fn append_null(&mut self) -> Result<(), ArrowError> {
-        match self {
-            Self::String(b) => b.append_null(),
-            Self::Int8(b) => b.append_null(),
-            Self::Int16(b) => b.append_null(),
-            Self::Int32(b) => b.append_null(),
-            Self::Int64(b) => b.append_null(),
-            Self::Float32(b) => b.append_null(),
-            Self::Float64(b) => b.append_null(),
-            Self::Boolean(b) => b.append_null(),
-            Self::Timestamp(b) => b.append_null(),
-        };
-        Ok(())
-    }
-
-    fn finish(self) -> ArrayRef {
-        match self {
-            Self::String(mut b) => Arc::new(b.finish()),
-            Self::Int8(mut b) => Arc::new(b.finish()),
-            Self::Int16(mut b) => Arc::new(b.finish()),
-            Self::Int32(mut b) => Arc::new(b.finish()),
-            Self::Int64(mut b) => Arc::new(b.finish()),
-            Self::Float32(mut b) => Arc::new(b.finish()),
-            Self::Float64(mut b) => Arc::new(b.finish()),
-            Self::Boolean(mut b) => Arc::new(b.finish()),
-            Self::Timestamp(mut b) => Arc::new(b.finish()),
-        }
-    }
-}
-
 pub struct ExactArrowBuilders {
     schema: SchemaRef,
-    builders: Vec<ColumnBuilder>,
+    builders: Vec<Box<dyn ArrayBuilder>>,
     rows: usize,
 }
 
@@ -357,7 +291,7 @@ impl ExactArrowBuilders {
             if field.name() == crate::converters::mfd_arrow::EMPTY_STRUCT_MARKER_FIELD {
                 continue;
             }
-            builders.push(ColumnBuilder::with_capacity(capacity, field.data_type())?);
+            builders.push(make_builder(field.data_type(), capacity));
         }
         Ok(Self {
             schema: plan.schema.clone(),
@@ -380,7 +314,7 @@ impl ExactArrowBuilders {
                 "exact arrow batch has zero rows".to_string(),
             ));
         }
-        let arrays: Vec<ArrayRef> = self.builders.drain(..).map(ColumnBuilder::finish).collect();
+        let arrays: Vec<ArrayRef> = self.builders.drain(..).map(|mut b| b.finish()).collect();
         let fields: Vec<Field> = self
             .schema
             .fields()
@@ -560,47 +494,261 @@ fn append_timestamp_millis(
     Ok(())
 }
 
-fn append_date_column(
-    builder: &mut TimestampMillisecondBuilder,
+fn prepare_column_cell(
     col: &ExactColumnSpec,
     value: &Value,
-) -> Result<(), ExactArrowFallbackReason> {
-    let field_map = col
-        .date_parse_map
+    flatten: bool,
+) -> Result<Value, ExactArrowFallbackReason> {
+    match col.data_type {
+        ManifoldDataType::Array | ManifoldDataType::Record | ManifoldDataType::Map => {
+            coerce_with_fast_path(col, value, flatten)
+        }
+        ManifoldDataType::Decimal => {
+            let empty = HashMap::new();
+            let metadata = col
+                .coerce_map
+                .as_ref()
+                .map(|m| m.as_ref())
+                .unwrap_or(&empty);
+            match_scalar_value_optimized(
+                &col.source_field,
+                &ManifoldDataType::Decimal,
+                value,
+                metadata,
+            )
+            .map(|resolved| resolved.value)
+            .map_err(|_| ExactArrowFallbackReason::TypeMismatch)
+        }
+        ManifoldDataType::Date => {
+            let empty = HashMap::new();
+            let metadata = col
+                .coerce_map
+                .as_ref()
+                .map(|m| m.as_ref())
+                .unwrap_or(&empty);
+            fast_set_date(&col.source_field, value, metadata)
+                .map(|resolved| resolved.value)
+                .map_err(|_| ExactArrowFallbackReason::DateParseFailed)
+        }
+        _ => Ok(value.clone()),
+    }
+}
+
+fn coerce_with_fast_path(
+    col: &ExactColumnSpec,
+    value: &Value,
+    flatten: bool,
+) -> Result<Value, ExactArrowFallbackReason> {
+    let empty = HashMap::new();
+    let metadata = col
+        .coerce_map
         .as_ref()
-        .ok_or(ExactArrowFallbackReason::BuilderError)?;
-    let resolved = fast_set_date(&col.source_field, value, field_map.as_ref())
-        .map_err(|_| ExactArrowFallbackReason::DateParseFailed)?;
-    let millis = resolved
-        .value
-        .as_i64()
-        .ok_or(ExactArrowFallbackReason::DateParseFailed)?;
-    builder.append_value(millis);
+        .map(|m| m.as_ref())
+        .unwrap_or(&empty);
+    fast_set_value(
+        &Config::new(),
+        &col.data_type,
+        &col.source_field,
+        value,
+        metadata,
+        false,
+        flatten,
+    )
+    .map(|resolved| resolved.value)
+    .map_err(|_| ExactArrowFallbackReason::TypeMismatch)
+}
+
+fn append_null_to_builder(
+    builder: &mut dyn ArrayBuilder,
+    data_type: &DataType,
+) -> Result<(), ExactArrowFallbackReason> {
+    match data_type {
+        DataType::Utf8 => downcast_mut::<StringBuilder>(builder)?.append_null(),
+        DataType::Int8 => downcast_mut::<Int8Builder>(builder)?.append_null(),
+        DataType::Int16 => downcast_mut::<Int16Builder>(builder)?.append_null(),
+        DataType::Int32 => downcast_mut::<Int32Builder>(builder)?.append_null(),
+        DataType::Int64 => downcast_mut::<Int64Builder>(builder)?.append_null(),
+        DataType::Float32 => downcast_mut::<Float32Builder>(builder)?.append_null(),
+        DataType::Float64 => downcast_mut::<Float64Builder>(builder)?.append_null(),
+        DataType::Boolean => downcast_mut::<BooleanBuilder>(builder)?.append_null(),
+        DataType::Timestamp(TimeUnit::Millisecond, _) => {
+            downcast_mut::<TimestampMillisecondBuilder>(builder)?.append_null()
+        }
+        DataType::Time64(TimeUnit::Microsecond) => {
+            downcast_mut::<Time64MicrosecondBuilder>(builder)?.append_null()
+        }
+        DataType::Decimal128(_, _) => downcast_mut::<Decimal128Builder>(builder)?.append_null(),
+        DataType::Binary => downcast_mut::<BinaryBuilder>(builder)?.append_null(),
+        DataType::FixedSizeBinary(_) => {
+            downcast_mut::<FixedSizeBinaryBuilder>(builder)?.append_null()
+        }
+        DataType::Null => downcast_mut::<NullBuilder>(builder)?.append_null(),
+        DataType::List(_) => {
+            downcast_mut::<ListBuilder<Box<dyn ArrayBuilder>>>(builder)?.append_null()
+        }
+        DataType::Struct(_) => downcast_mut::<StructBuilder>(builder)?.append_null(),
+        _ => return Err(ExactArrowFallbackReason::BuilderError),
+    }
     Ok(())
 }
 
-fn append_column_value(
-    builder: &mut ColumnBuilder,
-    col: &ExactColumnSpec,
+fn downcast_mut<T: ArrayBuilder + 'static>(
+    builder: &mut dyn ArrayBuilder,
+) -> Result<&mut T, ExactArrowFallbackReason> {
+    builder
+        .as_any_mut()
+        .downcast_mut::<T>()
+        .ok_or(ExactArrowFallbackReason::BuilderError)
+}
+
+fn append_json_to_builder(
+    builder: &mut dyn ArrayBuilder,
+    data_type: &DataType,
+    value: &Value,
+    manifold: Option<&ManifoldDataType>,
+) -> Result<(), ExactArrowFallbackReason> {
+    if is_empty_value(value) {
+        return append_null_to_builder(builder, data_type);
+    }
+    match data_type {
+        DataType::Utf8 => append_string(downcast_mut::<StringBuilder>(builder)?, value),
+        DataType::Int8 => append_int8(downcast_mut::<Int8Builder>(builder)?, value),
+        DataType::Int16 => append_int16(downcast_mut::<Int16Builder>(builder)?, value),
+        DataType::Int32 => append_int32(downcast_mut::<Int32Builder>(builder)?, value),
+        DataType::Int64 => append_long(downcast_mut::<Int64Builder>(builder)?, value),
+        DataType::Float32 => append_float(downcast_mut::<Float32Builder>(builder)?, value),
+        DataType::Float64 => append_double(downcast_mut::<Float64Builder>(builder)?, value),
+        DataType::Boolean => append_bool(downcast_mut::<BooleanBuilder>(builder)?, value),
+        DataType::Timestamp(TimeUnit::Millisecond, _) => {
+            let b = downcast_mut::<TimestampMillisecondBuilder>(builder)?;
+            match manifold {
+                Some(ManifoldDataType::Date) => append_date_millis(b, value),
+                _ => append_timestamp_millis(b, value),
+            }
+        }
+        DataType::Time64(TimeUnit::Microsecond) => append_time64_micros(builder, value),
+        DataType::Decimal128(_, _) => append_decimal128(builder, value),
+        DataType::Binary => append_binary(builder, value),
+        DataType::FixedSizeBinary(len) => append_fixed_binary(builder, value, *len),
+        DataType::List(item) => append_list(builder, item.data_type(), value, manifold),
+        DataType::Struct(_) => append_struct(builder, value),
+        DataType::Null => {
+            downcast_mut::<NullBuilder>(builder)?.append_null();
+            Ok(())
+        }
+        _ => Err(ExactArrowFallbackReason::BuilderError),
+    }
+}
+
+fn append_date_millis(
+    builder: &mut TimestampMillisecondBuilder,
     value: &Value,
 ) -> Result<(), ExactArrowFallbackReason> {
-    match builder {
-        ColumnBuilder::String(b) => append_string(b, value),
-        ColumnBuilder::Int8(b) => append_int8(b, value),
-        ColumnBuilder::Int16(b) => append_int16(b, value),
-        ColumnBuilder::Int32(b) => append_int32(b, value),
-        ColumnBuilder::Int64(b) => append_long(b, value),
-        ColumnBuilder::Float32(b) => append_float(b, value),
-        ColumnBuilder::Float64(b) => append_double(b, value),
-        ColumnBuilder::Boolean(b) => append_bool(b, value),
-        ColumnBuilder::Timestamp(b) => match col.data_type {
-            ManifoldDataType::Date => append_date_column(b, col, value),
-            ManifoldDataType::Timestamp | ManifoldDataType::TimestampMilli => {
-                append_timestamp_millis(b, value)
-            }
-            _ => append_timestamp_millis(b, value),
-        },
+    if let Some(millis) = value.as_i64() {
+        builder.append_value(millis);
+        return Ok(());
     }
+    Err(ExactArrowFallbackReason::DateParseFailed)
+}
+
+fn append_time64_micros(
+    builder: &mut dyn ArrayBuilder,
+    value: &Value,
+) -> Result<(), ExactArrowFallbackReason> {
+    let s = value
+        .as_str()
+        .ok_or(ExactArrowFallbackReason::TypeMismatch)?;
+    let time = chrono::NaiveTime::parse_from_str(s, "%H:%M:%S")
+        .or_else(|_| chrono::NaiveTime::parse_from_str(s, "%H:%M:%S%.f"))
+        .map_err(|_| ExactArrowFallbackReason::TypeMismatch)?;
+    let micros = i64::from(time.num_seconds_from_midnight()) * 1_000_000
+        + i64::from(time.nanosecond() / 1000);
+    downcast_mut::<Time64MicrosecondBuilder>(builder)?.append_value(micros);
+    Ok(())
+}
+
+fn append_decimal128(
+    builder: &mut dyn ArrayBuilder,
+    value: &Value,
+) -> Result<(), ExactArrowFallbackReason> {
+    let text = if let Some(s) = value.as_str() {
+        s.to_string()
+    } else if value.is_number() {
+        value.to_string()
+    } else {
+        return Err(ExactArrowFallbackReason::TypeMismatch);
+    };
+    let scaled = mfd_decimal_i128_from_text(&text).ok_or(ExactArrowFallbackReason::TypeMismatch)?;
+    downcast_mut::<Decimal128Builder>(builder)?.append_value(scaled);
+    Ok(())
+}
+
+fn append_binary(
+    builder: &mut dyn ArrayBuilder,
+    value: &Value,
+) -> Result<(), ExactArrowFallbackReason> {
+    let s = value
+        .as_str()
+        .ok_or(ExactArrowFallbackReason::TypeMismatch)?;
+    downcast_mut::<BinaryBuilder>(builder)?.append_value(s.as_bytes());
+    Ok(())
+}
+
+fn append_fixed_binary(
+    builder: &mut dyn ArrayBuilder,
+    value: &Value,
+    len: i32,
+) -> Result<(), ExactArrowFallbackReason> {
+    let s = value
+        .as_str()
+        .ok_or(ExactArrowFallbackReason::TypeMismatch)?;
+    let mut buf = s.as_bytes().to_vec();
+    buf.resize(len as usize, 0);
+    downcast_mut::<FixedSizeBinaryBuilder>(builder)?
+        .append_value(&buf)
+        .map_err(|_| ExactArrowFallbackReason::BuilderError)
+}
+
+fn append_list(
+    builder: &mut dyn ArrayBuilder,
+    item_type: &DataType,
+    value: &Value,
+    manifold: Option<&ManifoldDataType>,
+) -> Result<(), ExactArrowFallbackReason> {
+    let list = downcast_mut::<ListBuilder<Box<dyn ArrayBuilder>>>(builder)?;
+    let items = value
+        .as_array()
+        .ok_or(ExactArrowFallbackReason::TypeMismatch)?;
+    let _ = manifold;
+    for item in items {
+        append_json_to_builder(list.values().as_mut(), item_type, item, None)?;
+    }
+    list.append(true);
+    Ok(())
+}
+
+fn append_struct(
+    builder: &mut dyn ArrayBuilder,
+    value: &Value,
+) -> Result<(), ExactArrowFallbackReason> {
+    let obj = value
+        .as_object()
+        .ok_or(ExactArrowFallbackReason::TypeMismatch)?;
+    let struct_builder = downcast_mut::<StructBuilder>(builder)?;
+    let fields = struct_builder.fields().clone();
+    for (i, field) in fields.iter().enumerate() {
+        let child = struct_builder
+            .field_builders_mut()
+            .get_mut(i)
+            .ok_or(ExactArrowFallbackReason::BuilderError)?
+            .as_mut();
+        match obj.get(field.name().as_str()) {
+            Some(v) => append_json_to_builder(child, field.data_type(), v, None)?,
+            None => append_null_to_builder(child, field.data_type())?,
+        }
+    }
+    struct_builder.append(true);
+    Ok(())
 }
 
 fn resolve_column_value<'a>(
@@ -626,10 +774,85 @@ fn resolve_column_value<'a>(
     }
 }
 
+/// Ceiling on 1-row batches held before concat. Encode is isolated per row so a
+/// TypeMismatch cannot uneven accumulating builders; concat is the batch SoT.
+const ENCODED_ROW_CHUNK: usize = 1024;
+
 /// Partition-local exact Arrow accumulator keyed by ingest partition hash.
+///
+/// Each source row is encoded on a scratch builder and finished to a 1-row
+/// batch before it joins this partition. A TypeMismatch mid-row cannot leave
+/// the accumulating batch with uneven column lengths.
 pub struct ExactArrowPartition {
     pub plan: Arc<ExactArrowPlan>,
-    pub builders: ExactArrowBuilders,
+    chunks: Vec<RecordBatch>,
+    pending: Vec<RecordBatch>,
+}
+
+impl ExactArrowPartition {
+    fn new(plan: Arc<ExactArrowPlan>, first: RecordBatch) -> Self {
+        Self {
+            plan,
+            chunks: Vec::new(),
+            pending: vec![first],
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.chunks.is_empty() && self.pending.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.chunks
+            .iter()
+            .chain(self.pending.iter())
+            .map(|batch| batch.num_rows())
+            .sum()
+    }
+
+    fn push_row(&mut self, row: RecordBatch) -> Result<(), ArrowError> {
+        self.pending.push(row);
+        if self.pending.len() >= ENCODED_ROW_CHUNK {
+            self.flush_pending()?;
+        }
+        Ok(())
+    }
+
+    fn flush_pending(&mut self) -> Result<(), ArrowError> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        let schema = self.pending[0].schema();
+        let batch = concat_batches(&schema, &self.pending)?;
+        self.chunks.push(batch);
+        self.pending.clear();
+        Ok(())
+    }
+
+    pub fn finish(mut self) -> Result<Option<RecordBatch>, ArrowError> {
+        self.flush_pending()?;
+        match self.chunks.len() {
+            0 => Ok(None),
+            1 => Ok(self.chunks.pop()),
+            _ => {
+                let schema = self.chunks[0].schema();
+                Ok(Some(concat_batches(&schema, &self.chunks)?))
+            }
+        }
+    }
+}
+
+fn encode_row(
+    plan: &ExactArrowPlan,
+    source: &Value,
+    unknown: UnknownJsonKeys,
+) -> Result<RecordBatch, ExactArrowFallbackReason> {
+    let mut scratch =
+        ExactArrowBuilders::new(plan, 1).map_err(|_| ExactArrowFallbackReason::BuilderError)?;
+    try_append_row(plan, source, unknown, &mut scratch)?;
+    scratch
+        .finish()
+        .map_err(|_| ExactArrowFallbackReason::BuilderError)
 }
 
 pub fn append_row_to_exact_partition<K>(
@@ -638,20 +861,20 @@ pub fn append_row_to_exact_partition<K>(
     plan: Arc<ExactArrowPlan>,
     source: &Value,
     unknown: UnknownJsonKeys,
-    capacity_hint: usize,
+    _capacity_hint: usize,
 ) -> Result<(), ExactArrowFallbackReason>
 where
     K: std::hash::Hash + Eq + Clone,
 {
+    let row = encode_row(plan.as_ref(), source, unknown)?;
     if let Some(entry) = partitions.get_mut(key) {
         debug_assert!(Arc::ptr_eq(&entry.plan.schema, &plan.schema));
-        return try_append_row(&plan, source, unknown, &mut entry.builders);
+        entry
+            .push_row(row)
+            .map_err(|_| ExactArrowFallbackReason::BuilderError)?;
+        return Ok(());
     }
-
-    let mut builders = ExactArrowBuilders::new(plan.as_ref(), capacity_hint)
-        .map_err(|_| ExactArrowFallbackReason::BuilderError)?;
-    try_append_row(plan.as_ref(), source, unknown, &mut builders)?;
-    partitions.insert(key.clone(), ExactArrowPartition { plan, builders });
+    partitions.insert(key.clone(), ExactArrowPartition::new(plan, row));
     Ok(())
 }
 
@@ -682,19 +905,37 @@ pub fn try_append_row(
         return Err(ExactArrowFallbackReason::BuilderError);
     }
 
-    for (col, builder) in plan.columns.iter().zip(builders.builders.iter_mut()) {
+    let flatten = plan.flatten;
+    let mut cells: Vec<Option<Value>> = Vec::with_capacity(plan.columns.len());
+    for col in &plan.columns {
         match resolve_column_value(col, obj) {
-            Ok(Some(value)) => append_column_value(builder, col, value)?,
+            Ok(Some(value)) => cells.push(Some(prepare_column_cell(col, value, flatten)?)),
             Ok(None) => {
                 if let Some(default) = col.default_value.as_ref() {
-                    append_column_value(builder, col, default)?;
+                    cells.push(Some(prepare_column_cell(col, default, flatten)?));
                 } else {
-                    builder
-                        .append_null()
-                        .map_err(|_| ExactArrowFallbackReason::BuilderError)?;
+                    cells.push(None);
                 }
             }
             Err(reason) => return Err(reason),
+        }
+    }
+    for ((col, builder), cell) in plan
+        .columns
+        .iter()
+        .zip(builders.builders.iter_mut())
+        .zip(cells)
+    {
+        match cell {
+            Some(value) if !is_empty_value(&value) => {
+                append_json_to_builder(
+                    builder.as_mut(),
+                    &col.arrow_type,
+                    &value,
+                    Some(&col.data_type),
+                )?;
+            }
+            _ => append_null_to_builder(builder.as_mut(), &col.arrow_type)?,
         }
     }
 
@@ -857,7 +1098,7 @@ mod tests {
     }
 
     #[test]
-    fn nested_schema_is_ineligible() {
+    fn nested_dest_plans_struct() {
         let mut fields = HashMap::new();
         fields.insert("id".to_string(), int_field("id"));
         let mut nested = Metadata::new_with_type(ManifoldDataType::Record, "address");
@@ -866,14 +1107,281 @@ mod tests {
             Metadata::new_with_type(ManifoldDataType::String, "city"),
         );
         fields.insert("address".to_string(), nested);
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("id", DataType::Int32, true),
-            Field::new("address", DataType::Utf8, true),
-        ]));
-        assert!(
-            plan_for_namespace(&fields, false, schema).is_none(),
-            "nested dest without flatten is not Exact Arrow"
+        let schema = schema_for_fields("nested_struct", &fields);
+        let plan = plan_for_namespace(&fields, false, schema)
+            .expect("nested dest Record is Exact Arrow Struct");
+        let row = json!({"id": 1, "address": {"city": "leeds"}});
+        let mut builders = ExactArrowBuilders::new(&plan, 1).expect("builders");
+        try_append_row(&plan, &row, UnknownJsonKeys::Miss, &mut builders)
+            .expect("nested dest JSON must Exact Arrow");
+        assert_eq!(builders.len(), 1);
+    }
+
+    fn array_double(name: &str) -> Metadata {
+        let mut meta = Metadata::new_with_type(ManifoldDataType::Array, name);
+        meta.determined_type_values = Some(ManifoldDataType::Double);
+        meta
+    }
+
+    #[test]
+    fn array_and_decimal_dest_exact_arrow() {
+        let mut fields = HashMap::new();
+        fields.insert("id".to_string(), int_field("id"));
+        fields.insert("ehpes_m".to_string(), array_double("ehpes_m"));
+        let mut sd = Metadata::new_with_type(ManifoldDataType::Decimal, "vector_rpm_sd");
+        sd.source_field_name = "vector_rpm_sd".to_string();
+        sd.out_field_name = "vector_rpm_sd".to_string();
+        fields.insert("vector_rpm_sd".to_string(), sd);
+        let schema = schema_for_fields("array_decimal", &fields);
+        let plan = plan_for_namespace(&fields, false, schema)
+            .expect("List and Decimal dest columns must Exact Arrow");
+        assert!(plan.allowed_source_fields.contains("ehpes_m"));
+        assert!(plan.allowed_source_fields.contains("vector_rpm_sd"));
+        let row = json!({"id": 1, "ehpes_m": [2.5, 2.4], "vector_rpm_sd": "1.25"});
+        let mut builders = ExactArrowBuilders::new(&plan, 1).expect("builders");
+        try_append_row(&plan, &row, UnknownJsonKeys::Miss, &mut builders)
+            .expect("primitive arrays and decimals must Exact Arrow");
+        let batch = builders.finish().expect("batch");
+        assert_eq!(batch.num_rows(), 1);
+    }
+
+    #[test]
+    fn later_column_mismatch_does_not_uneven_builders() {
+        let mut fields = HashMap::new();
+        fields.insert("id".to_string(), int_field("id"));
+        fields.insert("ehpes_m".to_string(), array_double("ehpes_m"));
+        let schema = schema_for_fields("uneven_guard", &fields);
+        let plan = plan_for_namespace(&fields, false, schema).expect("plan");
+        let mut builders = ExactArrowBuilders::new(&plan, 4).expect("builders");
+        try_append_row(
+            &plan,
+            &json!({"id": 1, "ehpes_m": [1.0, 2.0]}),
+            UnknownJsonKeys::Miss,
+            &mut builders,
+        )
+        .expect("good row");
+        let err = try_append_row(
+            &plan,
+            &json!({"id": 2, "ehpes_m": "not-an-array"}),
+            UnknownJsonKeys::Miss,
+            &mut builders,
+        )
+        .expect_err("bad list must miss before any column is written");
+        assert_eq!(err, ExactArrowFallbackReason::TypeMismatch);
+        try_append_row(
+            &plan,
+            &json!({"id": 3, "ehpes_m": [3.0]}),
+            UnknownJsonKeys::Miss,
+            &mut builders,
+        )
+        .expect("row after miss");
+        let batch = builders.finish().expect("even column lengths");
+        assert_eq!(batch.num_rows(), 2);
+    }
+
+    #[test]
+    fn unparseable_timestamp_after_list_does_not_corrupt_partition() {
+        let mut fields = HashMap::new();
+        fields.insert("id".to_string(), int_field("id"));
+        fields.insert("ehpes_m".to_string(), array_double("ehpes_m"));
+        fields.insert(
+            "occurred_at".to_string(),
+            Metadata::new_with_type(ManifoldDataType::Timestamp, "occurred_at"),
         );
+        let schema = schema_for_fields("ts_after_list", &fields);
+        let plan = Arc::new(plan_for_namespace(&fields, false, schema).expect("plan"));
+        let mut partitions: HashMap<u8, ExactArrowPartition> = HashMap::new();
+        append_row_to_exact_partition(
+            &mut partitions,
+            &0,
+            Arc::clone(&plan),
+            &json!({"id": 1, "ehpes_m": [1.0, 2.0], "occurred_at": "2025-10-20T08:38:35.800447Z"}),
+            UnknownJsonKeys::Miss,
+            8,
+        )
+        .expect("good iso row");
+        let err = append_row_to_exact_partition(
+            &mut partitions,
+            &0,
+            Arc::clone(&plan),
+            &json!({"id": 2, "ehpes_m": [3.0], "occurred_at": "not-a-timestamp"}),
+            UnknownJsonKeys::Miss,
+            8,
+        )
+        .expect_err("bad timestamp must miss the partition");
+        assert_eq!(err, ExactArrowFallbackReason::TypeMismatch);
+        append_row_to_exact_partition(
+            &mut partitions,
+            &0,
+            Arc::clone(&plan),
+            &json!({"id": 3, "ehpes_m": [4.0], "occurred_at": 1760949514}),
+            UnknownJsonKeys::Miss,
+            8,
+        )
+        .expect("posix timestamp row");
+        let batch = partitions
+            .remove(&0)
+            .expect("partition")
+            .finish()
+            .expect("concat")
+            .expect("rows");
+        assert_eq!(batch.num_rows(), 2, "bad row must not uneven the batch");
+    }
+
+    #[test]
+    fn device_data_shaped_flatten_arrays_decimal_iso_finishes() {
+        let namespace = "device_data_shaped";
+        let mut received = Metadata::new_with_type(ManifoldDataType::Timestamp, "received_time");
+        received.source_field_name = "received_time".to_string();
+        received.out_field_name = "received_time".to_string();
+        let mut backend = Metadata::new_with_type(ManifoldDataType::Record, "backend_metadata");
+        backend.fields.insert("received_time".to_string(), received);
+
+        let mut ehpes = array_double("ehpes_m");
+        ehpes.source_field_name = "ehpes_m".to_string();
+        ehpes.out_field_name = "ehpes_m".to_string();
+        let mut gps_time =
+            Metadata::new_with_type(ManifoldDataType::Timestamp, "datetime_posix_utc_seconds");
+        gps_time.source_field_name = "datetime_posix_utc_seconds".to_string();
+        gps_time.out_field_name = "datetime_posix_utc_seconds".to_string();
+        let mut gps = Metadata::new_with_type(ManifoldDataType::Record, "gps");
+        gps.fields.insert("ehpes_m".to_string(), ehpes);
+        gps.fields
+            .insert("datetime_posix_utc_seconds".to_string(), gps_time);
+
+        let mut sd = Metadata::new_with_type(ManifoldDataType::Decimal, "vector_rpm_sd");
+        sd.source_field_name = "vector_rpm_sd".to_string();
+        sd.out_field_name = "vector_rpm_sd".to_string();
+        let mut drum = Metadata::new_with_type(ManifoldDataType::Record, "drum");
+        drum.fields.insert("vector_rpm_sd".to_string(), sd);
+
+        let mut sys_time =
+            Metadata::new_with_type(ManifoldDataType::Timestamp, "datetime_posix_utc_seconds");
+        sys_time.source_field_name = "datetime_posix_utc_seconds".to_string();
+        sys_time.out_field_name = "datetime_posix_utc_seconds".to_string();
+        let mut system = Metadata::new_with_type(ManifoldDataType::Record, "system");
+        system
+            .fields
+            .insert("datetime_posix_utc_seconds".to_string(), sys_time);
+
+        let mut imei = Metadata::new_with_type(ManifoldDataType::Long, "IMEI");
+        imei.source_field_name = "IMEI".to_string();
+        imei.out_field_name = "imei".to_string();
+
+        let mut dest = Metadata::new().unwrap();
+        dest.fields.insert("IMEI".to_string(), imei);
+        dest.fields.insert("backend_metadata".to_string(), backend);
+        dest.fields.insert("gps".to_string(), gps);
+        dest.fields.insert("drum".to_string(), drum);
+        dest.fields.insert("system".to_string(), system);
+
+        let mut pipeline = crate::discover::PipelineMetadata::new(&Config::new());
+        pipeline.flattened = true;
+        pipeline.metadata.insert(namespace.to_string(), dest);
+        let schema =
+            Ingest::prepare_arrow_schema_with_metadata(&Config::new(), namespace, &pipeline)
+                .expect("schema");
+        let plan = resolve_cached_exact_plan(
+            &mut HashMap::new(),
+            namespace,
+            "1",
+            &Config::new(),
+            &pipeline,
+            true,
+            schema,
+        )
+        .expect("array/decimal dest must plan");
+        let dest_fields = pipeline.output(namespace).expect("dest");
+        let rows = [
+            json!({
+                "IMEI": 356129320194951_i64,
+                "backend_metadata": {"received_time": "2025-10-20T08:38:35.800447Z"},
+                "gps": {
+                    "datetime_posix_utc_seconds": 1760949514,
+                    "ehpes_m": [2.5, 2.4, 2.6]
+                },
+                "drum": {"vector_rpm_sd": "1.25"},
+                "system": {"datetime_posix_utc_seconds": 1760949514}
+            }),
+            json!({
+                "IMEI": 356129320194951_i64,
+                "backend_metadata": {"received_time": "2025-10-20T08:38:46.014686Z"},
+                "gps": {"datetime_posix_utc_seconds": 1760949524},
+                "drum": {"vector_rpm_sd": 0.5},
+                "system": {"datetime_posix_utc_seconds": 1760949524}
+            }),
+            json!({
+                "IMEI": "356129320194951",
+                "backend_metadata": {"received_time": "2025-10-20T08:38:55.846144Z"},
+                "gps": {
+                    "datetime_posix_utc_seconds": 1760949534,
+                    "ehpes_m": []
+                },
+                "system": {"datetime_posix_utc_seconds": 1760949534}
+            }),
+        ];
+        let mut partitions: HashMap<u8, ExactArrowPartition> = HashMap::new();
+        for row in &rows {
+            let flat = prepare_exact_arrow_source(row, dest_fields.fields.as_ref(), true)
+                .expect("flatten")
+                .into_owned();
+            append_row_to_exact_partition(
+                &mut partitions,
+                &0,
+                Arc::clone(&plan),
+                &flat,
+                UnknownJsonKeys::Ignore,
+                8,
+            )
+            .unwrap_or_else(|err| panic!("device_data-shaped row must Exact Arrow: {err}"));
+        }
+        let batch = partitions
+            .remove(&0)
+            .expect("partition")
+            .finish()
+            .expect("concat")
+            .expect("rows");
+        assert_eq!(batch.num_rows(), 3);
+    }
+
+    #[test]
+    fn flatten_nested_array_leaf_exact_arrow() {
+        let namespace = "flat_array";
+        let mut ehpes = array_double("ehpes_m");
+        ehpes.source_field_name = "ehpes_m".to_string();
+        ehpes.out_field_name = "ehpes_m".to_string();
+        let mut gps = Metadata::new_with_type(ManifoldDataType::Record, "gps");
+        gps.fields.insert("ehpes_m".to_string(), ehpes);
+        let mut dest = Metadata::new().unwrap();
+        dest.fields.insert("id".to_string(), int_field("id"));
+        dest.fields.insert("gps".to_string(), gps);
+        let mut pipeline = crate::discover::PipelineMetadata::new(&Config::new());
+        pipeline.flattened = true;
+        pipeline.metadata.insert(namespace.to_string(), dest);
+        let schema =
+            Ingest::prepare_arrow_schema_with_metadata(&Config::new(), namespace, &pipeline)
+                .expect("schema");
+        let plan = resolve_cached_exact_plan(
+            &mut HashMap::new(),
+            namespace,
+            "1",
+            &Config::new(),
+            &pipeline,
+            true,
+            schema,
+        )
+        .expect("flatten dest List leaf must Exact Arrow");
+        assert!(plan.allowed_source_fields.contains("gps_ehpes_m"));
+        let nested = json!({"id": 1, "gps": {"ehpes_m": [2.7, 2.4]}});
+        let dest = pipeline.output(namespace).expect("dest");
+        let flat = prepare_exact_arrow_source(&nested, dest.fields.as_ref(), true)
+            .expect("flatten")
+            .into_owned();
+        assert_eq!(flat["gps_ehpes_m"], json!([2.7, 2.4]));
+        let mut builders = ExactArrowBuilders::new(&plan, 1).expect("builders");
+        try_append_row(&plan, &flat, UnknownJsonKeys::Miss, &mut builders)
+            .expect("flattened array leaf must Exact Arrow");
+        assert_eq!(builders.len(), 1);
     }
 
     #[test]
@@ -1511,18 +2019,8 @@ mod tests {
         .unwrap();
 
         assert_eq!(partitions.len(), 2);
-        assert_eq!(
-            partitions[&("sink".to_string(), "1".to_string())]
-                .builders
-                .len(),
-            1
-        );
-        assert_eq!(
-            partitions[&("sink".to_string(), "2".to_string())]
-                .builders
-                .len(),
-            1
-        );
+        assert_eq!(partitions[&("sink".to_string(), "1".to_string())].len(), 1);
+        assert_eq!(partitions[&("sink".to_string(), "2".to_string())].len(), 1);
     }
 
     #[test]

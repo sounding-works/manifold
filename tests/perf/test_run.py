@@ -271,6 +271,15 @@ class PerfCatalogTests(unittest.TestCase):
         self.assertNotIn("exact_arrow_rows", asserts)
         self.assertEqual(int(asserts.get("exact_fallback_rows", 0)), 0)
 
+    def test_device_data_shaped_ingest_requires_exact_arrow(self) -> None:
+        catalog = load_catalog()
+        spec = catalog["scenarios"]["ingest-device-data-shaped-duckdb"]
+        self.assertEqual(spec["fixture"], "device_data_shaped")
+        self.assertTrue(spec.get("flatten_events"))
+        asserts = spec.get("asserts") or {}
+        self.assertTrue(asserts.get("exact_arrow_eq_total"), asserts)
+        self.assertEqual(int(asserts.get("exact_fallback_rows", 0)), 0)
+
     def test_linux_matrix_uses_linux_scale(self) -> None:
         text = (REPO_ROOT / ".github" / "workflows" / "mfd-regression.yml").read_text(encoding="utf-8")
         matrix = text.split("\n  linux_matrix:")[1].split("\n  build_linux_profile:")[0]
@@ -368,6 +377,17 @@ class PerfFixtureTests(unittest.TestCase):
     def test_exact_arrow_fixture_is_flat_scalars(self) -> None:
         record = exact_arrow_record(1)
         self.assertTrue(all(not isinstance(value, (dict, list)) for value in record.values()))
+
+    def test_device_data_shaped_fixture_covers_arrays_decimal_and_iso(self) -> None:
+        from fixtures import device_data_shaped_record
+
+        full = device_data_shaped_record(1)
+        missing = device_data_shaped_record(2)
+        self.assertIsInstance(full["gps"], dict)
+        self.assertIsInstance(full["gps"]["ehpes_m"], list)
+        self.assertNotIn("ehpes_m", missing["gps"])
+        self.assertIn(".", str(full["backend_metadata"]["received_time"]))
+        self.assertEqual(full["drum"]["vector_rpm_sd"], "1.25")
 
     def test_flatten_fixture_is_nested_source_json(self) -> None:
         record = nested_flatten_record(1)
@@ -779,6 +799,7 @@ class StreamTransformPerfTests(unittest.TestCase):
             aggs_text = aggs_path.read_text(encoding="utf-8")
             copy_text = copy_path.read_text(encoding="utf-8")
         self.assertIn("compute:", ops_text)
+        self.assertIn("output:", ops_text)
         self.assertIn("amount_gbp", ops_text)
         self.assertIn("SELECT *", ops_text)
         self.assertIn("Stdin:", filter_text)

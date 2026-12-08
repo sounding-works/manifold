@@ -602,6 +602,7 @@ DataSinkManifoldLakeWarehouseObjectStore: TypeAlias = (
     | DataSinkManifoldLakeWarehouseObjectStoreS3
     | DataSinkManifoldLakeWarehouseObjectStoreR2
 )
+ComputeItem: TypeAlias = ComputeItemPy
 SdlDoc: TypeAlias = (
     SdlDocStateless
     | SdlDocView
@@ -610,7 +611,7 @@ SdlDoc: TypeAlias = (
     | SdlDocWindowedTable
     | SdlDocStreamTableJoin
 )
-ComputeItem: TypeAlias = ComputeItemSql | ComputeItemSdl | ComputeItemPy
+OutputComputeItem: TypeAlias = OutputComputeItemSql | OutputComputeItemSdl
 DataSourceConfig: TypeAlias = (
     DataSourceAdRollAds
     | DataSourceAmqp
@@ -1070,6 +1071,36 @@ class DataSinkManifoldLakeWarehouseObjectStoreR2:
         ...
 
 @final
+class ComputeItemPy:
+    """Python lane. YAML `{name, type: py, path, handler}`. Inline `value` is an unknown field."""
+    def __new__(
+        cls,
+        *,
+        name: str,
+        path: str,
+        handler: str,
+    ) -> ComputeItemPy:
+        """Python lane. YAML `{name, type: py, path, handler}`. Inline `value` is an unknown field.
+
+        Args:
+            name: YAML key `name`.
+            path: YAML key `path`.
+            handler: YAML key `handler`."""
+        ...
+    @property
+    def name(self) -> str:
+        """YAML key `name`."""
+        ...
+    @property
+    def path(self) -> str:
+        """YAML key `path`."""
+        ...
+    @property
+    def handler(self) -> str:
+        """YAML key `handler`."""
+        ...
+
+@final
 class SdlDocStateless:
     """Skipper Definition Language document. `type` is the `ComputeKind` discriminant."""
     def __new__(
@@ -1298,14 +1329,14 @@ class SdlDocStreamTableJoin:
         ...
 
 @final
-class ComputeItemSql:
+class OutputComputeItemSql:
     """SQL lane. YAML `{name, type: sql, value}`."""
     def __new__(
         cls,
         *,
         name: str,
         value: str,
-    ) -> ComputeItemSql:
+    ) -> OutputComputeItemSql:
         """SQL lane. YAML `{name, type: sql, value}`.
 
         Args:
@@ -1322,14 +1353,14 @@ class ComputeItemSql:
         ...
 
 @final
-class ComputeItemSdl:
+class OutputComputeItemSdl:
     """SDL lane. YAML `{name, type: sdl, value}`."""
     def __new__(
         cls,
         *,
         name: str,
         value: SdlDoc,
-    ) -> ComputeItemSdl:
+    ) -> OutputComputeItemSdl:
         """SDL lane. YAML `{name, type: sdl, value}`.
 
         Args:
@@ -1343,36 +1374,6 @@ class ComputeItemSdl:
     @property
     def value(self) -> SdlDoc:
         """YAML key `value`."""
-        ...
-
-@final
-class ComputeItemPy:
-    """Python lane. YAML `{name, type: py, path, handler}`. Inline `value` is an unknown field."""
-    def __new__(
-        cls,
-        *,
-        name: str,
-        path: str,
-        handler: str,
-    ) -> ComputeItemPy:
-        """Python lane. YAML `{name, type: py, path, handler}`. Inline `value` is an unknown field.
-
-        Args:
-            name: YAML key `name`.
-            path: YAML key `path`.
-            handler: YAML key `handler`."""
-        ...
-    @property
-    def name(self) -> str:
-        """YAML key `name`."""
-        ...
-    @property
-    def path(self) -> str:
-        """YAML key `path`."""
-        ...
-    @property
-    def handler(self) -> str:
-        """YAML key `handler`."""
         ...
 
 @final
@@ -1394,6 +1395,7 @@ class Pipeline:
         sync_frequency_seconds: int | None = None,
         data_dir: str | None = None,
         transform: Transform | None = None,
+        output: Output | None = None,
         data_sink: DataSinkRef | None = None,
         deadletter_sink: DeadletterSinkRef | None = None,
         stats: Stats | None = None,
@@ -1416,6 +1418,7 @@ class Pipeline:
             sync_frequency_seconds: Seconds between sync loops. Default 900 (`SYNC_FREQUENCY`). `Session.sync(once=True)` still runs once.
             data_dir: Local directory for WAL and offsets. Default `./data` (`DATA_DIR`).
             transform: How records are namespaced, partitioned, flattened, and ordered before the sink.
+            output: Dest-field SQL/SDL compute after flatten. Sibling of `transform`. YAML key `output`.
             data_sink: Destination for successful records. Optional: without it the WAL is the dataset.
             deadletter_sink: Destination for records that fail transform or sink writes.
             stats: Namespace cardinality and histogram collection during ingest.
@@ -1460,8 +1463,13 @@ class Pipeline:
     YAML key `data_dir`."""
     transform: Transform | None
     """How records are namespaced, partitioned, flattened, and ordered before the sink.
+    Field names here are source names (including `type: py`).
 
     YAML key `transform`."""
+    output: Output | None
+    """Dest-field SQL/SDL compute after flatten. Sibling of `transform`. YAML key `output`.
+
+    YAML key `output`."""
     data_sink: DataSinkRef | None
     """Destination for successful records. Optional: without it the WAL is the dataset.
 
@@ -1483,66 +1491,6 @@ class Pipeline:
     presence of this block.
 
     YAML key `cdc`."""
-
-@final
-class SdlDerive:
-    def __new__(
-        cls,
-        *,
-        name: str,
-        expr: str,
-    ) -> SdlDerive:
-        """Args:
-            name: YAML key `name`.
-            expr: YAML key `expr`."""
-        ...
-    @property
-    def name(self) -> str:
-        """YAML key `name`."""
-        ...
-    @property
-    def expr(self) -> str:
-        """YAML key `expr`."""
-        ...
-
-@final
-class SdlMeasure:
-    def __new__(
-        cls,
-        *,
-        name: str,
-        sum: str | None = None,
-        count: str | None = None,
-        min: str | None = None,
-        max: str | None = None,
-    ) -> SdlMeasure:
-        """Args:
-            name: YAML key `name`.
-            sum: YAML key `sum`.
-            count: YAML key `count`.
-            min: YAML key `min`.
-            max: YAML key `max`."""
-        ...
-    @property
-    def name(self) -> str:
-        """YAML key `name`."""
-        ...
-    @property
-    def sum(self) -> str | None:
-        """YAML key `sum`."""
-        ...
-    @property
-    def count(self) -> str | None:
-        """YAML key `count`."""
-        ...
-    @property
-    def min(self) -> str | None:
-        """YAML key `min`."""
-        ...
-    @property
-    def max(self) -> str | None:
-        """YAML key `max`."""
-        ...
 
 @final
 class Transform:
@@ -1571,7 +1519,7 @@ class Transform:
         Args:
             event_time: Event-time column (FieldId after bind). YAML alias `batch_time_fields`.
             watermark_delay: Watermark delay parsed at the edge to Duration (`5 minutes`).
-            compute: Declared compute. SQL/SDL items are `{name, type, value}`. `type: py` is `{name, path, handler}`. Journaled as `ComputeKind`.
+            compute: Source JSON `type: py` map. YAML `{name, type: py, path, handler}`. SQL/SDL belong under `output.compute`.
             batch_time_unit: Time-partition granularity: `year`, `month`, `day`, `hour`, or `minute`. Requires `batch_time_fields`.
             identity_date_columns: Iceberg: materialize UTC `year`/`month`/`day` (and `hour`) int columns and identity-partition them. Default false (`TRANSFORM_IDENTITY_DATE_COLUMNS`): hidden time transform.
             flatten_events: Flatten nested objects into underscore-separated columns (`contact_name`). Default false (`TRANSFORM_FLATTEN_EVENTS`).
@@ -1582,7 +1530,7 @@ class Transform:
             time_partition_prefix: Prefix for time-partition folder names (`p_` → `p_2026-10-08`).
             enable_single_quote_parsing: Accept JSON that uses single quotes around strings.
             enable_unicode_parsing: Accept JSON with unescaped Unicode.
-            batch_order_fields: Sort columns inside each Parquet file for predicate pruning. Comma-separated output names.
+            batch_order_fields: Sort columns inside each Parquet file for predicate pruning. Comma-separated source names (dest-folded onto Arrow).
             inject_fields: Static field names and JSON values merged onto each source record before ingest."""
         ...
     @property
@@ -1599,7 +1547,7 @@ class Transform:
         ...
     @property
     def compute(self) -> Sequence[ComputeItem] | None:
-        """Declared compute. SQL/SDL items are `{name, type, value}`. `type: py` is `{name, path, handler}`. Journaled as `ComputeKind`.
+        """Source JSON `type: py` map. YAML `{name, type: py, path, handler}`. SQL/SDL belong under `output.compute`.
 
         YAML key `compute`."""
         ...
@@ -1665,7 +1613,7 @@ class Transform:
         ...
     @property
     def batch_order_fields(self) -> str | None:
-        """Sort columns inside each Parquet file for predicate pruning. Comma-separated output names.
+        """Sort columns inside each Parquet file for predicate pruning. Comma-separated source names (dest-folded onto Arrow).
 
         YAML key `batch_order_fields`."""
         ...
@@ -1674,6 +1622,86 @@ class Transform:
         """Static field names and JSON values merged onto each source record before ingest.
 
         YAML key `inject_fields`."""
+        ...
+
+@final
+class SdlDerive:
+    def __new__(
+        cls,
+        *,
+        name: str,
+        expr: str,
+    ) -> SdlDerive:
+        """Args:
+            name: YAML key `name`.
+            expr: YAML key `expr`."""
+        ...
+    @property
+    def name(self) -> str:
+        """YAML key `name`."""
+        ...
+    @property
+    def expr(self) -> str:
+        """YAML key `expr`."""
+        ...
+
+@final
+class SdlMeasure:
+    def __new__(
+        cls,
+        *,
+        name: str,
+        sum: str | None = None,
+        count: str | None = None,
+        min: str | None = None,
+        max: str | None = None,
+    ) -> SdlMeasure:
+        """Args:
+            name: YAML key `name`.
+            sum: YAML key `sum`.
+            count: YAML key `count`.
+            min: YAML key `min`.
+            max: YAML key `max`."""
+        ...
+    @property
+    def name(self) -> str:
+        """YAML key `name`."""
+        ...
+    @property
+    def sum(self) -> str | None:
+        """YAML key `sum`."""
+        ...
+    @property
+    def count(self) -> str | None:
+        """YAML key `count`."""
+        ...
+    @property
+    def min(self) -> str | None:
+        """YAML key `min`."""
+        ...
+    @property
+    def max(self) -> str | None:
+        """YAML key `max`."""
+        ...
+
+@final
+class Output:
+    """Dest-field SQL/SDL after flatten. Sibling of `transform`. YAML key `output`."""
+    def __new__(
+        cls,
+        *,
+        compute: list[OutputComputeItem] | None = None,
+    ) -> Output:
+        """Dest-field SQL/SDL after flatten. Sibling of `transform`. YAML key `output`.
+
+        Args:
+            compute: Declared dest compute. SQL/SDL items are `{name, type, value}`. Journaled as `ComputeKind`."""
+        ...
+    @property
+    def compute(self) -> Sequence[OutputComputeItem] | None:
+        """Declared dest compute. SQL/SDL items are `{name, type, value}`. Journaled as `ComputeKind`.
+
+        YAML key `compute`."""
         ...
 
 @final

@@ -1,6 +1,6 @@
 # Stream compute
 
-Declared compute is bound `ComputeKind` in the Manifold Store journal (`compute#workspace#pipeline`), a map keyed by compute name. YAML / Python `transform.compute` (`type: sql`, `type: sdl`, or `type: py`) serialize that IR. `mfd sync` admits new names before ingest (including WAL-only / no `data_sink`); hash mismatch fails the run until `ALTER COMPUTE` (or `DROP COMPUTE <name>` for `type: py`; the next sync admits the files). Ingest deadletters py batches as `PYTHON_COMPUTE` when disk path, handler, or digest does not match the journal. Processor start loads the journal; it does not replace the list. Default ingest is unchanged when `transform.compute` is unset. Store authority: [Manifold Store KV](manifold-store-kv.md).
+Declared compute is bound `ComputeKind` in the Manifold Store journal (`compute#workspace#pipeline`), a map keyed by compute name. YAML / Python `transform.compute` (`type: py`, source JSON) and `output.compute` (`type: sql` / `type: sdl`, dest FieldIds) serialize that IR. `mfd sync` admits new names before ingest (including WAL-only / no `data_sink`); hash mismatch fails the run until `ALTER COMPUTE` (or `DROP COMPUTE <name>` for `type: py`; the next sync admits the files). Ingest deadletters py batches as `PYTHON_COMPUTE` when disk path, handler, or digest does not match the journal. Processor start loads the journal; it does not replace the list. Default ingest is unchanged when both compute lists are unset. Store authority: [Manifold Store KV](manifold-store-kv.md).
 
 ## Placement
 
@@ -15,7 +15,7 @@ source → type: py (JSON objects) → schema map → Arrow batch → apply_log 
 - `type: py` loads `path` and calls `handler(record)` 1:1 in a bounded `python3` worker on decoded JSON objects (after array unwrap), before `flatten_events` / schema map. Copy identity is the mapped JSON line. Sibling `.py` files in that directory are on `sys.path`. Changing `path`, `handler`, or a sibling `.py` changes the journal hash; ingest matches the journaled path, handler, and digest, and deadletters as `PYTHON_COMPUTE` on mismatch.
 - Stateless (filter/derive) runs after schema mapping and before `WalCommitUnit` submit.
 - Keyed/Latest/Windowed consume **immutable** committed SEGF segments. There is no second processing WAL.
-- `type: copy` cannot set `transform.compute` sql or sdl. `type: py` is allowed. Schema is ALTER TABLE. Stateless is filter and derive only; alter it with `ALTER COMPUTE`.
+- `type: copy` cannot set `output.compute`. `transform.compute` `type: py` is allowed. Schema is ALTER TABLE. Stateless is filter and derive only; alter it with `ALTER COMPUTE`.
 
 ## Aggregates
 

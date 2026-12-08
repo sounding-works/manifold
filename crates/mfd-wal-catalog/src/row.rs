@@ -243,6 +243,104 @@ pub enum CatalogRow {
     Format(FormatRow),
 }
 
+/// On-disk `CommittedOffset` before OffsetCursor (RFC 0001 L14).
+/// `position` is a raw u64. Read-only: encode always writes `OffsetCursor`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+struct LegacyCommittedOffset {
+    namespace: String,
+    partition: String,
+    filesize: u64,
+    position: u64,
+    closed: u64,
+}
+
+impl LegacyCommittedOffset {
+    fn into_current(self) -> CommittedOffset {
+        CommittedOffset {
+            namespace: self.namespace,
+            partition: self.partition,
+            filesize: self.filesize,
+            cursor: OffsetCursor::Pos(self.position),
+            closed: self.closed,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+struct LegacySegmentRow {
+    segment_id: SegmentId,
+    seq: CatalogSeq,
+    location: PayloadLocation,
+    payload_len: u64,
+    payload_sha256: [u8; 32],
+    slice_count: u32,
+    done: SliceBitmap,
+    offsets: Vec<LegacyCommittedOffset>,
+    checkpoints: Vec<CommittedCheckpoint>,
+    epoch: CatalogEpoch,
+    version: u64,
+}
+
+impl LegacySegmentRow {
+    fn into_current(self) -> SegmentRow {
+        SegmentRow {
+            segment_id: self.segment_id,
+            seq: self.seq,
+            location: self.location,
+            payload_len: self.payload_len,
+            payload_sha256: self.payload_sha256,
+            slice_count: self.slice_count,
+            done: self.done,
+            offsets: self
+                .offsets
+                .into_iter()
+                .map(LegacyCommittedOffset::into_current)
+                .collect(),
+            checkpoints: self.checkpoints,
+            epoch: self.epoch,
+            version: self.version,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+enum LegacyCatalogRow {
+    Segment(LegacySegmentRow),
+    Index(SegmentIndexRow),
+    Reserved2,
+    Compaction(CompactionRow),
+    Control(ControlRow),
+    Seq(SeqRow),
+    Format(FormatRow),
+}
+
+impl LegacyCatalogRow {
+    fn into_current(self) -> Result<CatalogRow, CatalogError> {
+        match self {
+            Self::Segment(row) => Ok(CatalogRow::Segment(row.into_current())),
+            Self::Index(row) => Ok(CatalogRow::Index(row)),
+            Self::Reserved2 => Err(CatalogError::UnsupportedRow),
+            Self::Compaction(row) => Ok(CatalogRow::Compaction(row)),
+            Self::Control(row) => Ok(CatalogRow::Control(row)),
+            Self::Seq(row) => Ok(CatalogRow::Seq(row)),
+            Self::Format(row) => Ok(CatalogRow::Format(row)),
+        }
+    }
+}
+
+fn decode_exact<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, bincode::Error> {
+    let mut cursor = std::io::Cursor::new(bytes);
+    let value = bincode::deserialize_from(&mut cursor)?;
+    let consumed = cursor.position() as usize;
+    if consumed != bytes.len() {
+        return Err(Box::new(bincode::ErrorKind::Custom(format!(
+            "trailing {} bytes after catalog row",
+            bytes.len() - consumed
+        ))));
+    }
+    Ok(value)
+}
+
 impl CatalogRow {
     pub fn encode(&self) -> Result<Vec<u8>, CatalogError> {
         if matches!(self, Self::Reserved2) {
@@ -252,12 +350,18 @@ impl CatalogRow {
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, CatalogError> {
-        let row: Self =
-            bincode::deserialize(bytes).map_err(|err| CatalogError::Codec(err.to_string()))?;
-        if matches!(row, Self::Reserved2) {
-            return Err(CatalogError::UnsupportedRow);
+        match decode_exact::<Self>(bytes) {
+            Ok(row) => {
+                if matches!(row, Self::Reserved2) {
+                    return Err(CatalogError::UnsupportedRow);
+                }
+                Ok(row)
+            }
+            Err(current_err) => match decode_exact::<LegacyCatalogRow>(bytes) {
+                Ok(legacy) => legacy.into_current(),
+                Err(_) => Err(CatalogError::Codec(current_err.to_string())),
+            },
         }
-        Ok(row)
     }
 
     pub fn sha256(bytes: &[u8]) -> [u8; 32] {
@@ -482,6 +586,100 @@ mod tests {
         assert_eq!(
             bincode::deserialize::<OffsetCursor>(&bytes).unwrap(),
             OffsetCursor::Token("abc".into())
+        );
+    }
+
+    fn legacy_segment_bytes(offsets: Vec<(u64, u64, u64)>) -> Vec<u8> {
+        let row = LegacyCatalogRow::Segment(LegacySegmentRow {
+            segment_id: SegmentId::new("s").unwrap(),
+            seq: CatalogSeq::new(1),
+            location: PayloadLocation::Disk {
+                path: "/tmp/s.seg".into(),
+            },
+            payload_len: 8,
+            payload_sha256: [0; 32],
+            slice_count: 1,
+            done: SliceBitmap::new(1),
+            offsets: offsets
+                .into_iter()
+                .map(|(filesize, position, closed)| LegacyCommittedOffset {
+                    namespace: "ns".into(),
+                    partition: "p".into(),
+                    filesize,
+                    position,
+                    closed,
+                })
+                .collect(),
+            checkpoints: vec![],
+            epoch: CatalogEpoch::new(1),
+            version: 0,
+        });
+        bincode::serialize(&row).unwrap()
+    }
+
+    #[test]
+    fn u64_position_catalog_decodes_as_offset_cursor_pos() {
+        for position in [0_u64, 1, 421, u32::MAX as u64, 1u64 << 40] {
+            let bytes = legacy_segment_bytes(vec![(10, position, 1)]);
+            let decoded = CatalogRow::decode(&bytes).expect("legacy u64 position");
+            let CatalogRow::Segment(row) = decoded else {
+                panic!("expected Segment");
+            };
+            assert_eq!(row.offsets.len(), 1);
+            assert_eq!(row.offsets[0].cursor, OffsetCursor::Pos(position));
+            assert_eq!(row.offsets[0].filesize, 10);
+            assert_eq!(row.offsets[0].closed, 1);
+        }
+    }
+
+    #[test]
+    fn u64_position_catalog_rewrites_as_offset_cursor() {
+        let bytes = legacy_segment_bytes(vec![(0, 421, 1)]);
+        let decoded = CatalogRow::decode(&bytes).unwrap();
+        let encoded = decoded.encode().unwrap();
+        let again = CatalogRow::decode(&encoded).unwrap();
+        assert_ne!(encoded, bytes, "upgrade must not rewrite the u64 layout");
+        assert_eq!(decoded, again);
+        let CatalogRow::Segment(row) = again else {
+            panic!("expected Segment");
+        };
+        assert_eq!(row.offsets[0].cursor, OffsetCursor::Pos(421));
+    }
+
+    #[test]
+    fn offset_cursor_token_catalog_roundtrips() {
+        let row = CatalogRow::Segment(SegmentRow {
+            segment_id: SegmentId::new("s").unwrap(),
+            seq: CatalogSeq::new(1),
+            location: PayloadLocation::Disk {
+                path: "/tmp/s.seg".into(),
+            },
+            payload_len: 8,
+            payload_sha256: [0; 32],
+            slice_count: 1,
+            done: SliceBitmap::new(1),
+            offsets: vec![CommittedOffset {
+                namespace: "ns".into(),
+                partition: "p".into(),
+                filesize: 0,
+                cursor: OffsetCursor::Token("seq-1".into()),
+                closed: 0,
+            }],
+            checkpoints: vec![],
+            epoch: CatalogEpoch::new(1),
+            version: 0,
+        });
+        let bytes = row.encode().unwrap();
+        assert_eq!(CatalogRow::decode(&bytes).unwrap(), row);
+    }
+
+    #[test]
+    fn catalog_decode_rejects_truncated_bytes() {
+        let bytes = legacy_segment_bytes(vec![(0, 421, 1)]);
+        let err = CatalogRow::decode(&bytes[..bytes.len().saturating_sub(3)]).unwrap_err();
+        assert!(
+            matches!(err, CatalogError::Codec(_)),
+            "truncated legacy row must stay fail-closed: {err}"
         );
     }
 }
