@@ -7,8 +7,8 @@ mod identity;
 mod paths;
 
 pub use error::{
-    decide_wal_publish, is_enospc, DurableError, OffsetPublishError, PathError, PublishAction,
-    PublishMode,
+    abort_if_catalog_poisoned, abort_if_durable_poisoned, decide_wal_publish, is_enospc,
+    CatalogPoisoned, DurableError, OffsetPublishError, PathError, PublishAction, PublishMode,
 };
 pub use identity::{CatalogEpoch, NodeId, PipelineKey, SegmentId};
 pub use paths::{encode_path_component, validate_path_component, PipelinePaths};

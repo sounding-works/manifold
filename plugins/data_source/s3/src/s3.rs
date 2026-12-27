@@ -10,22 +10,17 @@ use tokio::io::AsyncWriteExt;
 
 use std::sync::Arc;
 
-use std::collections::hash_map::DefaultHasher;
-use std::fs;
-use std::hash::{Hash, Hasher};
-use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 
 use serde_derive::Deserialize;
 
+use mfd_runtime_sdk::helpers::s3_spool::{ensure_s3_spool_dir, S3Spool};
 use mfd_runtime_sdk::helpers::snapshot_chunk::snapshot_batch_rows;
 use mfd_runtime_sdk::progress::{OffsetKey, OffsetTypes};
 use mfd_runtime_sdk::serdes::input_format::InputFormat;
 use mfd_runtime_sdk::snapshot::ParquetSnapshotEmitter;
-use mfd_runtime_sdk::{
-    ByteBoundedPrefetch, IngestBatch, SourcePayloadTask, SourceSyncContext,
-};
 use mfd_runtime_sdk::source_sync::{collect_open_list_keys, offset_validation_entry};
+use mfd_runtime_sdk::{ByteBoundedPrefetch, IngestBatch, SourcePayloadTask, SourceSyncContext};
 
 use crate::helpers::Helpers;
 use futures::stream::{self, StreamExt};
@@ -38,8 +33,6 @@ use std::sync::atomic::Ordering as AtomicOrdering;
 use tokio::sync::OwnedSemaphorePermit;
 use tokio::sync::Semaphore;
 use tracing::{error, info, warn};
-
-static S3_SPOOL_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn emit_object_batches<F>(
     ingest_config: &mfd_runtime_sdk::helpers::configuration::Config,
@@ -169,8 +162,7 @@ impl TryFrom<PluginConfigEntry> for DataSourceS3PluginConfig {
 pub struct DataSourceS3Plugin {
     s3_client: Client,
     config: DataSourceS3PluginConfig,
-    #[allow(dead_code)]
-    temp_dir: String,
+    spool_dir: std::path::PathBuf,
     #[allow(dead_code)]
     prefixes: Vec<(String, usize)>,
     active_threads: usize,
@@ -181,7 +173,10 @@ pub struct DataSourceS3Plugin {
 }
 
 impl DataSourceS3Plugin {
-    async fn from_config(config: DataSourceS3PluginConfig, temp_dir: String) -> DataSourceS3Plugin {
+    async fn from_config(
+        config: DataSourceS3PluginConfig,
+        spool_dir: std::path::PathBuf,
+    ) -> DataSourceS3Plugin {
         let mut config_loader = aws_config::defaults(aws_config::BehaviorVersion::latest());
         if let Some(region) = config.region.as_deref().filter(|r| !r.is_empty()) {
             config_loader = config_loader.region(aws_config::Region::new(region.to_string()));
@@ -197,7 +192,7 @@ impl DataSourceS3Plugin {
         DataSourceS3Plugin {
             s3_client: Client::from_conf(s3_client_config.build()),
             config,
-            temp_dir,
+            spool_dir,
             prefixes: Vec::new(),
             active_threads: 0,
             optimal_chunk_size: 0,
@@ -210,10 +205,13 @@ impl DataSourceS3Plugin {
         config: DataSourceS3PluginConfig,
         context: RuntimeExecutionContext,
     ) -> DataSourceS3Plugin {
-        let runtime_child_data_dir = format!("{}/runtime_source_children/s3", context.data_dir);
-        let temp_dir = format!("{}/source", runtime_child_data_dir);
-        let _ = fs::create_dir_all(&temp_dir);
-        let mut plugin = Self::from_config(config, temp_dir).await;
+        let spool_dir = ensure_s3_spool_dir(&context.data_dir).unwrap_or_else(|err| {
+            panic!(
+                "failed to create S3 spool dir under DATA_DIR {}: {err}",
+                context.data_dir
+            )
+        });
+        let mut plugin = Self::from_config(config, spool_dir).await;
         plugin.pipeline_type = context.pipeline_type;
         plugin
     }
@@ -347,10 +345,9 @@ impl DataSourceS3Plugin {
                 let mut held: Vec<OwnedSemaphorePermit> = Vec::new();
                 loop {
                     sleep(Duration::from_millis(500)).await;
-                    let target =
-                        mfd_runtime_sdk::metrics::counters::S3_DOWNLOAD_CONCURRENCY_TARGET
-                            .load(AtomicOrdering::Relaxed)
-                            .clamp(8, 512);
+                    let target = mfd_runtime_sdk::metrics::counters::S3_DOWNLOAD_CONCURRENCY_TARGET
+                        .load(AtomicOrdering::Relaxed)
+                        .clamp(8, 512);
                     if target > configured_total {
                         let add = target - configured_total;
                         dl_sem_mgr.add_permits(add);
@@ -451,6 +448,7 @@ impl DataSourceS3Plugin {
         let dl_sem_clone = dl_sem.clone();
         let inflate_ratio_clone = inflate_ratio;
         let mem_budget_dl = mem_budget_mb;
+        let spool_dir = self.spool_dir.clone();
         let download_stream = keys_stream
             .map(move |(key, size_bytes)| {
                 let s3 = s3_client_clone.clone();
@@ -459,6 +457,7 @@ impl DataSourceS3Plugin {
                 let dl_ctrl = dl_sem_clone.clone();
                 let inflate_ratio = inflate_ratio_clone;
                 let mem_budget_dl = mem_budget_dl;
+                let spool_dir = spool_dir.clone();
                 async move {
                     // Cap at the semaphore size. acquire_many(n) with n larger than
                     // the budget waits forever (1.1GB * inflate 4 > CI 2048 MiB).
@@ -471,52 +470,51 @@ impl DataSourceS3Plugin {
                         mem_permits.push(p0);
                     }
                     let p_dl = dl_ctrl.acquire_owned().await.ok();
-                    let out =
-                        match DataSourceS3Plugin::download_s3_object_to_spool(&s3, &bucket, &key)
-                            .await
-                        {
-                            Ok(spool) => {
-                                let is_gz = key.contains(".gz");
-                                let decoded = if is_gz {
-                                    let gz_key = key.clone();
-                                    let res = tokio::task::spawn_blocking(move || {
-                                        gunzip_spool(&spool, &gz_key)
-                                    })
-                                    .await;
-                                    match res {
-                                        Ok(Ok(path)) => {
-                                            let actual_bytes = std::fs::metadata(&path)
-                                                .map(|m| m.len())
-                                                .unwrap_or(0);
-                                            if actual_bytes > est_uncompressed_bytes {
-                                                let extra = ((actual_bytes
-                                                    - est_uncompressed_bytes)
-                                                    + 1_048_575)
-                                                    / 1_048_576;
-                                                if extra > 0 {
-                                                    if let Ok(p1) = mem
-                                                        .clone()
-                                                        .try_acquire_many_owned(extra as u32)
-                                                    {
-                                                        mem_permits.push(p1);
-                                                    }
+                    let out = match DataSourceS3Plugin::download_s3_object_to_spool(
+                        &s3, &bucket, &key, &spool_dir,
+                    )
+                    .await
+                    {
+                        Ok(spool) => {
+                            let is_gz = key.contains(".gz");
+                            let decoded = if is_gz {
+                                let gz_key = key.clone();
+                                let res = tokio::task::spawn_blocking(move || {
+                                    gunzip_spool(spool, &gz_key)
+                                })
+                                .await;
+                                match res {
+                                    Ok(Ok(spool)) => {
+                                        let actual_bytes = std::fs::metadata(spool.path())
+                                            .map(|m| m.len())
+                                            .unwrap_or(0);
+                                        if actual_bytes > est_uncompressed_bytes {
+                                            let extra = ((actual_bytes - est_uncompressed_bytes)
+                                                + 1_048_575)
+                                                / 1_048_576;
+                                            if extra > 0 {
+                                                if let Ok(p1) =
+                                                    mem.clone().try_acquire_many_owned(extra as u32)
+                                                {
+                                                    mem_permits.push(p1);
                                                 }
                                             }
-                                            Ok(path)
                                         }
-                                        Ok(Err(err)) => Err(err),
-                                        Err(err) => Err(std::io::Error::other(format!(
+                                        Ok(spool)
+                                    }
+                                    Ok(Err(err)) => Err(err),
+                                    Err(err) => Err(std::io::Error::other(format!(
                                         "failed to join gzip decode task for S3 object '{}': {}",
                                         key, err
                                     ))),
-                                    }
-                                } else {
-                                    Ok(spool)
-                                };
-                                decoded.map(|path| Some((key, path)))
-                            }
-                            Err(err) => Err(err),
-                        };
+                                }
+                            } else {
+                                Ok(spool)
+                            };
+                            decoded.map(|spool| Some((key, spool)))
+                        }
+                        Err(err) => Err(err),
+                    };
                     if let Some(perm_dl) = p_dl {
                         drop(perm_dl);
                     }
@@ -547,11 +545,11 @@ impl DataSourceS3Plugin {
             futures::pin_mut!(download_stream);
             while let Some(result) = StreamExt::next(&mut download_stream).await {
                 match result {
-                    Ok(Some((key, path))) => {
-                        let n = std::fs::metadata(&path)
+                    Ok(Some((key, spool))) => {
+                        let n = std::fs::metadata(spool.path())
                             .map(|m| m.len() as usize)
                             .unwrap_or(0);
-                        prefetch_in.push((key, path), n).await;
+                        prefetch_in.push((key, spool), n).await;
                     }
                     Ok(None) => {}
                     Err(err) => {
@@ -566,14 +564,14 @@ impl DataSourceS3Plugin {
 
         let consume_result = async {
             let _close = prefetch.close_on_drop();
-            while let Some(((key, path), _bytes)) = prefetch.pop().await {
+            while let Some(((key, spool), _bytes)) = prefetch.pop().await {
                 let source_uri = format!("s3://{}/{}", s3_bucket_outer, key);
                 emit_object_from_path(
                     &ingest_config,
                     object_format,
                     &s3_bucket_ns,
                     key,
-                    &path,
+                    spool.path(),
                     source_uri,
                     &mut |batch| {
                         current_bytes += batch.bytes;
@@ -676,11 +674,12 @@ impl DataSourceS3Plugin {
         s3_client: &Client,
         bucket: &String,
         key: &String,
-    ) -> Result<std::path::PathBuf, std::io::Error> {
+        spool_dir: &std::path::Path,
+    ) -> Result<S3Spool, std::io::Error> {
         let max_retries = 5;
         let mut backoff_duration = Duration::from_millis(1000);
         let mut last_error = String::new();
-        let spool = s3_spool_path(key);
+        let spool = S3Spool::create_for_key(spool_dir, key);
 
         for attempt in 1..=max_retries {
             let get_request = s3_client
@@ -691,7 +690,7 @@ impl DataSourceS3Plugin {
             match get_request.send().await {
                 Ok(result) => {
                     let mut data = result.body;
-                    let mut file = tokio::fs::File::create(&spool).await.map_err(|err| {
+                    let mut file = tokio::fs::File::create(spool.path()).await.map_err(|err| {
                         std::io::Error::other(format!(
                             "failed to create S3 spool for '{key}': {err}"
                         ))
@@ -712,7 +711,7 @@ impl DataSourceS3Plugin {
                         }
                     }
                     if let Some(err) = read_error {
-                        let _ = tokio::fs::remove_file(&spool).await;
+                        let _ = tokio::fs::remove_file(spool.path()).await;
                         last_error = format!(
                             "failed to read S3 object '{}' from bucket '{}': {}",
                             key, bucket, err
@@ -758,21 +757,9 @@ fn download_memory_permits(size_bytes: i64, inflate_ratio: u32, mem_budget_mb: u
     need.max(1).min(budget)
 }
 
-fn s3_spool_path(key: &str) -> std::path::PathBuf {
-    let seq = S3_SPOOL_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
-    let mut hasher = DefaultHasher::new();
-    key.hash(&mut hasher);
-    std::env::temp_dir().join(format!(
-        "mfd-s3-{}-{:x}-{}",
-        std::process::id(),
-        hasher.finish(),
-        seq
-    ))
-}
-
-fn gunzip_spool(spool: &std::path::Path, key: &str) -> Result<std::path::PathBuf, std::io::Error> {
-    let out = spool.with_extension("ungz");
-    let input = std::fs::File::open(spool).map_err(|err| {
+fn gunzip_spool(mut spool: S3Spool, key: &str) -> Result<S3Spool, std::io::Error> {
+    let out = spool.path().with_extension("ungz");
+    let input = std::fs::File::open(spool.path()).map_err(|err| {
         std::io::Error::other(format!("failed to open gzip S3 spool '{key}': {err}"))
     })?;
     let mut decoder = GzDecoder::new(input);
@@ -784,8 +771,9 @@ fn gunzip_spool(spool: &std::path::Path, key: &str) -> Result<std::path::PathBuf
             "failed to decompress gzip S3 object '{key}': {err}"
         ))
     })?;
-    let _ = std::fs::remove_file(spool);
-    Ok(out)
+    let _ = std::fs::remove_file(spool.path());
+    spool.set_decoded_path(out);
+    Ok(spool)
 }
 
 fn emit_object_from_path<F>(
@@ -841,6 +829,7 @@ impl DataSource for DataSourceS3Plugin {
 mod tests {
     use super::*;
     use mfd_runtime_sdk::helpers::configuration::runtime_child_config;
+    use mfd_runtime_sdk::helpers::s3_spool::{s3_spool_dir, s3_spool_path};
 
     fn object_batch(bytes: usize, key: &str) -> IngestBatch {
         let cfg = runtime_child_config();
@@ -908,7 +897,10 @@ mod tests {
         writer.write(&second).unwrap();
         writer.close().unwrap();
         let cfg = runtime_child_config();
-        let spool = s3_spool_path("people.parquet");
+        let data = tempfile::tempdir().unwrap();
+        let spool_dir = s3_spool_dir(data.path());
+        std::fs::create_dir_all(&spool_dir).unwrap();
+        let spool = s3_spool_path(&spool_dir, "people.parquet");
         std::fs::write(&spool, &buf).unwrap();
         let mut batches = Vec::new();
         emit_object_from_path(
@@ -935,9 +927,13 @@ mod tests {
 
     #[test]
     fn spool_paths_do_not_collide_on_slash_underscore() {
-        let a = s3_spool_path("a/b_c");
-        let b = s3_spool_path("a_b/c");
+        let data = tempfile::tempdir().unwrap();
+        let dir = s3_spool_dir(data.path());
+        let a = s3_spool_path(&dir, "a/b_c");
+        let b = s3_spool_path(&dir, "a_b/c");
         assert_ne!(a, b);
+        assert!(a.starts_with(data.path()));
+        assert!(b.starts_with(data.path()));
         let prod = include_str!("s3.rs")
             .split("#[cfg(test)]")
             .next()
@@ -946,6 +942,12 @@ mod tests {
         assert!(!prod.contains("env_string(\"S3_DOWNLOAD_MEMORY_MB\")"));
         assert!(!prod.contains("env_string(\"S3_INFLATE_RATIO\")"));
         assert!(!prod.contains("env_string(\"S3_DOWNLOAD_CONCURRENCY\")"));
+        assert!(prod.contains("ensure_s3_spool_dir"));
+        assert!(
+            !prod.contains("std::env::temp_dir()"),
+            "S3 source must spool under DATA_DIR, not process temp"
+        );
+        assert!(!prod.contains("runtime_source_children/s3"));
     }
 
     #[test]
@@ -967,5 +969,45 @@ mod tests {
         let chunk = take_size_chunk(&mut current, &mut current_bytes, 100).unwrap();
         assert_eq!(chunk.len(), 1);
         assert!(chunk[0].cdc_rows.is_none());
+    }
+
+    #[test]
+    fn gunzip_failure_unlinks_gzip_and_partial_ungz() {
+        let data = tempfile::tempdir().unwrap();
+        let spool_dir = s3_spool_dir(data.path());
+        std::fs::create_dir_all(&spool_dir).unwrap();
+        let spool = S3Spool::create_for_key(&spool_dir, "bad.json.gz");
+        std::fs::write(spool.path(), b"not-gzip").unwrap();
+        let gzip = spool.path().to_path_buf();
+        let ungz = gzip.with_extension("ungz");
+        let err = gunzip_spool(spool, "bad.json.gz").unwrap_err();
+        assert!(err.to_string().contains("decompress"), "{err}");
+        assert!(!gzip.exists(), "gzip leftover after failed gunzip");
+        assert!(!ungz.exists(), "ungz leftover after failed gunzip");
+    }
+
+    #[test]
+    fn emit_abort_does_not_leave_spool_when_owned() {
+        let data = tempfile::tempdir().unwrap();
+        let spool_dir = s3_spool_dir(data.path());
+        std::fs::create_dir_all(&spool_dir).unwrap();
+        let spool = S3Spool::create_for_key(&spool_dir, "abort.json");
+        std::fs::write(spool.path(), b"{}").unwrap();
+        let path = spool.path().to_path_buf();
+        let cfg = runtime_child_config();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            emit_object_from_path(
+                &cfg,
+                InputFormat::Json,
+                "bucket",
+                "abort.json".into(),
+                spool.path(),
+                "s3://bucket/abort.json".into(),
+                &mut |_batch| panic!("emit aborted"),
+            )
+        }));
+        assert!(result.is_err());
+        drop(spool);
+        assert!(!path.exists(), "spool leftover after emit abort");
     }
 }

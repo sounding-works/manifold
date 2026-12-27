@@ -256,10 +256,9 @@ impl WalCatalogReader {
 }
 
 fn catalog_err(err: CatalogError) -> DurableError {
-    match err {
-        CatalogError::Io(msg) => DurableError::Io(msg),
-        other => DurableError::ProtocolMismatch(other.to_string()),
-    }
+    let mapped = DurableError::from(err);
+    mfd_identity::abort_if_durable_poisoned(&mapped);
+    mapped
 }
 
 fn pin_lost(segment_id: &SegmentId, ordinal: u32) -> PinReadError {

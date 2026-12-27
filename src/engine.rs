@@ -867,6 +867,10 @@ pub async fn run_sync(config: &Config, output_mode: &str, source_once: bool) -> 
     config
         .validate_pipeline_for_run(&pipeline_name)
         .map_err(io::Error::other)?;
+    let swept = crate::helpers::s3_spool::sweep_data_dir_s3_spools(config.get_data_dir())?;
+    if swept > 0 {
+        warn!(bytes = swept, "removed dead S3 spool files from DATA_DIR");
+    }
     let sync_started = Instant::now();
 
     let stdout_is_tty = std::io::stdout().is_terminal();
@@ -1901,6 +1905,26 @@ mod wal_only_tests {
         .unwrap();
         let bound = config.bind_pipeline("bikehire");
         assert!(!wal_only(&bound));
+    }
+
+    #[test]
+    fn run_sync_sweeps_dead_s3_spools_before_wal() {
+        let src = include_str!("engine.rs");
+        let start = src.find("pub async fn run_sync").expect("run_sync");
+        let body = src[start..]
+            .split("pub async fn run_discover")
+            .next()
+            .unwrap_or(&src[start..]);
+        let body = body.split("info!").next().unwrap_or(body);
+        assert!(
+            body.contains("sweep_data_dir_s3_spools"),
+            "process start must unlink dead-pid S3 spools before catalog persist"
+        );
+        assert!(body.contains("get_data_dir"));
+        assert!(
+            !body.contains("std::env::temp_dir()"),
+            "S3 spool sweep must not use process temp (root /tmp)"
+        );
     }
 }
 

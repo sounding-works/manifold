@@ -9218,6 +9218,7 @@ dependencies = [
  "parquet 59.3.1",
  "serde",
  "serde_derive",
+ "tempfile",
  "tokio",
  "tracing",
  "urldecode",

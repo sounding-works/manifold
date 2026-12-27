@@ -94,6 +94,10 @@ fn reject_leftover_slice_keys(config: &Config) -> Result<(), DurableError> {
     };
     mfd_wal_catalog::reject_leftover_slice_keys(kv.as_ref()).map_err(|err| match err {
         mfd_wal_catalog::CatalogError::Io(msg) => DurableError::ProtocolMismatch(msg),
+        mfd_wal_catalog::CatalogError::Poisoned => {
+            mfd_identity::abort_if_durable_poisoned(&DurableError::Poisoned);
+            DurableError::Poisoned
+        }
         other => DurableError::Io(other.to_string()),
     })
 }
