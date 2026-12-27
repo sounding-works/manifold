@@ -159,6 +159,7 @@ pipelines:
       batch_time_fields: event_ts
       batch_time_unit: day
 {identity_yaml}
+    output:
       compute:
         - name: shop.name_totals
           type: sql

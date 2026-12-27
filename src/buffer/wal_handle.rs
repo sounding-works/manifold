@@ -6,7 +6,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Instant, SystemTime};
 
-use mfd_identity::{DurableError, PipelineKey, PipelinePaths, SegmentId};
+use mfd_identity::{
+    abort_if_durable_poisoned, DurableError, PipelineKey, PipelinePaths, SegmentId,
+};
 use mfd_wal_catalog::{
     query_all, CatalogFence, CatalogKey, CatalogPrefix, CatalogRow, CatalogSeq, CatalogTxn,
     CheckpointKey, CommittedCheckpoint, CommittedOffset, ControlBody, ControlRow, FormatPhase,
@@ -126,7 +128,7 @@ impl PipelineWalHandle {
         match self
             .catalog
             .get(&CatalogKey::Seq)
-            .map_err(|err| DurableError::Io(err.to_string()))?
+            .map_err(catalog_durable_err)?
         {
             Some(CatalogRow::Seq(row)) => Ok(row.max_seq.get()),
             Some(_) => Err(DurableError::ProtocolMismatch(
@@ -156,7 +158,7 @@ impl PipelineWalHandle {
 
     pub fn live_disk_payload_paths(&self) -> Result<Vec<PathBuf>, DurableError> {
         let rows = query_all(self.catalog.as_ref(), CatalogPrefix::Segment)
-            .map_err(|err| DurableError::Io(err.to_string()))?;
+            .map_err(catalog_durable_err)?;
         let mut paths = Vec::new();
         for (_, row) in rows {
             if let CatalogRow::Segment(seg) = row {
@@ -178,7 +180,7 @@ impl PipelineWalHandle {
 
     pub fn live_segment_rows(&self) -> Result<Vec<SegmentRow>, DurableError> {
         let rows = query_all(self.catalog.as_ref(), CatalogPrefix::Segment)
-            .map_err(|err| DurableError::Io(err.to_string()))?;
+            .map_err(catalog_durable_err)?;
         Ok(rows
             .into_iter()
             .filter_map(|(_, row)| match row {
@@ -200,7 +202,7 @@ impl PipelineWalHandle {
         match self
             .catalog
             .get(&CatalogKey::Segment(id))
-            .map_err(|err| DurableError::Io(err.to_string()))?
+            .map_err(catalog_durable_err)?
         {
             Some(CatalogRow::Segment(row)) => Ok(row.done.is_done(ordinal)),
             Some(_) => Err(DurableError::ProtocolMismatch(
@@ -251,7 +253,7 @@ impl PipelineWalHandle {
             CompactionTransaction, CompactionTransactionState,
         };
         let rows = query_all(self.catalog.as_ref(), CatalogPrefix::Compaction)
-            .map_err(|err| DurableError::Io(err.to_string()))?;
+            .map_err(catalog_durable_err)?;
         let mut out = Vec::new();
         for (_, row) in rows {
             let CatalogRow::Compaction(compaction) = row else {
@@ -1014,11 +1016,7 @@ impl PipelineWalHandle {
     ) -> Result<(), DurableError> {
         let fence = self.fence();
         let id = SegmentId::new(segment_id).map_err(|err| DurableError::Io(err.to_string()))?;
-        let get = |key: CatalogKey| {
-            self.catalog
-                .get(&key)
-                .map_err(|err| DurableError::Io(err.to_string()))
-        };
+        let get = |key: CatalogKey| self.catalog.get(&key).map_err(catalog_durable_err);
         let Some(CatalogRow::Segment(mut row)) = get(CatalogKey::Segment(id.clone()))? else {
             return Err(DurableError::Io(format!(
                 "missing SegmentRow for payload replace {segment_id}"
@@ -1087,7 +1085,7 @@ impl PipelineWalHandle {
         let existing = self
             .catalog
             .get(&CatalogKey::Compaction(compaction_id.clone()))
-            .map_err(|err| DurableError::Io(err.to_string()))?;
+            .map_err(catalog_durable_err)?;
         let (cond, version) = match existing {
             Some(CatalogRow::Compaction(row)) => (
                 PutCond::Version(row.version),
@@ -1357,7 +1355,7 @@ impl PipelineWalHandle {
         match self
             .catalog
             .get(&CatalogKey::Seq)
-            .map_err(|err| DurableError::Io(err.to_string()))?
+            .map_err(catalog_durable_err)?
         {
             Some(CatalogRow::Seq(row)) => Ok(row.max_seq),
             _ => Ok(CatalogSeq::ZERO),
@@ -1372,12 +1370,12 @@ fn next_catalog_version(expected: u64) -> Result<u64, DurableError> {
 }
 
 pub(crate) fn catalog_durable_err(err: mfd_wal_catalog::CatalogError) -> DurableError {
-    match err {
-        mfd_wal_catalog::CatalogError::ConditionFailed
-        | mfd_wal_catalog::CatalogError::Conflict => DurableError::CatalogConflict,
-        mfd_wal_catalog::CatalogError::Fenced => DurableError::Fenced,
-        other => DurableError::Io(other.to_string()),
+    let mapped = DurableError::from(err);
+    if matches!(mapped, DurableError::Poisoned) {
+        tracing::error!("WAL catalog poisoned; aborting so the process can reopen the store");
     }
+    abort_if_durable_poisoned(&mapped);
+    mapped
 }
 
 pub(crate) fn flushing_commit(
@@ -2578,9 +2576,10 @@ mod tests {
             .split("pub(crate) fn flushing_commit")
             .next()
             .expect("catalog_durable_err body");
-        assert!(map_body.contains("DurableError::CatalogConflict"));
-        assert!(map_body.contains("CatalogError::ConditionFailed"));
-        assert!(map_body.contains("CatalogError::Conflict"));
+        assert!(map_body.contains("DurableError::from(err)"));
+        assert!(map_body.contains("abort_if_durable_poisoned"));
+        assert!(map_body.contains("DurableError::Poisoned"));
+        assert!(!map_body.contains("DurableError::Io(other.to_string())"));
         let flush = src.find("fn flushing_commit").expect("flushing_commit");
         let flush_body = src[flush..]
             .split("pub(crate) fn payload_bytes")

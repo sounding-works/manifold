@@ -256,6 +256,10 @@ config_union!(PyDataSinkManifoldLakeWarehouseObjectStore, "DataSinkManifoldLakeW
     R2(PyDataSinkManifoldLakeWarehouseObjectStoreR2) = "r2",
 });
 
+config_union!(PyComputeItem, "ComputeItem", "type", {
+    Py(PyComputeItemPy) = "py",
+});
+
 config_union!(PySdlDoc, "SdlDoc", "type", {
     Stateless(PySdlDocStateless) = "stateless",
     View(PySdlDocView) = "view",
@@ -265,10 +269,9 @@ config_union!(PySdlDoc, "SdlDoc", "type", {
     StreamTableJoin(PySdlDocStreamTableJoin) = "stream_table_join",
 });
 
-config_union!(PyComputeItem, "ComputeItem", "type", {
-    Sql(PyComputeItemSql) = "sql",
-    Sdl(PyComputeItemSdl) = "sdl",
-    Py(PyComputeItemPy) = "py",
+config_union!(PyOutputComputeItem, "OutputComputeItem", "type", {
+    Sql(PyOutputComputeItemSql) = "sql",
+    Sdl(PyOutputComputeItemSdl) = "sdl",
 });
 
 #[pyclass(
@@ -814,6 +817,39 @@ impl PyDataSinkManifoldLakeWarehouseObjectStoreR2 {
     }
 }
 
+#[doc = "Python lane. YAML `{name, type: py, path, handler}`. Inline `value` is an unknown field."]
+#[pyclass(frozen, from_py_object, name = "ComputeItemPy", module = "mfd")]
+#[derive(Clone, Serialize)]
+pub struct PyComputeItemPy {
+    #[doc = "YAML key `name`."]
+    #[pyo3(get)]
+    pub name: String,
+    #[doc = "YAML key `path`."]
+    #[pyo3(get)]
+    pub path: String,
+    #[doc = "YAML key `handler`."]
+    #[pyo3(get)]
+    pub handler: String,
+}
+
+#[pymethods]
+impl PyComputeItemPy {
+    #[new]
+    #[doc = "Python lane. YAML `{name, type: py, path, handler}`. Inline `value` is an unknown field.\n\nArgs:\n    name: YAML key `name`.\n    path: YAML key `path`.\n    handler: YAML key `handler`."]
+    #[pyo3(signature = (*, name, path, handler))]
+    fn new(name: String, path: String, handler: String) -> Self {
+        Self {
+            name,
+            path,
+            handler,
+        }
+    }
+
+    fn __repr__(&self) -> PyResult<String> {
+        config_repr("ComputeItemPy", self)
+    }
+}
+
 #[doc = "Skipper Definition Language document. `type` is the `ComputeKind` discriminant."]
 #[pyclass(frozen, from_py_object, name = "SdlDocStateless", module = "mfd")]
 #[derive(Clone, Serialize)]
@@ -1083,9 +1119,9 @@ impl PySdlDocStreamTableJoin {
 }
 
 #[doc = "SQL lane. YAML `{name, type: sql, value}`."]
-#[pyclass(frozen, from_py_object, name = "ComputeItemSql", module = "mfd")]
+#[pyclass(frozen, from_py_object, name = "OutputComputeItemSql", module = "mfd")]
 #[derive(Clone, Serialize)]
-pub struct PyComputeItemSql {
+pub struct PyOutputComputeItemSql {
     #[doc = "YAML key `name`."]
     #[pyo3(get)]
     pub name: String,
@@ -1095,7 +1131,7 @@ pub struct PyComputeItemSql {
 }
 
 #[pymethods]
-impl PyComputeItemSql {
+impl PyOutputComputeItemSql {
     #[new]
     #[doc = "SQL lane. YAML `{name, type: sql, value}`.\n\nArgs:\n    name: YAML key `name`.\n    value: YAML key `value`."]
     #[pyo3(signature = (*, name, value))]
@@ -1104,14 +1140,14 @@ impl PyComputeItemSql {
     }
 
     fn __repr__(&self) -> PyResult<String> {
-        config_repr("ComputeItemSql", self)
+        config_repr("OutputComputeItemSql", self)
     }
 }
 
 #[doc = "SDL lane. YAML `{name, type: sdl, value}`."]
-#[pyclass(frozen, from_py_object, name = "ComputeItemSdl", module = "mfd")]
+#[pyclass(frozen, from_py_object, name = "OutputComputeItemSdl", module = "mfd")]
 #[derive(Clone, Serialize)]
-pub struct PyComputeItemSdl {
+pub struct PyOutputComputeItemSdl {
     #[doc = "YAML key `name`."]
     #[pyo3(get)]
     pub name: String,
@@ -1121,7 +1157,7 @@ pub struct PyComputeItemSdl {
 }
 
 #[pymethods]
-impl PyComputeItemSdl {
+impl PyOutputComputeItemSdl {
     #[new]
     #[doc = "SDL lane. YAML `{name, type: sdl, value}`.\n\nArgs:\n    name: YAML key `name`.\n    value: YAML key `value`."]
     #[pyo3(signature = (*, name, value))]
@@ -1130,40 +1166,7 @@ impl PyComputeItemSdl {
     }
 
     fn __repr__(&self) -> PyResult<String> {
-        config_repr("ComputeItemSdl", self)
-    }
-}
-
-#[doc = "Python lane. YAML `{name, type: py, path, handler}`. Inline `value` is an unknown field."]
-#[pyclass(frozen, from_py_object, name = "ComputeItemPy", module = "mfd")]
-#[derive(Clone, Serialize)]
-pub struct PyComputeItemPy {
-    #[doc = "YAML key `name`."]
-    #[pyo3(get)]
-    pub name: String,
-    #[doc = "YAML key `path`."]
-    #[pyo3(get)]
-    pub path: String,
-    #[doc = "YAML key `handler`."]
-    #[pyo3(get)]
-    pub handler: String,
-}
-
-#[pymethods]
-impl PyComputeItemPy {
-    #[new]
-    #[doc = "Python lane. YAML `{name, type: py, path, handler}`. Inline `value` is an unknown field.\n\nArgs:\n    name: YAML key `name`.\n    path: YAML key `path`.\n    handler: YAML key `handler`."]
-    #[pyo3(signature = (*, name, path, handler))]
-    fn new(name: String, path: String, handler: String) -> Self {
-        Self {
-            name,
-            path,
-            handler,
-        }
-    }
-
-    fn __repr__(&self) -> PyResult<String> {
-        config_repr("ComputeItemPy", self)
+        config_repr("OutputComputeItemSdl", self)
     }
 }
 
@@ -1206,10 +1209,14 @@ pub struct PyPipeline {
     #[pyo3(get, set)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub data_dir: Option<String>,
-    #[doc = "How records are namespaced, partitioned, flattened, and ordered before the sink.\n\nYAML key `transform`."]
+    #[doc = "How records are namespaced, partitioned, flattened, and ordered before the sink.\nField names here are source names (including `type: py`).\n\nYAML key `transform`."]
     #[pyo3(get, set)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub transform: Option<PyTransform>,
+    #[doc = "Dest-field SQL/SDL compute after flatten. Sibling of `transform`. YAML key `output`.\n\nYAML key `output`."]
+    #[pyo3(get, set)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output: Option<PyOutput>,
     #[doc = "Destination for successful records. Optional: without it the WAL is the dataset.\n\nYAML key `data_sink`."]
     #[pyo3(get, set)]
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1235,8 +1242,8 @@ pub struct PyPipeline {
 #[pymethods]
 impl PyPipeline {
     #[new]
-    #[doc = "One mfd pipeline: a source, optional sinks, and how sync runs.\n\nRegister it with `Config.pipeline(name, Pipeline(...))`, then pass the\nreturned `PipelineRef` to `Session`.\n\nArgs:\n    data_source: Source this pipeline reads. Required. A `DataSourceRef` from this config.\n    type: Pipeline mode. Omitted is ingest. YAML `cdc:` is CDC settings, not the mode.\n    auto_approve: Approve schema changes without prompting. Default true (`SCHEMA_AUTO_APPROVE`).\n    env: Environment label for logs and metadata. Default `prod` (`SKIPPR_ENV`).\n    buffer_threshold_bytes: Flush the ingest buffer at this many bytes. Default 10 MiB (`BUFFER_THRESHOLD_BYTES`).\n    buffer_threshold_seconds: Flush the ingest buffer after this many seconds. Default 60 (`BUFFER_THRESHOLD_SECONDS`).\n    chaos_mode: Kill the process mid-run with SIGKILL to test exactly-once recovery. Default false (`SKIPPR_CHAOS_MODE`).\n    sync_frequency_seconds: Seconds between sync loops. Default 900 (`SYNC_FREQUENCY`). `Session.sync(once=True)` still runs once.\n    data_dir: Local directory for WAL and offsets. Default `./data` (`DATA_DIR`).\n    transform: How records are namespaced, partitioned, flattened, and ordered before the sink.\n    data_sink: Destination for successful records. Optional: without it the WAL is the dataset.\n    deadletter_sink: Destination for records that fail transform or sink writes.\n    stats: Namespace cardinality and histogram collection during ingest.\n    semantic_layer: LLM semantic-layer generation for this pipeline.\n    cdc: CDC settings (contracts / business keys). Mode is `type: cdc`, not the"]
-    #[pyo3(signature = (*, data_source, r#type = None, auto_approve = None, env = None, buffer_threshold_bytes = None, buffer_threshold_seconds = None, chaos_mode = None, sync_frequency_seconds = None, data_dir = None, transform = None, data_sink = None, deadletter_sink = None, stats = None, semantic_layer = None, cdc = None))]
+    #[doc = "One mfd pipeline: a source, optional sinks, and how sync runs.\n\nRegister it with `Config.pipeline(name, Pipeline(...))`, then pass the\nreturned `PipelineRef` to `Session`.\n\nArgs:\n    data_source: Source this pipeline reads. Required. A `DataSourceRef` from this config.\n    type: Pipeline mode. Omitted is ingest. YAML `cdc:` is CDC settings, not the mode.\n    auto_approve: Approve schema changes without prompting. Default true (`SCHEMA_AUTO_APPROVE`).\n    env: Environment label for logs and metadata. Default `prod` (`SKIPPR_ENV`).\n    buffer_threshold_bytes: Flush the ingest buffer at this many bytes. Default 10 MiB (`BUFFER_THRESHOLD_BYTES`).\n    buffer_threshold_seconds: Flush the ingest buffer after this many seconds. Default 60 (`BUFFER_THRESHOLD_SECONDS`).\n    chaos_mode: Kill the process mid-run with SIGKILL to test exactly-once recovery. Default false (`SKIPPR_CHAOS_MODE`).\n    sync_frequency_seconds: Seconds between sync loops. Default 900 (`SYNC_FREQUENCY`). `Session.sync(once=True)` still runs once.\n    data_dir: Local directory for WAL and offsets. Default `./data` (`DATA_DIR`).\n    transform: How records are namespaced, partitioned, flattened, and ordered before the sink.\n    output: Dest-field SQL/SDL compute after flatten. Sibling of `transform`. YAML key `output`.\n    data_sink: Destination for successful records. Optional: without it the WAL is the dataset.\n    deadletter_sink: Destination for records that fail transform or sink writes.\n    stats: Namespace cardinality and histogram collection during ingest.\n    semantic_layer: LLM semantic-layer generation for this pipeline.\n    cdc: CDC settings (contracts / business keys). Mode is `type: cdc`, not the"]
+    #[pyo3(signature = (*, data_source, r#type = None, auto_approve = None, env = None, buffer_threshold_bytes = None, buffer_threshold_seconds = None, chaos_mode = None, sync_frequency_seconds = None, data_dir = None, transform = None, output = None, data_sink = None, deadletter_sink = None, stats = None, semantic_layer = None, cdc = None))]
     fn new(
         data_source: PyDataSourceRef,
         r#type: Option<PyPipelineType>,
@@ -1248,6 +1255,7 @@ impl PyPipeline {
         sync_frequency_seconds: Option<u64>,
         data_dir: Option<String>,
         transform: Option<PyTransform>,
+        output: Option<PyOutput>,
         data_sink: Option<PyDataSinkRef>,
         deadletter_sink: Option<PyDeadletterSinkRef>,
         stats: Option<PyStats>,
@@ -1265,6 +1273,7 @@ impl PyPipeline {
             sync_frequency_seconds,
             data_dir,
             transform,
+            output,
             data_sink,
             deadletter_sink,
             stats,
@@ -1275,6 +1284,118 @@ impl PyPipeline {
 
     fn __repr__(&self) -> PyResult<String> {
         config_repr("Pipeline", self)
+    }
+}
+
+#[doc = "How source records are namespaced, partitioned, flattened, and ordered before the sink."]
+#[pyclass(frozen, from_py_object, name = "Transform", module = "mfd")]
+#[derive(Clone, Serialize)]
+pub struct PyTransform {
+    #[doc = "Event-time column (FieldId after bind). YAML alias `batch_time_fields`.\n\nYAML key `event_time`."]
+    #[pyo3(get)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub event_time: Option<String>,
+    #[doc = "Watermark delay parsed at the edge to Duration (`5 minutes`).\n\nYAML key `watermark_delay`."]
+    #[pyo3(get)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub watermark_delay: Option<String>,
+    #[doc = "Source JSON `type: py` map. YAML `{name, type: py, path, handler}`. SQL/SDL belong under `output.compute`.\n\nYAML key `compute`."]
+    #[pyo3(get)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compute: Option<Vec<PyComputeItem>>,
+    #[doc = "Time-partition granularity: `year`, `month`, `day`, `hour`, or `minute`. Requires `batch_time_fields`.\n\nYAML key `batch_time_unit`."]
+    #[pyo3(get)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub batch_time_unit: Option<PyBatchTimeUnit>,
+    #[doc = "Iceberg: materialize UTC `year`/`month`/`day` (and `hour`) int columns and identity-partition them. Default false (`TRANSFORM_IDENTITY_DATE_COLUMNS`): hidden time transform.\n\nYAML key `identity_date_columns`."]
+    #[pyo3(get)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub identity_date_columns: Option<bool>,
+    #[doc = "Flatten nested objects into underscore-separated columns (`contact_name`). Default false (`TRANSFORM_FLATTEN_EVENTS`).\n\nYAML key `flatten_events`."]
+    #[pyo3(get)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub flatten_events: Option<bool>,
+    #[doc = "JSON pointer/path to the array of records inside each source object. Unset means the object is the record.\n\nYAML key `record_field_path`."]
+    #[pyo3(get)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub record_field_path: Option<String>,
+    #[doc = "Hive-style partition columns. Comma-separated; nested paths use dots (`country,product.category`).\n\nYAML key `batch_partition_fields`."]
+    #[pyo3(get)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub batch_partition_fields: Option<String>,
+    #[doc = "Allowed values for partition columns. Records outside this set are dropped.\n\nYAML key `partition_allowed_values`."]
+    #[pyo3(get)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub partition_allowed_values: Option<String>,
+    #[doc = "Fields that split records into schemas/tables. Each unique combination is one namespace. Comma-separated.\n\nYAML key `namespace_fields`."]
+    #[pyo3(get)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub namespace_fields: Option<String>,
+    #[doc = "Prefix for time-partition folder names (`p_` → `p_2026-10-08`).\n\nYAML key `time_partition_prefix`."]
+    #[pyo3(get)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub time_partition_prefix: Option<String>,
+    #[doc = "Accept JSON that uses single quotes around strings.\n\nYAML key `enable_single_quote_parsing`."]
+    #[pyo3(get)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enable_single_quote_parsing: Option<bool>,
+    #[doc = "Accept JSON with unescaped Unicode.\n\nYAML key `enable_unicode_parsing`."]
+    #[pyo3(get)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enable_unicode_parsing: Option<bool>,
+    #[doc = "Sort columns inside each Parquet file for predicate pruning. Comma-separated source names (dest-folded onto Arrow).\n\nYAML key `batch_order_fields`."]
+    #[pyo3(get)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub batch_order_fields: Option<String>,
+    #[doc = "Static field names and JSON values merged onto each source record before ingest.\n\nYAML key `inject_fields`."]
+    #[pyo3(get)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inject_fields: Option<BTreeMap<String, PyAnyValue>>,
+}
+
+#[pymethods]
+impl PyTransform {
+    #[new]
+    #[doc = "How source records are namespaced, partitioned, flattened, and ordered before the sink.\n\nArgs:\n    event_time: Event-time column (FieldId after bind). YAML alias `batch_time_fields`.\n    watermark_delay: Watermark delay parsed at the edge to Duration (`5 minutes`).\n    compute: Source JSON `type: py` map. YAML `{name, type: py, path, handler}`. SQL/SDL belong under `output.compute`.\n    batch_time_unit: Time-partition granularity: `year`, `month`, `day`, `hour`, or `minute`. Requires `batch_time_fields`.\n    identity_date_columns: Iceberg: materialize UTC `year`/`month`/`day` (and `hour`) int columns and identity-partition them. Default false (`TRANSFORM_IDENTITY_DATE_COLUMNS`): hidden time transform.\n    flatten_events: Flatten nested objects into underscore-separated columns (`contact_name`). Default false (`TRANSFORM_FLATTEN_EVENTS`).\n    record_field_path: JSON pointer/path to the array of records inside each source object. Unset means the object is the record.\n    batch_partition_fields: Hive-style partition columns. Comma-separated; nested paths use dots (`country,product.category`).\n    partition_allowed_values: Allowed values for partition columns. Records outside this set are dropped.\n    namespace_fields: Fields that split records into schemas/tables. Each unique combination is one namespace. Comma-separated.\n    time_partition_prefix: Prefix for time-partition folder names (`p_` → `p_2026-10-08`).\n    enable_single_quote_parsing: Accept JSON that uses single quotes around strings.\n    enable_unicode_parsing: Accept JSON with unescaped Unicode.\n    batch_order_fields: Sort columns inside each Parquet file for predicate pruning. Comma-separated source names (dest-folded onto Arrow).\n    inject_fields: Static field names and JSON values merged onto each source record before ingest."]
+    #[pyo3(signature = (*, event_time = None, watermark_delay = None, compute = None, batch_time_unit = None, identity_date_columns = None, flatten_events = None, record_field_path = None, batch_partition_fields = None, partition_allowed_values = None, namespace_fields = None, time_partition_prefix = None, enable_single_quote_parsing = None, enable_unicode_parsing = None, batch_order_fields = None, inject_fields = None))]
+    fn new(
+        event_time: Option<String>,
+        watermark_delay: Option<String>,
+        compute: Option<Vec<PyComputeItem>>,
+        batch_time_unit: Option<PyBatchTimeUnit>,
+        identity_date_columns: Option<bool>,
+        flatten_events: Option<bool>,
+        record_field_path: Option<String>,
+        batch_partition_fields: Option<String>,
+        partition_allowed_values: Option<String>,
+        namespace_fields: Option<String>,
+        time_partition_prefix: Option<String>,
+        enable_single_quote_parsing: Option<bool>,
+        enable_unicode_parsing: Option<bool>,
+        batch_order_fields: Option<String>,
+        inject_fields: Option<BTreeMap<String, PyAnyValue>>,
+    ) -> Self {
+        Self {
+            event_time,
+            watermark_delay,
+            compute,
+            batch_time_unit,
+            identity_date_columns,
+            flatten_events,
+            record_field_path,
+            batch_partition_fields,
+            partition_allowed_values,
+            namespace_fields,
+            time_partition_prefix,
+            enable_single_quote_parsing,
+            enable_unicode_parsing,
+            batch_order_fields,
+            inject_fields,
+        }
+    }
+
+    fn __repr__(&self) -> PyResult<String> {
+        config_repr("Transform", self)
     }
 }
 
@@ -1353,115 +1474,27 @@ impl PySdlMeasure {
     }
 }
 
-#[doc = "How source records are namespaced, partitioned, flattened, and ordered before the sink."]
-#[pyclass(frozen, from_py_object, name = "Transform", module = "mfd")]
+#[doc = "Dest-field SQL/SDL after flatten. Sibling of `transform`. YAML key `output`."]
+#[pyclass(frozen, from_py_object, name = "Output", module = "mfd")]
 #[derive(Clone, Serialize)]
-pub struct PyTransform {
-    #[doc = "Event-time column (FieldId after bind). YAML alias `batch_time_fields`.\n\nYAML key `event_time`."]
+pub struct PyOutput {
+    #[doc = "Declared dest compute. SQL/SDL items are `{name, type, value}`. Journaled as `ComputeKind`.\n\nYAML key `compute`."]
     #[pyo3(get)]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub event_time: Option<String>,
-    #[doc = "Watermark delay parsed at the edge to Duration (`5 minutes`).\n\nYAML key `watermark_delay`."]
-    #[pyo3(get)]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub watermark_delay: Option<String>,
-    #[doc = "Declared compute. SQL/SDL items are `{name, type, value}`. `type: py` is `{name, path, handler}`. Journaled as `ComputeKind`.\n\nYAML key `compute`."]
-    #[pyo3(get)]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub compute: Option<Vec<PyComputeItem>>,
-    #[doc = "Time-partition granularity: `year`, `month`, `day`, `hour`, or `minute`. Requires `batch_time_fields`.\n\nYAML key `batch_time_unit`."]
-    #[pyo3(get)]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub batch_time_unit: Option<PyBatchTimeUnit>,
-    #[doc = "Iceberg: materialize UTC `year`/`month`/`day` (and `hour`) int columns and identity-partition them. Default false (`TRANSFORM_IDENTITY_DATE_COLUMNS`): hidden time transform.\n\nYAML key `identity_date_columns`."]
-    #[pyo3(get)]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub identity_date_columns: Option<bool>,
-    #[doc = "Flatten nested objects into underscore-separated columns (`contact_name`). Default false (`TRANSFORM_FLATTEN_EVENTS`).\n\nYAML key `flatten_events`."]
-    #[pyo3(get)]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub flatten_events: Option<bool>,
-    #[doc = "JSON pointer/path to the array of records inside each source object. Unset means the object is the record.\n\nYAML key `record_field_path`."]
-    #[pyo3(get)]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub record_field_path: Option<String>,
-    #[doc = "Hive-style partition columns. Comma-separated; nested paths use dots (`country,product.category`).\n\nYAML key `batch_partition_fields`."]
-    #[pyo3(get)]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub batch_partition_fields: Option<String>,
-    #[doc = "Allowed values for partition columns. Records outside this set are dropped.\n\nYAML key `partition_allowed_values`."]
-    #[pyo3(get)]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub partition_allowed_values: Option<String>,
-    #[doc = "Fields that split records into schemas/tables. Each unique combination is one namespace. Comma-separated.\n\nYAML key `namespace_fields`."]
-    #[pyo3(get)]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub namespace_fields: Option<String>,
-    #[doc = "Prefix for time-partition folder names (`p_` → `p_2026-10-08`).\n\nYAML key `time_partition_prefix`."]
-    #[pyo3(get)]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub time_partition_prefix: Option<String>,
-    #[doc = "Accept JSON that uses single quotes around strings.\n\nYAML key `enable_single_quote_parsing`."]
-    #[pyo3(get)]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub enable_single_quote_parsing: Option<bool>,
-    #[doc = "Accept JSON with unescaped Unicode.\n\nYAML key `enable_unicode_parsing`."]
-    #[pyo3(get)]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub enable_unicode_parsing: Option<bool>,
-    #[doc = "Sort columns inside each Parquet file for predicate pruning. Comma-separated output names.\n\nYAML key `batch_order_fields`."]
-    #[pyo3(get)]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub batch_order_fields: Option<String>,
-    #[doc = "Static field names and JSON values merged onto each source record before ingest.\n\nYAML key `inject_fields`."]
-    #[pyo3(get)]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub inject_fields: Option<BTreeMap<String, PyAnyValue>>,
+    pub compute: Option<Vec<PyOutputComputeItem>>,
 }
 
 #[pymethods]
-impl PyTransform {
+impl PyOutput {
     #[new]
-    #[doc = "How source records are namespaced, partitioned, flattened, and ordered before the sink.\n\nArgs:\n    event_time: Event-time column (FieldId after bind). YAML alias `batch_time_fields`.\n    watermark_delay: Watermark delay parsed at the edge to Duration (`5 minutes`).\n    compute: Declared compute. SQL/SDL items are `{name, type, value}`. `type: py` is `{name, path, handler}`. Journaled as `ComputeKind`.\n    batch_time_unit: Time-partition granularity: `year`, `month`, `day`, `hour`, or `minute`. Requires `batch_time_fields`.\n    identity_date_columns: Iceberg: materialize UTC `year`/`month`/`day` (and `hour`) int columns and identity-partition them. Default false (`TRANSFORM_IDENTITY_DATE_COLUMNS`): hidden time transform.\n    flatten_events: Flatten nested objects into underscore-separated columns (`contact_name`). Default false (`TRANSFORM_FLATTEN_EVENTS`).\n    record_field_path: JSON pointer/path to the array of records inside each source object. Unset means the object is the record.\n    batch_partition_fields: Hive-style partition columns. Comma-separated; nested paths use dots (`country,product.category`).\n    partition_allowed_values: Allowed values for partition columns. Records outside this set are dropped.\n    namespace_fields: Fields that split records into schemas/tables. Each unique combination is one namespace. Comma-separated.\n    time_partition_prefix: Prefix for time-partition folder names (`p_` → `p_2026-10-08`).\n    enable_single_quote_parsing: Accept JSON that uses single quotes around strings.\n    enable_unicode_parsing: Accept JSON with unescaped Unicode.\n    batch_order_fields: Sort columns inside each Parquet file for predicate pruning. Comma-separated output names.\n    inject_fields: Static field names and JSON values merged onto each source record before ingest."]
-    #[pyo3(signature = (*, event_time = None, watermark_delay = None, compute = None, batch_time_unit = None, identity_date_columns = None, flatten_events = None, record_field_path = None, batch_partition_fields = None, partition_allowed_values = None, namespace_fields = None, time_partition_prefix = None, enable_single_quote_parsing = None, enable_unicode_parsing = None, batch_order_fields = None, inject_fields = None))]
-    fn new(
-        event_time: Option<String>,
-        watermark_delay: Option<String>,
-        compute: Option<Vec<PyComputeItem>>,
-        batch_time_unit: Option<PyBatchTimeUnit>,
-        identity_date_columns: Option<bool>,
-        flatten_events: Option<bool>,
-        record_field_path: Option<String>,
-        batch_partition_fields: Option<String>,
-        partition_allowed_values: Option<String>,
-        namespace_fields: Option<String>,
-        time_partition_prefix: Option<String>,
-        enable_single_quote_parsing: Option<bool>,
-        enable_unicode_parsing: Option<bool>,
-        batch_order_fields: Option<String>,
-        inject_fields: Option<BTreeMap<String, PyAnyValue>>,
-    ) -> Self {
-        Self {
-            event_time,
-            watermark_delay,
-            compute,
-            batch_time_unit,
-            identity_date_columns,
-            flatten_events,
-            record_field_path,
-            batch_partition_fields,
-            partition_allowed_values,
-            namespace_fields,
-            time_partition_prefix,
-            enable_single_quote_parsing,
-            enable_unicode_parsing,
-            batch_order_fields,
-            inject_fields,
-        }
+    #[doc = "Dest-field SQL/SDL after flatten. Sibling of `transform`. YAML key `output`.\n\nArgs:\n    compute: Declared dest compute. SQL/SDL items are `{name, type, value}`. Journaled as `ComputeKind`."]
+    #[pyo3(signature = (*, compute = None))]
+    fn new(compute: Option<Vec<PyOutputComputeItem>>) -> Self {
+        Self { compute }
     }
 
     fn __repr__(&self) -> PyResult<String> {
-        config_repr("Transform", self)
+        config_repr("Output", self)
     }
 }
 
@@ -6523,19 +6556,20 @@ pub fn register_generated_classes(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyDataSinkManifoldLakeWarehouseObjectStoreFile>()?;
     m.add_class::<PyDataSinkManifoldLakeWarehouseObjectStoreS3>()?;
     m.add_class::<PyDataSinkManifoldLakeWarehouseObjectStoreR2>()?;
+    m.add_class::<PyComputeItemPy>()?;
     m.add_class::<PySdlDocStateless>()?;
     m.add_class::<PySdlDocView>()?;
     m.add_class::<PySdlDocLatest>()?;
     m.add_class::<PySdlDocKeyedTable>()?;
     m.add_class::<PySdlDocWindowedTable>()?;
     m.add_class::<PySdlDocStreamTableJoin>()?;
-    m.add_class::<PyComputeItemSql>()?;
-    m.add_class::<PyComputeItemSdl>()?;
-    m.add_class::<PyComputeItemPy>()?;
+    m.add_class::<PyOutputComputeItemSql>()?;
+    m.add_class::<PyOutputComputeItemSdl>()?;
     m.add_class::<PyPipeline>()?;
+    m.add_class::<PyTransform>()?;
     m.add_class::<PySdlDerive>()?;
     m.add_class::<PySdlMeasure>()?;
-    m.add_class::<PyTransform>()?;
+    m.add_class::<PyOutput>()?;
     m.add_class::<PyStats>()?;
     m.add_class::<PySemanticLayerSettings>()?;
     m.add_class::<PyCdcNamespaceConfig>()?;
@@ -6663,8 +6697,12 @@ pub fn register_generated_classes(m: &Bound<'_, PyModule>) -> PyResult<()> {
         "DataSinkManifoldLakeWarehouseObjectStore",
         PyDataSinkManifoldLakeWarehouseObjectStore::type_alias(m.py())?,
     )?;
-    m.add("SdlDoc", PySdlDoc::type_alias(m.py())?)?;
     m.add("ComputeItem", PyComputeItem::type_alias(m.py())?)?;
+    m.add("SdlDoc", PySdlDoc::type_alias(m.py())?)?;
+    m.add(
+        "OutputComputeItem",
+        PyOutputComputeItem::type_alias(m.py())?,
+    )?;
     m.add(
         "DataSourceConfig",
         union_alias([

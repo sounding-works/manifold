@@ -263,6 +263,22 @@ scenarios:
       exact_fallback_rows: 0
       bronze_count: true
 
+  ingest-device-data-shaped-duckdb:
+    group: always
+    kind: ingest
+    sink: duckdb
+    fixture: device_data_shaped
+    flatten_events: true
+    profile: none
+    rows: 2000
+    smoke_rows: 200
+    linux_rows: 10000
+    required_perf: [ingest_profile, plugin_ipc, sync, wal_persist]
+    asserts:
+      exact_arrow_eq_total: true
+      exact_fallback_rows: 0
+      bronze_count: true
+
   ingest-sql-compose-duckdb:
     group: always
     kind: ingest

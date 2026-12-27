@@ -190,7 +190,7 @@ fn e_exact_arrow_flatten_fallback() {
 }
 
 #[test]
-fn e_exact_arrow_nested_ineligible() {
+fn e_exact_arrow_nested_struct_plans() {
     let mut nested = crate::discover::Metadata::new_with_type(
         crate::discover::ManifoldDataType::Record,
         "address",
@@ -203,10 +203,13 @@ fn e_exact_arrow_nested_ineligible() {
     fields.insert("address".into(), nested);
     let schema = Arc::new(Schema::new(vec![Field::new(
         "address",
-        DataType::Utf8,
+        DataType::Struct(vec![Field::new("city", DataType::Utf8, true)].into()),
         true,
     )]));
-    assert!(plan_for_namespace(&fields, false, schema).is_none());
+    assert!(
+        plan_for_namespace(&fields, false, schema).is_some(),
+        "nested dest Record is Exact Arrow Struct"
+    );
 }
 
 #[test]
@@ -228,6 +231,26 @@ fn e_exact_arrow_plans_from_published_dest() {
     assert!(
         !prod.contains("fn is_exact_arrow_eligible"),
         "eligibility is plan_from_published, not a second source-tree walker"
+    );
+    assert!(
+        prod.contains("fast_set_value"),
+        "array/record dest coerce must use fast-path helpers"
+    );
+    assert!(
+        prod.contains("match_scalar_value_optimized"),
+        "decimal dest coerce must use the fast-path scalar match"
+    );
+    assert!(
+        !prod.contains("fn scalar_type_supported"),
+        "do not skip dest columns; plan is 1:1 with convert_mfd_to_arrow"
+    );
+    assert!(
+        prod.contains("_ => coerce_with_fast_path(col, value, flatten)"),
+        "prepare every dest scalar through fast-path helpers so append cannot TypeMismatch after a write"
+    );
+    assert!(
+        prod.contains("try_append_row(&plan, source, unknown, &mut entry.builders)"),
+        "typed ArrayBuilders are the Exact Arrow throughput path, not 1-row RecordBatch concat"
     );
 }
 

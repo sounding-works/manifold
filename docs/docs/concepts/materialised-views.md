@@ -11,14 +11,14 @@ This is production ingest state. It is not a warehouse `CREATE MATERIALIZED VIEW
 
 ## Configure
 
-Set `transform.compute` on the pipeline. `CREATE TABLE … GROUP BY` journals a keyed table:
+Set `output.compute` on the pipeline. `CREATE TABLE … GROUP BY` journals a keyed table. SQL/SDL name destination columns (Arrow FieldIds after flatten). Source JSON maps stay on `transform.compute` as `type: py`.
 
 ```yaml
 pipelines:
   invoices:
     data_source: data_sources.pg
     data_sink: data_sinks.lake
-    transform:
+    output:
       compute:
         - name: invoices.customer_totals
           type: sql
@@ -32,7 +32,7 @@ pipelines:
 Python:
 
 ```python
-from mfd import ComputeItemSql, Config, Pipeline, Transform
+from mfd import Config, Output, OutputComputeItemSql, Pipeline
 
 cfg = Config.load("mfd.yml")
 cfg.pipeline(
@@ -40,9 +40,9 @@ cfg.pipeline(
     Pipeline(
         data_source=cfg.get_data_source("pg"),
         data_sink=cfg.get_data_sink("lake"),
-        transform=Transform(
+        output=Output(
             compute=[
-                ComputeItemSql(
+                OutputComputeItemSql(
                     name="invoices.customer_totals",
                     value="""CREATE TABLE invoices.customer_totals AS
                     SELECT customer_id, SUM(amount) AS invoice_total, COUNT(*) AS invoice_count
@@ -56,7 +56,7 @@ cfg.pipeline(
 cfg.save()
 ```
 
-`type: copy` cannot set `compute` sql or sdl. `type: py` is allowed (`path` + `handler`): the worker maps JSON objects and the copy identity is the transformed line. A handler error deadletters that record as `PYTHON_COMPUTE`. Changing `path`, `handler`, or a sibling `.py` changes the journaled digest. Digest mismatch is `DROP COMPUTE <name>`; the next sync admits the files. WAL, offsets, and the destination stay. Ingest deadletters those batches as `PYTHON_COMPUTE` if disk path, handler, or digest does not match the journal. A SQL/SDL transform error fails the ingest batch and does not advance source offsets.
+`type: copy` cannot set `output.compute`. `type: py` is allowed on `transform.compute` (`path` + `handler`): the worker maps JSON objects and the copy identity is the transformed line. A handler error deadletters that record as `PYTHON_COMPUTE`. Changing `path`, `handler`, or a sibling `.py` changes the journaled digest. Digest mismatch is `DROP COMPUTE <name>`; the next sync admits the files. WAL, offsets, and the destination stay. Ingest deadletters those batches as `PYTHON_COMPUTE` if disk path, handler, or digest does not match the journal. A SQL/SDL transform error fails the ingest batch and does not advance source offsets.
 
 ## What Mfd does
 

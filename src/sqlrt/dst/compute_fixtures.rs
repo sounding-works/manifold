@@ -429,18 +429,17 @@ fn g_alter_rename_no_rebuild() {
 }
 
 fn compute_yaml(
-    items: Vec<crate::helpers::configuration::ComputeItem>,
+    items: Vec<crate::helpers::configuration::OutputComputeItem>,
 ) -> crate::helpers::configuration::Config {
-    use crate::helpers::configuration::{Config, Manifold, Pipeline, Transform};
+    use crate::helpers::configuration::{Config, Manifold, Output, Pipeline};
     let mut config = Config::new();
     config.mfd = Some(Manifold {
         workspace: Some("ws".into()),
         ..Default::default()
     });
     let mut pipeline = Pipeline::default();
-    pipeline.transform = Some(Transform {
+    pipeline.output = Some(Output {
         compute: Some(items),
-        ..Default::default()
     });
     config.pipelines.insert("invoices".into(), pipeline);
     config.bind_pipeline("invoices")
@@ -467,8 +466,8 @@ fn invoice_metadata(
 
 #[test]
 fn g_admit_puts_new_names_keeps_adhoc_fails_hash_mismatch() {
-    use crate::helpers::configuration::ComputeItem;
-    let keyed = ComputeItem::Sql {
+    use crate::helpers::configuration::OutputComputeItem;
+    let keyed = OutputComputeItem::Sql {
         name: "invoices.customer_totals".into(),
         value: "CREATE TABLE invoices.customer_totals AS SELECT customer_id, SUM(amount) AS invoice_total FROM invoices.orders GROUP BY customer_id".into(),
     };
@@ -488,7 +487,7 @@ fn g_admit_puts_new_names_keeps_adhoc_fails_hash_mismatch() {
     );
     let with_view = compute_yaml(vec![
         keyed.clone(),
-        ComputeItem::Sql {
+        OutputComputeItem::Sql {
             name: "invoices.positive".into(),
             value:
                 "CREATE VIEW invoices.positive AS SELECT * FROM invoices.orders WHERE amount > 0"
@@ -504,7 +503,7 @@ fn g_admit_puts_new_names_keeps_adhoc_fails_hash_mismatch() {
         2,
         "ad-hoc / journal rows survive empty config"
     );
-    let changed = compute_yaml(vec![ComputeItem::Sql {
+    let changed = compute_yaml(vec![OutputComputeItem::Sql {
         name: "invoices.customer_totals".into(),
         value: "CREATE TABLE invoices.customer_totals AS SELECT customer_id, COUNT(*) AS n FROM invoices.orders GROUP BY customer_id".into(),
     }]);
@@ -579,8 +578,8 @@ async fn g_adhoc_select_journaled_compute() {
 
 #[test]
 fn g_config_name_foreign_pipeline_fails() {
-    use crate::helpers::configuration::ComputeItem;
-    let item = ComputeItem::Sql {
+    use crate::helpers::configuration::OutputComputeItem;
+    let item = OutputComputeItem::Sql {
         name: "other.positive".into(),
         value: "SELECT * FROM invoices.orders WHERE amount > 0".into(),
     };
@@ -594,12 +593,12 @@ fn g_config_name_foreign_pipeline_fails() {
 
 #[test]
 fn g_sdl_join_table_must_match_bound() {
-    use crate::helpers::configuration::{ComputeItem, SdlDoc};
-    let keyed = ComputeItem::Sql {
+    use crate::helpers::configuration::{OutputComputeItem, SdlDoc};
+    let keyed = OutputComputeItem::Sql {
         name: "invoices.customer_totals".into(),
         value: "CREATE TABLE invoices.customer_totals AS SELECT customer_id, SUM(amount) AS invoice_total FROM invoices.orders GROUP BY customer_id".into(),
     };
-    let join = ComputeItem::Sdl {
+    let join = OutputComputeItem::Sdl {
         name: "invoices.enriched".into(),
         value: SdlDoc::StreamTableJoin {
             name: None,
@@ -618,12 +617,12 @@ fn g_sdl_join_table_must_match_bound() {
 
 #[test]
 fn g_sdl_join_table_foreign_pipeline_fails() {
-    use crate::helpers::configuration::{ComputeItem, SdlDoc};
-    let keyed = ComputeItem::Sql {
+    use crate::helpers::configuration::{OutputComputeItem, SdlDoc};
+    let keyed = OutputComputeItem::Sql {
         name: "invoices.customer_totals".into(),
         value: "CREATE TABLE invoices.customer_totals AS SELECT customer_id, SUM(amount) AS invoice_total FROM invoices.orders GROUP BY customer_id".into(),
     };
-    let join = ComputeItem::Sdl {
+    let join = OutputComputeItem::Sdl {
         name: "invoices.enriched".into(),
         value: SdlDoc::StreamTableJoin {
             name: None,
@@ -720,7 +719,7 @@ fn g_sync_admits_compute() {
     let prod = engine.split("#[cfg(test)]").next().unwrap();
     assert!(
         prod.contains("admit_config"),
-        "sync must admit transform.compute before ingest, including WAL-only"
+        "sync must admit transform.compute / output.compute before ingest, including WAL-only"
     );
     let wal_only = prod.find("if wal_only(config)").expect("wal_only");
     let start = prod
@@ -747,13 +746,13 @@ fn g_iceberg_derived_compact() {
 
 #[test]
 fn g_published_dest_includes_stateless_derive() {
-    use crate::helpers::configuration::ComputeItem;
+    use crate::helpers::configuration::OutputComputeItem;
     use crate::helpers::offsets::{install_live_kv, reset_live_kv};
     use crate::runtime_plugins::schema_state::published_output_metadata;
     use mfd_wal_catalog::{CatalogFence, ManifoldStore};
 
     let dir = tempfile::tempdir().unwrap();
-    let keyed = ComputeItem::Sql {
+    let keyed = OutputComputeItem::Sql {
         name: "invoices.positive".into(),
         value: "SELECT *, amount * 0.8 AS amount_gbp FROM invoices.orders WHERE amount > 0".into(),
     };

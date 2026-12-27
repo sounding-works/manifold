@@ -5,9 +5,11 @@ description: Split records into tables, partition output, flatten nested objects
 
 # Transforms
 
-A transform shapes records between the source and the destination. Use one to split a mixed stream into separate tables, partition files by a field or by time, flatten nested JSON into columns, sort rows so queries scan less data, filter or derive columns in memory, or keep keyed running aggregates in Manifold Store.
+A transform shapes records between the source and the destination. Use one to split a mixed stream into separate tables, partition files by a field or by time, flatten nested JSON into columns, sort rows so queries scan less data, or map JSON with `type: py`. Dest-field SQL and SDL live on the sibling `output:` block.
 
-Transforms are set per pipeline under `transform:`. Every key is optional.
+`transform:` keys name **source** fields (nested paths with dots). After `flatten_events`, the destination column is the fold of that path (`contact.name` → `contact_name`). `output.compute` SQL and SDL name **destination** columns (Arrow FieldIds after flatten). Do not put `type: sql` or `type: sdl` under `transform.compute`.
+
+Every key is optional.
 
 ## Set a transform
 
@@ -65,12 +67,12 @@ pipelines:
 | `flatten_events` | `TRANSFORM_FLATTEN_EVENTS` | `false` | Turn nested objects into top-level columns with underscore names. |
 | `record_field_path` | `TRANSFORM_RECORD_FIELD_PATH` | none (each object is a record) | Path to an array of records inside each source object. |
 | `inject_fields` | none | none | Fixed field names and values added to every record after `type: py`. |
-| `batch_order_fields` | `TRANSFORM_BATCH_ORDER_FIELDS` | none (unsorted) | Columns to sort rows by inside each Parquet file. Comma-separated. |
+| `batch_order_fields` | `TRANSFORM_BATCH_ORDER_FIELDS` | none (unsorted) | Source field names to sort rows by inside each Parquet file. Comma-separated; dest-folded onto Arrow. |
 | `enable_single_quote_parsing` | none | `false` | Accept JSON that wraps strings in single quotes. |
 | `enable_unicode_parsing` | none | `false` | Accept JSON with unescaped Unicode. |
 | `event_time` | `TRANSFORM_BATCH_TIME_FIELDS` | none | Event-time column (YAML alias `batch_time_fields`). File/Iceberg partitions use it. Required for windowed `CREATE TABLE`. |
 | `watermark_delay` | none | none | Event-time delay (`5 minutes`). Required for windowed `CREATE TABLE`. |
-| `compute` | none | none | Declared compute: named `{name, type: sql\|sdl, value}` items, or `type: py` `{path, handler}`. See [Declared compute](#declared-compute). |
+| `compute` | none | none | Source JSON `type: py` `{name, path, handler}`. SQL/SDL belong under sibling `output.compute`. See [Declared compute](#declared-compute). |
 
 A key in `mfd.yml` beats its environment fallback. Flags accept `true`/`false`, `yes`/`no`, or `1`/`0`.
 
@@ -130,19 +132,29 @@ transform:
 
 - Fields apply in order. The first gives the strongest clustering, so put the column you filter on most first.
 - One or two fields is usually best. Each extra field helps queries that filter on all of them but weakens clustering on the first.
-- Names are output column names. A field missing from a table is ignored for that table. If none match, that table is written unsorted.
+- Names are source field names. Nested paths dest-fold onto Arrow (`system.datetime_posix_utc_seconds` → `system_datetime_posix_utc_seconds`). A field missing from a table is ignored for that table. If none match, that table is written unsorted.
 - At the end of a run, Mfd warns `batch_order_fields never matched any namespace during this run: [...]` for fields that matched no table, which usually means a typo.
 
 While sorting is on, Mfd sizes row groups automatically, between about 16 MiB and 64 MiB uncompressed (25,000 to 500,000 rows), based on row width and how many distinct values the leading sort column has. You do not need to tune it.
 
 ## Declared compute
 
-`compute` is a list of named items. SQL and SDL items are `{name, type, value}`. `type: py` is `{name, type, path, handler}`: `path` is a `.py` file relative to `mfd.yml`, `handler` is the function name in that file. SQL is `CREATE VIEW` / `CREATE TABLE AS SELECT` (GROUP BY, `date_trunc`, `DISTINCT ON`) or ingest `SELECT` filter/derive. Mfd loads the Python file in a bounded `python3` worker on decoded JSON objects (after array unwrap), before `flatten_events` and before SQL. The worker puts that file's directory on `sys.path`, so sibling imports (`from lookup import lookup`) resolve. `lookup()` is user code, not an engine builtin. Inline `value:` on `type: py` is an unknown field. Mfd binds all three lanes to `ComputeKind` and journals them in Manifold Store, keyed by `name`. Editing an existing SQL/SDL name without `ALTER COMPUTE` fails closed. `mfd query` and `mfd serve` register `pipeline.compute_name`. View / keyed / windowed accept [`ALTER TABLE`](/operations/alter) sugar; Latest and stream-table joins are `DROP` then `CREATE`. `type: py` digest mismatch is `DROP COMPUTE <name>`; the next sync admits the files. Stateless requires `ALTER COMPUTE`. Ad-hoc `CREATE` / `DROP` in `mfd query` is supported; Git `transform.compute` is the usual way to ship.
+`transform.compute` is source JSON `type: py` only: `{name, type: py, path, handler}`. `path` is a `.py` file relative to `mfd.yml`, `handler` is the function name in that file. Mfd loads the Python file in a bounded `python3` worker on decoded JSON objects (after array unwrap), before `flatten_events` and before SQL. The worker puts that file's directory on `sys.path`, so sibling imports (`from lookup import lookup`) resolve. `lookup()` is user code, not an engine builtin. Inline `value:` on `type: py` is an unknown field.
+
+`output.compute` is dest-field SQL and SDL: `{name, type: sql|sdl, value}`. SQL is `CREATE VIEW` / `CREATE TABLE AS SELECT` (GROUP BY, `date_trunc`, `DISTINCT ON`) or ingest `SELECT` filter/derive. Those statements bind destination FieldIds after flatten.
+
+Mfd binds both lanes to `ComputeKind` and journals them in Manifold Store, keyed by `name`. Editing an existing SQL/SDL name without `ALTER COMPUTE` fails closed. `mfd query` and `mfd serve` register `pipeline.compute_name`. View / keyed / windowed accept [`ALTER TABLE`](/operations/alter) sugar; Latest and stream-table joins are `DROP` then `CREATE`. `type: py` digest mismatch is `DROP COMPUTE <name>`; the next sync admits the files. Stateless requires `ALTER COMPUTE`. Ad-hoc `CREATE` / `DROP` in `mfd query` is supported; Git `transform.compute` / `output.compute` is the usual way to ship.
 
 ```yaml
 transform:
   event_time: created_at
   watermark_delay: 5 minutes
+  compute:
+    - name: enrich
+      type: py
+      path: transforms/enrich.py
+      handler: transform
+output:
   compute:
     - name: invoices.customer_totals
       type: sql
@@ -151,10 +163,6 @@ transform:
         SELECT customer_id, SUM(amount) AS invoice_total, COUNT(*) AS invoice_count
         FROM invoices.orders
         GROUP BY customer_id
-    - name: enrich
-      type: py
-      path: transforms/enrich.py
-      handler: transform
 ```
 
 ```python

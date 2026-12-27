@@ -41,6 +41,50 @@ pub enum DurableError {
     StaleEpoch,
     #[error("disk full")]
     DiskFull,
+    /// WAL catalog engine (Fjall) rejected further writes after a persist failure.
+    #[error("catalog poisoned")]
+    Poisoned,
+}
+
+/// Typed `io::Error` payload so compact/ingest can abort instead of spinning.
+#[derive(Debug)]
+pub struct CatalogPoisoned;
+
+impl std::fmt::Display for CatalogPoisoned {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "catalog poisoned")
+    }
+}
+
+impl std::error::Error for CatalogPoisoned {}
+
+impl DurableError {
+    pub fn into_io(self) -> std::io::Error {
+        match self {
+            Self::Poisoned => std::io::Error::new(std::io::ErrorKind::Other, CatalogPoisoned),
+            Self::DiskFull => {
+                std::io::Error::new(std::io::ErrorKind::StorageFull, self.to_string())
+            }
+            other => std::io::Error::other(other.to_string()),
+        }
+    }
+
+    pub fn io_is_catalog_poisoned(err: &std::io::Error) -> bool {
+        err.get_ref()
+            .is_some_and(|inner| inner.is::<CatalogPoisoned>())
+    }
+}
+
+pub fn abort_if_catalog_poisoned(err: &std::io::Error) {
+    if DurableError::io_is_catalog_poisoned(err) {
+        std::process::abort();
+    }
+}
+
+pub fn abort_if_durable_poisoned(err: &DurableError) {
+    if matches!(err, DurableError::Poisoned) {
+        std::process::abort();
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -155,5 +199,15 @@ mod tests {
         );
         assert!(rendered.contains("truncated"));
         assert!(rendered.contains("200000"));
+    }
+
+    #[test]
+    fn poisoned_catalog_is_typed_io() {
+        let err = DurableError::Poisoned.into_io();
+        assert!(DurableError::io_is_catalog_poisoned(&err));
+        assert_eq!(err.to_string(), "catalog poisoned");
+        assert!(!DurableError::io_is_catalog_poisoned(
+            &std::io::Error::other("io: catalog io: FjallError: Poisoned")
+        ));
     }
 }

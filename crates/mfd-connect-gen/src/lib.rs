@@ -1926,7 +1926,9 @@ mod tests {
             "the tag comes from the variant class, not a `type` kwarg"
         );
         assert!(rs.contains("#[pyclass(from_py_object, name = \"DataSinkManifoldLake\""));
-        assert!(stub.contains("    object_store: DataSinkManifoldLakeWarehouseObjectStore | None\n"));
+        assert!(
+            stub.contains("    object_store: DataSinkManifoldLakeWarehouseObjectStore | None\n")
+        );
     }
 
     #[test]
@@ -2029,7 +2031,11 @@ mod tests {
         );
         assert!(
             rs.contains("pub compute:") || stub.contains("compute:"),
-            "Transform.compute is the compute skin"
+            "Transform.compute is the py compute skin"
+        );
+        assert!(
+            rs.contains("pub struct PyOutput") || stub.contains("class Output:"),
+            "Pipeline.output is the dest sql/sdl compute skin"
         );
         assert!(
             !rs.contains("pub sql: Option<Vec<String>>"),

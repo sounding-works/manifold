@@ -1900,6 +1900,7 @@ impl Buffers {
                         "Compactor: grouped compaction failed sink_ref={} namespace={} compaction_id={} target={} err={}",
                         sink_ref, namespace, compaction_id, target, err
                     );
+                    mfd_identity::abort_if_catalog_poisoned(&err);
                     false
                 }
             }
@@ -2116,6 +2117,7 @@ impl Buffers {
                 })
                 .collect(),
             Err(err) => {
+                mfd_identity::abort_if_durable_poisoned(&err);
                 warn!(error = %err, "failed to load compaction rows for planner hydrate");
                 Vec::new()
             }
@@ -2278,7 +2280,7 @@ impl Buffers {
         handle
             .put_compaction(&txn.id, state, body)
             .await
-            .map_err(|err| io::Error::other(err.to_string()))?;
+            .map_err(mfd_identity::DurableError::into_io)?;
         let mut index = compaction_index();
         index.upsert_manifest(txn.clone());
         metrics_hot::set_compaction_planner_ready_work_count(index.ready_queue_depth());
@@ -5322,6 +5324,32 @@ mod tests_wal_commit {
 
         assert!(compacted);
         reset_in_memory_segments();
+    }
+
+    #[test]
+    fn grouped_compaction_aborts_when_catalog_is_poisoned() {
+        let src = include_str!("ingest_buffer.rs");
+        let start = src
+            .find("fn compaction_job_future")
+            .expect("compaction_job_future");
+        let body = src[start..]
+            .split("fn has_ready_compaction_work")
+            .next()
+            .expect("compaction_job_future body");
+        assert!(
+            body.contains("abort_if_catalog_poisoned"),
+            "compact must abort on catalog poison instead of logging and spinning"
+        );
+        assert!(src.contains("DurableError::into_io"));
+        let persist = src
+            .find("fn persist_compaction_row")
+            .expect("persist_compaction_row");
+        let persist_body = src[persist..]
+            .split("fn remove_compaction_row")
+            .next()
+            .expect("persist_compaction_row body");
+        assert!(persist_body.contains("into_io"));
+        assert!(!persist_body.contains("io::Error::other(err.to_string())"));
     }
 
     fn persist_named_test_segment(

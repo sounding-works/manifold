@@ -448,6 +448,21 @@ mod tests {
     }
 
     #[test]
+    fn decode_overlay_offset_reads_legacy_24_byte_u64_position() {
+        for position in [0_u64, 1, 421, 1u64 << 40] {
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(&10u64.to_le_bytes());
+            bytes.extend_from_slice(&position.to_le_bytes());
+            bytes.extend_from_slice(&1u64.to_le_bytes());
+            let (filesize, cursor, closed) =
+                decode_overlay_offset(&bytes).expect("legacy 24-byte overlay");
+            assert_eq!(filesize, 10);
+            assert_eq!(cursor, mfd_wal_catalog::OffsetCursor::Pos(position));
+            assert_eq!(closed, 1);
+        }
+    }
+
+    #[test]
     fn apply_offset_field_updates_bincode_overlay() {
         let stored = committed_offset_bytes(&mfd_wal_catalog::CommittedOffset {
             namespace: "ns".into(),

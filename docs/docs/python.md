@@ -65,7 +65,7 @@ Migration(
 s.migrate()
 ```
 
-Declared compute is `Transform(compute=...)` (`type: sql`, `type: sdl`, or `type: py`). `ComputeItemPy(path=..., handler=...)` names a `.py` file relative to `mfd.yml` and a function in that file. Mfd loads it in a bounded `python3` worker (`sys.path` is that file's directory, so sibling `import lookup` works). Inline `value:` is an unknown field. The same IR journals in Manifold Store. See [Transforms](/configuration/transforms) and [Materialised views](/concepts/materialised-views).
+Declared compute is `Transform(compute=...)` for source JSON `type: py` and `Output(compute=...)` for dest-field `type: sql` / `type: sdl`. `ComputeItemPy(path=..., handler=...)` names a `.py` file relative to `mfd.yml` and a function in that file. Mfd loads it in a bounded `python3` worker (`sys.path` is that file's directory, so sibling `import lookup` works). Inline `value:` is an unknown field. SQL/SDL items are `OutputComputeItemSql` / `OutputComputeItemSdl`. The same IR journals in Manifold Store. See [Transforms](/configuration/transforms) and [Materialised views](/concepts/materialised-views).
 
 When you create a `Session`, it takes a snapshot of its pipeline's config and resolves every `${NAME}` reference from the environment, including a `.env` file next to `mfd.yml`. A missing variable raises `ValueError` there, before any data moves, not halfway through a sync.
 

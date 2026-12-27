@@ -48,10 +48,10 @@ impl FjallManifoldStore {
         })?;
         let db = Database::builder(dir.join("fjall"))
             .open()
-            .map_err(|err| CatalogError::Io(err.to_string()))?;
+            .map_err(fjall_err)?;
         let ks = db
             .keyspace("kv", KeyspaceCreateOptions::default)
-            .map_err(|err| CatalogError::Io(err.to_string()))?;
+            .map_err(fjall_err)?;
         Ok(Self {
             inner: Arc::new(FjallInner {
                 db,
@@ -79,6 +79,13 @@ impl FjallManifoldStore {
 
 fn io_err(err: std::io::Error) -> CatalogError {
     CatalogError::Io(err.to_string())
+}
+
+pub(crate) fn fjall_err(err: fjall::Error) -> CatalogError {
+    match err {
+        fjall::Error::Poisoned => CatalogError::Poisoned,
+        other => CatalogError::Io(other.to_string()),
+    }
 }
 
 struct PinDir(PathBuf);
@@ -116,12 +123,10 @@ impl FjallReadStore {
         let src = writer_dir.join("fjall");
         let dst = pin.join("fjall");
         copy_tree(&src, &dst)?;
-        let db = Database::builder(&dst)
-            .open()
-            .map_err(|e| CatalogError::Io(e.to_string()))?;
+        let db = Database::builder(&dst).open().map_err(fjall_err)?;
         let ks = db
             .keyspace("kv", KeyspaceCreateOptions::default)
-            .map_err(|e| CatalogError::Io(e.to_string()))?;
+            .map_err(fjall_err)?;
         Ok(Self {
             inner: Arc::new(FjallReadInner {
                 _pin: PinDir(pin),
@@ -191,9 +196,7 @@ impl ManifoldStore for FjallManifoldStore {
                 KvOp::Delete { key } => batch.remove(&self.inner.ks, key),
             }
         }
-        batch
-            .commit()
-            .map_err(|err| CatalogError::Io(err.to_string()))?;
+        batch.commit().map_err(fjall_err)?;
         Ok(())
     }
 
@@ -201,7 +204,7 @@ impl ManifoldStore for FjallManifoldStore {
         self.inner
             .db
             .persist(PersistMode::SyncAll)
-            .map_err(|err| CatalogError::Io(err.to_string()))
+            .map_err(fjall_err)
     }
 
     fn pin(&self) -> Result<Arc<dyn ManifoldStoreRead>, CatalogError> {
@@ -219,11 +222,7 @@ struct FjallPin {
 
 impl ManifoldStoreRead for FjallPin {
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, CatalogError> {
-        match self
-            .snapshot
-            .get(&self.ks, key)
-            .map_err(|err| CatalogError::Io(err.to_string()))?
-        {
+        match self.snapshot.get(&self.ks, key).map_err(fjall_err)? {
             Some(value) => Ok(Some(value.to_vec())),
             None => Ok(None),
         }
@@ -240,10 +239,7 @@ impl ManifoldStoreRead for FjallPin {
 }
 
 fn ks_get(ks: &Keyspace, key: &[u8]) -> Result<Option<Vec<u8>>, CatalogError> {
-    match ks
-        .get(key)
-        .map_err(|err| CatalogError::Io(err.to_string()))?
-    {
+    match ks.get(key).map_err(fjall_err)? {
         Some(value) => Ok(Some(value.to_vec())),
         None => Ok(None),
     }
@@ -285,9 +281,7 @@ fn query_prefix_iter(
 ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, CatalogError> {
     let mut out = Vec::new();
     for guard in iter {
-        let (key, value) = guard
-            .into_inner()
-            .map_err(|err| CatalogError::Io(err.to_string()))?;
+        let (key, value) = guard.into_inner().map_err(fjall_err)?;
         if let Some(after) = after {
             if key.as_ref() <= after {
                 continue;
@@ -335,5 +329,19 @@ impl WalCatalogStore for FjallManifoldStore {
 
     fn flush_durable(&self) -> Result<(), CatalogError> {
         ManifoldStore::flush_durable(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fjall_poisoned_is_catalog_poisoned() {
+        assert_eq!(fjall_err(fjall::Error::Poisoned), CatalogError::Poisoned);
+        assert!(matches!(
+            fjall_err(fjall::Error::KeyspaceDeleted),
+            CatalogError::Io(_)
+        ));
     }
 }

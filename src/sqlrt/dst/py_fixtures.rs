@@ -3,7 +3,9 @@ use crate::compute::{
     journal_key, load_journal, ComputeAlteration, ComputeApplyError, ComputeKind, ComputeLog, Fqn,
     Ident, PipelineName, Relation, StatelessSelect,
 };
-use crate::helpers::configuration::{ComputeItem, Config, Manifold, Pipeline, Transform};
+use crate::helpers::configuration::{
+    ComputeItem, Config, Manifold, Output, OutputComputeItem, Pipeline, Transform,
+};
 use crate::pipeline_type::PipelineType;
 use crate::sqlrt::parser::Statement;
 use mfd_wal_catalog::MemoryManifoldStore;
@@ -247,18 +249,27 @@ fn g_copy_allows_py_compute() {
 #[test]
 fn g_copy_yaml_sql_fails_violations() {
     let dir = tempfile::tempdir().unwrap();
-    let config = copy_bound(
-        dir.path(),
-        vec![ComputeItem::Sql {
+    let mut config = Config::new();
+    config.mfd = Some(Manifold {
+        workspace: Some("ws".into()),
+        ..Default::default()
+    });
+    config.config_dir = Some(dir.path().to_path_buf());
+    let mut pipeline = Pipeline::default();
+    pipeline.r#type = Some(PipelineType::Copy);
+    pipeline.output = Some(Output {
+        compute: Some(vec![OutputComputeItem::Sql {
             name: "p.t".into(),
             value: "CREATE TABLE p.t AS SELECT 1".into(),
-        }],
-    );
+        }]),
+    });
+    config.pipelines.insert("p".into(), pipeline);
+    let config = config.bind_pipeline("p");
     let violations = config.get_config_dependency_violations();
     assert!(
         violations
             .iter()
-            .any(|v| v.contains("type: copy cannot set transform.compute sql or sdl")),
+            .any(|v| v.contains("type: copy cannot set output.compute")),
         "{violations:?}"
     );
 }

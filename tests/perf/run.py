@@ -339,21 +339,25 @@ def write_mfd_yml(
     else:
         flatten_yaml = "      flatten_events: yes\n" if flatten else "      flatten_events: no\n"
         extra_transform = ""
-        compute_items: list[str] = []
+        py_items: list[str] = []
+        output_items: list[str] = []
         sql_key = "compose" if sql is True else (str(sql) if sql else "")
         compute_key = "both" if compute is True else (str(compute) if compute else "")
         if py_key:
-            compute_items.append(PY_YAML[py_key])
+            py_items.append(PY_YAML[py_key])
         if sql_key:
-            compute_items.append(SQL_YAML[sql_key])
+            output_items.append(SQL_YAML[sql_key])
         if compute_key:
-            compute_items.append(COMPUTE_YAML[compute_key])
-        if compute_items:
-            extra_transform += "      compute:\n" + "".join(compute_items)
+            output_items.append(COMPUTE_YAML[compute_key])
+        if py_items:
+            extra_transform += "      compute:\n" + "".join(py_items)
         if sink == "kafka":
             extra_transform += "      batch_time_fields: occurred_at\n"
             extra_transform += "      batch_time_unit: day\n"
-        transform_yaml = f"    transform:\n{flatten_yaml}{extra_transform}"
+        output_yaml = ""
+        if output_items:
+            output_yaml = "    output:\n      compute:\n" + "".join(output_items)
+        transform_yaml = f"    transform:\n{flatten_yaml}{extra_transform}{output_yaml}"
         pipeline_type = ""
     if source_kind == "File":
         extra = extra_source or {}

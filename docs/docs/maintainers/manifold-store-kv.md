@@ -17,7 +17,7 @@ This file is the authority for Manifold Store. If this page and the issue body, 
 
 ## Today on `main`
 
-This cutover is the live code. Clustered WAL, gossip membership, writer leases, and replica Flight WAL pins stay gone. Manifold Store live impls are **memory**, **fjall**, and **slatedb**. Leftover `{DATA_DIR}/db` is rejected at open. `mfd.store.type=dynamodb` and `mfd.store.type=sled` fail closed. WAL payloads are disk or S3. Writer OCC is `CatalogFence` on trait commit. `stream_state` and shredded `schema` are families on that trait. Leftover `metadata.json` with an empty schema family is rejected; leftover JSON is ignored when the schema family is present.
+This cutover is the live code. Clustered WAL, gossip membership, writer leases, and replica Flight WAL pins stay gone. Manifold Store live impls are **memory**, **fjall**, and **slatedb**. Leftover `{DATA_DIR}/db` is rejected at open. `mfd.store.type=dynamodb` and `mfd.store.type=sled` fail closed. WAL payloads are disk or S3. Writer OCC is `CatalogFence` on trait commit. `stream_state` and shredded `schema` are families on that trait. Leftover `metadata.json` with an empty schema family is imported once into Fjall; leftover JSON is ignored when the schema family is present.
 
 This lock is not a return of HA writes.
 
@@ -83,10 +83,11 @@ An evolution writes **O(depth of the changed path)** (leaf + ancestors + `head.s
 
 **Startup leftover JSON.** The object key is `{tenant}/{workspace}/{pipeline}/metadata/metadata.json` (`mfd_el_storage_mode` local or S3). On start:
 
-- If `schema/.../head` is missing **and** that file or object exists, **fail closed**. Do not import the body.
+- If `schema/.../head` is missing **and** that file or object exists, **import once** into the shredded `schema` family (`imported metadata.json into schema family`). Local and S3 bodies must checksum-match or the run fails closed.
 - If the schema family is present, leftover `metadata.json` is ignored.
+- If the schema family is empty and there is no leftover JSON, discover as usual.
 
-There is no shadow `metadata.json` write. JSON is leftover, not authority.
+There is no shadow `metadata.json` write. After import, the shredded family is authority.
 
 ## Recovery
 
@@ -109,7 +110,7 @@ S3 WAL is payload durability, not Manifold Store coordination. Plugin ACK does n
 
 ## DST
 
-Every family: fence/CAS/prefix; schema shred byte-size + reconstruct; stream_state cursor atomicity + reclaim-hold; before/during/after txn crash drop+reopen; snapshot written but recover from **log**; leftover `{DATA_DIR}/db` fail-closed; leftover `metadata.json` with empty schema family fail-closed; `dynamodb` and `sled` store types fail closed. **One** `assert_mfd_store_full` / `assert_mfd_store_durable` suite on memory, fjall, slatedb InMemory, and slatedb `file://`. Product E2E: fjall is the default engine on existing jobs; slatedb File→Duckdb `file://` smoke plus Store-on-R2. no `leases` family; no shard keys. No `SLATEDB_*` impl env knobs.
+Every family: fence/CAS/prefix; schema shred byte-size + reconstruct; stream_state cursor atomicity + reclaim-hold; before/during/after txn crash drop+reopen; snapshot written but recover from **log**; leftover `{DATA_DIR}/db` fail-closed; leftover `metadata.json` with empty schema family imported once; `dynamodb` and `sled` store types fail closed. **One** `assert_mfd_store_full` / `assert_mfd_store_durable` suite on memory, fjall, slatedb InMemory, and slatedb `file://`. Product E2E: fjall is the default engine on existing jobs; slatedb File→Duckdb `file://` smoke plus Store-on-R2. no `leases` family; no shard keys. No `SLATEDB_*` impl env knobs.
 
 ## Out of this ticket
 
@@ -122,7 +123,7 @@ This table is history of the cutover, not a second live design. The right column
 | Before | After (live) |
 |---|---|
 | sled exclusive open (Dynamo optional) | fjall default; slatedb when `type: slatedb` + uri; leftover `{DATA_DIR}/db` fail-closed; Dynamo store gone |
-| `metadata.json` local / S3 whole document | `schema` family, shredded; leftover JSON with empty schema fail-closed |
+| `metadata.json` local / S3 whole document | `schema` family, shredded; leftover JSON imported once when schema family empty |
 | `SKIPPR_S3_BUCKET` schema + misc | snapshots only |
 | `stream_state` raw sled tree | family on the trait |
 | ResumeOverlay journal get/fetch_and_update | `StoreFamily::Journal` on `ManifoldStore` |

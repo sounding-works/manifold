@@ -16,7 +16,7 @@ There is no remote table that other nodes consult. One process writes the store.
 | `catalog` | Live WAL: segments, index, compaction, reclaim, sequence | Ingest, compact, [`mfd query`](/cli/query) pin |
 | `offsets` | Source resume and CDC envelopes (rebuildable from catalog) | `mfd sync` |
 | `schema` | Shredded pipeline metadata | Discover, evolution, [ALTER](/operations/alter) |
-| `journal` | DDL migrate SQL journal (id + checksum + phase) and declared compute (`compute#workspace#pipeline`, keyed by compute name) | [`mfd migrate`](/cli/migrate), `ALTER TABLE` / `ALTER COMPUTE`, `transform.compute` |
+| `journal` | DDL migrate SQL journal (id + checksum + phase) and declared compute (`compute#workspace#pipeline`, keyed by compute name) | [`mfd migrate`](/cli/migrate), `ALTER TABLE` / `ALTER COMPUTE`, `transform.compute` / `output.compute` |
 | `stream_state` | Materialised aggregate checkpoint and WAL cursor in one transaction | [Materialised views](/concepts/materialised-views) |
 | `store_meta` | Format version, leftover `sled` copy cursor, snapshot sequence | Open, recovery |
 
